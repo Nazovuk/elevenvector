@@ -39,14 +39,24 @@ Observed:
 Interpretation: strong operational depth, close to the Argentina sample.
 
 ### Switzerland — Super League
-No completed fixture was found by the initial audit harness.
+Corrected direct league discovery found FC Sion vs FC Vaduz, 2026-08-09, fixture `1323614697`.
 
-This is **not** evidence of missing Highlightly coverage. The first harness searched only a fixed recent date window. The result is `SAMPLE_NOT_FOUND`, not `UNSUPPORTED`.
+Observed:
+- confirmed lineup endpoint returned 22 starters total;
+- 38 match statistics per team;
+- player box score returned data with 20 players for the sampled team.
+
+Interpretation: strong operational depth in the first valid sample.
 
 ### Japan — J1 League
-No completed fixture was found by the initial audit harness.
+Corrected direct league discovery found Kawasaki Frontale vs Sanfrecce Hiroshima, 2026-06-06, fixture `1315993141`.
 
-This is **not** evidence of missing Highlightly coverage. The first harness searched only a fixed recent date window. The result is `SAMPLE_NOT_FOUND`, not `UNSUPPORTED`.
+Observed:
+- confirmed lineup endpoint returned 22 starters total;
+- 38 match statistics per team;
+- player box score returned data with 20 players for the sampled team.
+
+Interpretation: strong operational depth in the first valid sample. The most recent returned finished sample was older than the current date, which may reflect schedule structure/provider response ordering and should be rechecked when grading freshness.
 
 ## Audit-harness correction
 
@@ -59,8 +69,8 @@ Highlightly's `/matches` route supports direct filtering by `countryName`, `leag
 - Argentina Liga Profesional: high depth verified previously.
 - Serbia Super Liga: high depth in first sample.
 - Brazil Serie A: high depth in first sample.
+- Switzerland Super League: high depth in first valid sample.
+- Japan J1 League: high depth in first valid sample.
 - Bulgaria First League: lineup coverage strong, match-stat depth reduced, player box score absent in first sample.
-- Switzerland Super League: unaudited; sample discovery must be retried correctly.
-- Japan J1 League: unaudited; sample discovery must be retried correctly.
 
-No final league grade is assigned from one match. Repeated samples and coverage consistency remain mandatory.
+No final league grade is assigned from one match. Repeated samples and coverage consistency remain mandatory. League-level data quality must later influence prediction confidence rather than allowing a sparse league to inherit the same confidence as a rich one.
