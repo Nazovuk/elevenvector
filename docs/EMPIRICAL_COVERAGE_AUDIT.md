@@ -1,112 +1,210 @@
 # ElevenVector Empirical Coverage Audit
 
 **Status:** Gate 1 — in progress
-**Source:** Live API-Football `/leagues?current=true` response captured by the project owner on 2026-08-11.
+**Evidence date:** 2026-08-11
 
 ## Important interpretation rule
 
-`current=true` league metadata is useful for discovery but must not be treated as final evidence of practical data quality. During season transitions, some major competitions can temporarily report many coverage flags as false even when historical/current-season fixture data exists or later becomes active. A league is not graded solely from this metadata.
+Provider marketing claims and metadata are discovery evidence only. ElevenVector requires empirical current-season testing before a provider/league/capability is trusted.
 
-The audit therefore distinguishes:
+The audit distinguishes:
 
-1. **Metadata coverage** — provider-declared league-season flags.
-2. **Empirical fixture coverage** — what real fixture, squad, player, lineup, injury, transfer and H2H requests actually return.
-3. **Operational coverage** — freshness, completeness and consistency at the moments ElevenVector needs the data.
+1. **Metadata coverage** — provider-declared flags or documentation.
+2. **Empirical fixture coverage** — what real current-season fixture/team/player requests return.
+3. **Operational coverage** — freshness, completeness, consistency and quota behaviour at the moments ElevenVector needs the data.
 
-## First live findings
+A provider error, authentication/access failure, rate limit, successful-empty response and successful-data response are distinct states. Empty must never be silently interpreted as unsupported or absent.
 
-### Strong metadata candidates
+---
 
-The following target top flights currently advertise strong structured coverage, including fixture events, lineups, fixture statistics, player statistics, standings and player leaderboards. Injury coverage varies.
+# API-Football findings
 
-| Competition | API-Football ID | Fixture stats | Player stats | Lineups | Injuries | Odds | Initial status |
-|---|---:|---:|---:|---:|---:|---:|---|
-| Norway — Eliteserien | 103 | Yes | Yes | Yes | Yes | Yes | Strong candidate |
-| Japan — J1 League | 98 | Yes | Yes | Yes | No | Yes | Strong, availability gap |
-| South Korea — K League 1 | 292 | Yes | Yes | Yes | No | Yes | Strong, availability gap |
-| China — Super League | 169 | Yes | Yes | Yes | No | Yes | Strong, availability gap |
-| Brazil — Serie A | 71 | Yes | Yes | Yes | Yes | Yes | Strong candidate |
-| Argentina — Liga Profesional | 128 | Yes | Yes | Yes | No | Yes | Strong, availability gap |
-| Serbia — Super Liga | 286 | Yes | Yes | Yes | No | Yes | Strong, availability gap |
-| Switzerland — Super League | 207 | Yes | Yes | Yes | No | Yes | Strong, availability gap |
-| Austria — Bundesliga | 218 | Yes | Yes | Yes | No | Yes | Strong, availability gap |
-| Colombia — Primera A | 239 | Yes | Yes | Yes | No | Yes | Strong, availability gap |
-| Chile — Primera División | 265 | Yes | Yes | Yes | No | Yes | Strong, availability gap |
-| Peru — Primera División | 281 | Yes | Yes | Yes | No | Yes | Strong, availability gap |
-| Ecuador — Liga Pro | 242 | Yes | Yes | Yes | No | Yes | Strong, availability gap |
-| Bolivia — Primera División | 344 | Yes | Yes | Yes | No | Yes | Strong, availability gap |
-| Paraguay — División Profesional | 250/252 | Yes | Yes | Yes | No | mixed | Strong, availability gap |
+## Catalogue/metadata
 
-### Medium metadata candidates
+API-Football exposes broad competition metadata and many target top flights. Its current metadata showed strong structured coverage for leagues such as Eliteserien, J1, K League 1, China Super League, Brazil Serie A, Argentina Liga Profesional, Serbia Super Liga, Switzerland Super League and Austria Bundesliga, with injury coverage varying sharply by league.
 
-These top flights have fixtures/lineups and useful player or standings data, but lack full fixture/player-stat depth or injury coverage in current metadata.
+However, live empirical testing established a decisive limitation of the Free plan:
 
-| Competition | ID | Key limitation |
-|---|---:|---|
-| Bulgaria — First League | 172 | No fixture/player statistics, no injuries, players flag false |
-| Uruguay — Primera División | 268 | No fixture/player statistics, no injuries |
-| Venezuela — Primera División | 299 | No fixture/player statistics, no injuries |
+> Current 2026 seasons are not accessible on the Free tier; attempted current-season fixture requests returned a plan error instructing use of seasons 2022–2024.
 
-### Season-transition anomalies requiring direct tests
+Therefore API-Football Free is **not eligible as ElevenVector's primary current-season production feed**.
 
-The following major top flights currently advertise unexpectedly weak or empty coverage metadata and MUST be tested against actual season-specific fixture endpoints before any conclusion is drawn:
+### Current role
 
-| Competition | ID | Metadata anomaly |
-|---|---:|---|
-| England — Premier League | 39 | fixture events/lineups/stats/players false; standings true |
-| Germany — Bundesliga | 78 | fixture events/lineups/stats/players false; standings true |
-| Turkey — Süper Lig | 203 | fixture events/lineups/stats/players false; standings true |
+- Historical research/backtesting candidate: YES.
+- Current-season primary provider: NO on Free tier.
+- Current-season verifier: NO on Free tier unless plan rules change.
 
-This is consistent with a season-transition/activation issue because adjacent competitions in the same countries currently expose richer coverage. These flags are not accepted as proof that the provider cannot support the competitions.
+This finding supersedes any earlier assumption that 100 requests/day alone was the binding Free-tier constraint.
 
-## Availability finding
+---
 
-`injuries=true` is currently rare in the live metadata. Among the benchmark top flights observed, Brazil Serie A and Norway Eliteserien advertise injury coverage; many otherwise high-quality leagues do not.
+# Highlightly findings
 
-Therefore ElevenVector must assume from design day one that **injuries/suspensions require a multi-source evidence layer**. API-Football injury data can be used where available but cannot be the universal source of truth for the target league universe.
+## Free/Basic current-season access
 
-## Market-value finding
+A live Basic-tier request for 2026-08-11 returned 161 current fixtures and explicitly reported:
 
-The live API metadata confirms no direct market-value capability. Market value remains a user-facing enrichment field only. Core team/player strength must be independently derived from performance, role, expected minutes, replacement quality and other measurable features.
+- tier: BASIC;
+- message: "All data available with current plan."
 
-## Next empirical test set
+This empirically proves current-season 2026 fixture access on the Basic plan.
 
-The next stage must make real endpoint requests for representative top flights rather than reading metadata only. Benchmark set:
+## Full capability audit — Argentina Liga Profesional
 
-- Norway — Eliteserien (ID 103)
-- Serbia — Super Liga (286)
-- Bulgaria — First League (172)
-- Turkey — Süper Lig (203)
-- Austria — Bundesliga (218)
-- Switzerland — Super League (207)
-- Japan — J1 League (98)
-- South Korea — K League 1 (292)
-- China — Super League (169)
-- Brazil — Serie A (71)
-- Argentina — Liga Profesional (128)
-- Uruguay — Primera División (268)
-- Bolivia — Primera División (344)
-- England — Premier League (39), season-transition control
-- Germany — Bundesliga (78), season-transition control
+Sample completed top-flight fixture:
 
-For each benchmark league, test:
+- Match ID: `1270595695`
+- Competition: Liga Profesional Argentina 2026
+- Home: Unión Santa Fe (`376075`)
+- Away: Central Cordoba de Santiago (`907099`)
+- Sample player ID selected from box score: `9540692`
 
-- current-season fixture discovery;
-- completed fixture payload quality;
-- upcoming fixture payload quality;
-- team last five official fixtures across competitions;
-- next three official fixtures across competitions;
+A reproducible audit run consumed 8 requests and returned HTTP 200 / `SUCCESS_DATA` for every tested capability.
+
+| Capability | Empirical result | Notes |
+|---|---|---|
+| Current match detail | YES | Venue, referee, forecast, events, provider predictions, statistics, teams, league, news fields present |
+| Confirmed lineups | YES | Dedicated `/lineups/{matchId}` returned homeTeam and awayTeam data |
+| Team match statistics | YES | Two teams returned; sampled team exposed 40 statistics |
+| Player box score | YES | Two teams returned; sampled team exposed 23 player records |
+| Player rating | YES | `matchRating` present |
+| Minutes played | YES | `minutesPlayed` present |
+| Position | YES | Present |
+| Starter/substitute state | YES | `isSubstitute` present |
+| Home last five | YES | Exactly five matches returned |
+| Away last five | YES | Exactly five matches returned |
+| Player summary | YES | Returned profile, rumours, relatedNews, transfers, marketValue, injuries |
+| Player statistics | YES | Returned perCompetition and perClub structures |
+| Transfer history capability | YES at field level | Present in live player summary; completeness still to be audited |
+| Market-value capability | YES at field level | Present in live player summary; completeness/currency still to be audited |
+| Injury-history capability | YES at field level | Present in live player summary; current-availability usefulness still to be audited |
+| Provider-native prematch/live prediction fields | YES | Benchmark-only; never ElevenVector source of truth |
+| Venue/referee/forecast | YES | Useful enrichment/context candidates |
+| Match news | FIELD PRESENT | Empty in sampled fixture; operational usefulness unknown |
+
+## Important distinction: field existence vs operational usefulness
+
+The current Highlightly audit establishes that `transfers`, `marketValue` and `injuries` are available in the player summary schema and returned on the Basic plan. It does **not yet prove** that:
+
+- every target league/player has complete transfer history;
+- market values are current enough for UI use;
+- injury records reliably identify who is unavailable for the next match;
+- expected return dates are populated consistently;
+- suspensions are modelled with sufficient expiry/return detail;
+- squad-wide availability can be obtained without prohibitively many per-player requests.
+
+Those are separate Gate 1 questions.
+
+## Transport finding
+
+Python `urllib.request` calls to Highlightly were blocked by Cloudflare with `error code: 1010`, while equivalent `curl` requests succeeded. The research audit harness therefore uses curl transport. This is an audit-tooling finding only and does not predetermine the future production HTTP client.
+
+## Current Highlightly status
+
+Highlightly is promoted to:
+
+**PRIMARY_CURRENT_STRUCTURED_FEED_CANDIDATE**
+
+but is not yet frozen as the production source of truth.
+
+Remaining blockers before that decision:
+
+1. Cross-league empirical coverage across the 14 benchmark leagues.
+2. Current injury/availability completeness and freshness.
+3. Suspension representation and expiry/return semantics.
+4. Transfer-history completeness.
+5. Market-value freshness/coverage.
+6. Next-three fixtures across all competitions.
+7. H2H behaviour.
+8. Squad/current-roster acquisition path and request cost.
+9. Confirmed-lineup timing in live pre-match operation.
+10. Basic-tier quota economics across a full match day.
+
+---
+
+# Earlier API-Football metadata observations retained for historical context
+
+The following target top flights advertised relatively strong structured metadata before the Free-plan current-season limitation was discovered:
+
+| Competition | API-Football ID | Fixture stats | Player stats | Lineups | Injuries | Odds |
+|---|---:|---:|---:|---:|---:|---:|
+| Norway — Eliteserien | 103 | Yes | Yes | Yes | Yes | Yes |
+| Japan — J1 League | 98 | Yes | Yes | Yes | No | Yes |
+| South Korea — K League 1 | 292 | Yes | Yes | Yes | No | Yes |
+| China — Super League | 169 | Yes | Yes | Yes | No | Yes |
+| Brazil — Serie A | 71 | Yes | Yes | Yes | Yes | Yes |
+| Argentina — Liga Profesional | 128 | Yes | Yes | Yes | No | Yes |
+| Serbia — Super Liga | 286 | Yes | Yes | Yes | No | Yes |
+| Switzerland — Super League | 207 | Yes | Yes | Yes | No | Yes |
+| Austria — Bundesliga | 218 | Yes | Yes | Yes | No | Yes |
+| Colombia — Primera A | 239 | Yes | Yes | Yes | No | Yes |
+| Chile — Primera División | 265 | Yes | Yes | Yes | No | Yes |
+| Peru — Primera División | 281 | Yes | Yes | Yes | No | Yes |
+| Ecuador — Liga Pro | 242 | Yes | Yes | Yes | No | Yes |
+| Bolivia — Primera División | 344 | Yes | Yes | Yes | No | Yes |
+
+These flags may still be useful for historical API-Football backtesting design, but they no longer support a Free-tier current-feed decision.
+
+---
+
+# Next empirical stage
+
+## Stage A — Highlightly depth on the sampled Argentina fixture/team/player
+
+Inspect live payload completeness for:
+
+- lineup structure and starters/bench/coaches;
+- all 40 team-statistic names;
+- player box-score metric depth;
+- player-summary transfer entries;
+- market-value entries and dates/currency;
+- injury entries, dates, reason/type and return semantics;
+- player statistics perCompetition/perClub.
+
+This stage should reuse already downloaded raw files wherever possible and consume no requests when inspection alone is sufficient.
+
+## Stage B — Missing capabilities
+
+Empirically identify and test the lowest-request path for:
+
 - H2H;
-- squad endpoint;
-- player season statistics;
-- fixture player statistics;
-- lineups for a completed fixture;
-- injuries/suspensions;
-- sidelined history if available;
-- transfers;
-- venue/stadium identifiers;
-- response freshness and missing-data semantics.
+- next three across all competitions;
+- current squad/roster;
+- squad-wide injuries/availability;
+- suspensions and return date/fixture;
+- confirmed-lineup timing before kickoff.
 
-## Gate 1 rule
+## Stage C — Cross-league benchmark
 
-No league receives an A/B/C/D operational grade until real endpoint tests are complete. Provider metadata is discovery evidence, not final quality evidence.
+Run the same capability methodology across:
+
+- England Premier League;
+- Norway Eliteserien;
+- Bulgaria First League;
+- Serbia Super Liga;
+- Austria Bundesliga;
+- Switzerland Super League;
+- Türkiye Süper Lig;
+- Japan J1 League;
+- South Korea K League 1;
+- China Super League;
+- Brazil Serie A;
+- Argentina Liga Profesional;
+- Uruguay Primera División;
+- Bolivia Primera División.
+
+## Stage D — Secondary-provider comparison
+
+Apply the same evidence model to:
+
+- football-data.org;
+- TheSportsDB.
+
+Their expected roles are verifier/fallback/metadata rather than assumed primary, but this must be empirically measured.
+
+---
+
+# Gate 1 rule
+
+No provider or league receives a final production role or A/B/C/D operational grade until empirical capability, freshness, completeness and request-cost testing is complete.
