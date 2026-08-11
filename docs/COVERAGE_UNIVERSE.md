@@ -6,10 +6,11 @@ Status: Design Gate 1 — Draft
 
 ElevenVector does **not** mirror the full William Hill football catalogue. The product applies its own competition allowlist first; bookmaker availability/odds are an enrichment and actionability layer on top of that allowlist.
 
-Default prediction coverage is senior men's domestic league football only, with two explicit second-tier exceptions:
+Default prediction coverage is senior men's domestic top-flight football, with three explicit second-tier exceptions:
 
 - England — Championship
 - France — Ligue 2
+- Germany — 2. Bundesliga
 
 All other domestic second tiers, lower leagues, reserve leagues, youth leagues and women's competitions are excluded from the default prediction universe even if William Hill lists them.
 
@@ -23,6 +24,7 @@ In addition to those top flights, the only lower domestic leagues included by ex
 
 - England — Championship
 - France — Ligue 2
+- Germany — 2. Bundesliga
 
 Special handling is required for associations without a conventional standalone senior men's national top flight, most notably Liechtenstein, whose clubs participate in the Swiss league system. Gate 1 must classify such cases explicitly rather than inventing a league.
 
@@ -68,7 +70,7 @@ The intended order is:
 3. If live William Hill evidence is available, mark eligible fixtures/markets as `WH_CONFIRMED` and attach odds.
 4. If William Hill evidence is unavailable, quota-limited or unsupported, keep eligible fixtures in the universe as `WH_ASSUMED` rather than dropping them.
 
-Therefore, a William Hill League One, Serie B, 2. Bundesliga, J2, reserve, youth or other lower-league market does not enter ElevenVector merely because the bookmaker lists it. The only default lower-tier exceptions are the English Championship and French Ligue 2.
+Therefore, a William Hill League One, Serie B, J2, reserve, youth or other lower-league market does not enter ElevenVector merely because the bookmaker lists it. The only default lower-tier exceptions are the English Championship, French Ligue 2 and German 2. Bundesliga.
 
 ## Supporting-context competition universe
 
