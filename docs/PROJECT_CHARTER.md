@@ -105,4 +105,7 @@ During the design phase, documents may evolve. Once the design is approved and t
 
 ## Current state
 
-**Design phase. No product implementation is authorised yet.**
+**M0 Foundation is explicitly authorised.** It establishes only the neutral
+repository, validation and package/workspace foundation. Product functionality
+and M1+ work remain subject to the governing development sequence and explicit
+milestone authorisation.

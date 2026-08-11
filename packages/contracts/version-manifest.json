@@ -1,0 +1,14 @@
+{
+  "foundation_version": "m0-v1.0.0",
+  "version_manifest_schema_version": "version-manifest-v1.0.0",
+  "data_contract_version": "UNASSIGNED",
+  "feature_schema_version": "UNASSIGNED",
+  "model_version": "UNASSIGNED",
+  "calibration_version": "UNASSIGNED",
+  "quality_policy_version": "UNASSIGNED",
+  "devig_version": "UNASSIGNED",
+  "decision_policy_version": "UNASSIGNED",
+  "cost_policy_version": "UNASSIGNED",
+  "provider_mapping_version": "UNASSIGNED",
+  "ai_extraction_schema_version": "UNASSIGNED"
+}
