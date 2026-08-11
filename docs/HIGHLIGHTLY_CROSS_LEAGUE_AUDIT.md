@@ -105,27 +105,36 @@ Depth audit on that fixture observed:
 Interpretation: operational depth is strong for lineup, broad match statistics and player box score, but critical advanced metrics are not guaranteed merely because the stat count is high. Norway should therefore be considered strong structured coverage with an advanced-metric caveat, not blindly equivalent to the Argentina sample.
 
 ### South Korea — K League 1
-Provider identity was resolved to league ID `249276`, country `South Korea`. The returned season list showed 2020–2025 but did not include 2026.
+Provider identity is league ID `249276`, country `South Korea`.
 
-Interpretation: this remains a genuine season/freshness anomaly requiring separate investigation. It is not equivalent to the Türkiye preseason state or the Norway pagination issue.
+The `/leagues` catalogue response initially appeared stale because its returned season list showed 2020–2025 and omitted 2026. Direct empirical match queries resolved the anomaly:
+- `/matches?leagueId=249276&season=2026&limit=100` returned 100 records from `totalCount=198`;
+- the first page contained 67 `Not started` and 33 `Finished` fixtures;
+- every returned match carried season `2026` and league identity `(249276, K League 1)`;
+- the equivalent name-based query also returned 2026 K League 1 fixtures with the same canonical league ID.
+
+Interpretation: 2026 K League 1 match ingestion is operational. The missing 2026 value in the `/leagues` season list is a catalogue-metadata freshness inconsistency, not a match-data coverage gap. Runtime fixture discovery must not rely solely on the catalogue season array when direct canonical-ID evidence contradicts it. A completed 2026 fixture is already present on page 0, so lineup/statistics/box-score depth can now be sampled without additional pagination.
 
 ## Audit-harness corrections
 
 The first cross-league harness used repeated date queries to discover completed fixtures. That is quota-inefficient and can create false `NOT_FOUND` results when no match exists inside the chosen date window.
 
-Highlightly's `/matches` route supports direct filtering by country/league/season, and the `/leagues` route exposes provider competition identity and seasons. Future cross-league discovery must first resolve exact provider league identity and season mapping, then query matches by canonical league ID.
+Highlightly's `/matches` route supports direct filtering by country/league/season, and the `/leagues` route exposes provider competition identity and seasons. Future cross-league discovery should resolve canonical league identity and query matches by league ID.
 
 Pagination must be exhausted or intentionally traversed until the desired evidence is found. A `NO FINISHED FIXTURE` result from the first page alone is invalid whenever `pagination.totalCount > offset + returned_count`.
 
-The audit must also distinguish a real preseason state from missing data. If all pages are exhausted, canonical league/season identity is valid, future fixtures are present, and the earliest fixture date is after the audit timestamp, the state is `PRESEASON_NO_COMPLETED_SAMPLE_YET` rather than unsupported.
+The audit must distinguish a real preseason state from missing data. If all pages are exhausted, canonical league/season identity is valid, future fixtures are present, and the earliest fixture date is after the audit timestamp, the state is `PRESEASON_NO_COMPLETED_SAMPLE_YET` rather than unsupported.
 
-A third correction is mandatory: **stat-count alone is not a sufficient quality metric.** League/match coverage scoring must track both broad stat depth and the presence of critical modelling features such as xG, xA, big chances, shots, possession, passing, cards and player-level performance evidence. Missing xG/xA must never be silently inferred or replaced with zero.
+Stat-count alone is not a sufficient quality metric. League/match coverage scoring must track both broad stat depth and the presence of critical modelling features such as xG, xA, big chances, shots, possession, passing, cards and player-level performance evidence. Missing xG/xA must never be silently inferred or replaced with zero.
+
+Catalogue metadata is advisory rather than absolute runtime truth. If a canonical league ID queried directly with a season returns internally consistent fixtures for that season, direct match evidence takes precedence over a stale `/leagues` season array. Such conflicts must be observable as `CATALOGUE_METADATA_STALE`, not misclassified as unsupported coverage.
 
 Therefore:
 - free-text identity failures are `IDENTITY_UNRESOLVED`, not `UNSUPPORTED`;
 - first-page zero-finished results with more pages are `PAGINATION_INCOMPLETE`, not `UNSUPPORTED`;
 - canonical future schedule with season not yet started is `PRESEASON_NO_COMPLETED_SAMPLE_YET`;
 - high stat count without critical advanced metrics is `BROAD_STATS_ADVANCED_GAPS`, not full advanced coverage;
+- catalogue-season disagreement with internally consistent direct match evidence is `CATALOGUE_METADATA_STALE`;
 - only after canonical identity and relevant pagination are exhausted may a true unsupported/no-data conclusion be considered.
 
 ## Current provisional picture
@@ -146,9 +155,7 @@ Reduced-depth first sample:
 - Bulgaria First League — 22 starters, only 11 team stats, empty player box score.
 
 Current sample pending:
-- Türkiye Süper Lig — current season has not yet produced a completed fixture as of 2026-08-11.
-
-Season/freshness unresolved:
-- South Korea K League 1.
+- Türkiye Süper Lig — current season has not yet produced a completed fixture as of 2026-08-11;
+- South Korea K League 1 — 2026 match ingestion verified and completed fixtures exist; depth sample pending.
 
 No final league grade is assigned from one match. Repeated samples and coverage consistency remain mandatory. League-level data quality must ultimately influence prediction confidence rather than allowing missing detailed data to be silently treated as complete.
