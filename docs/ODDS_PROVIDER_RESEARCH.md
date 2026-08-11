@@ -10,45 +10,52 @@ The odds provider is an overlay on the canonical ElevenVector fixture universe. 
 
 ## Provider ranking
 
-### 1. The Odds API — verified working, current primary candidate
+### 1. Odds-API.io — strongest free William Hill discovery/1X2 source
+
+Empirical result on 2026-08-11:
+- authenticated William Hill-filtered event discovery returned **725 events across 117 leagues**;
+- observed William Hill coverage included many ElevenVector target competitions, including EPL, Championship, Ligue 1, Ligue 2, 2. Bundesliga, Austria Bundesliga, Belgium First Division, Bulgaria Parva Liga, Croatia HNL, Czech 1. Liga, Denmark Superliga, Finland Veikkausliiga, Iceland top flight, Netherlands Eredivisie, Northern Ireland Premiership, Norway Eliteserien, Poland Ekstraklasa, Portugal Liga Portugal, Romania Superliga, Scotland Premiership, Slovakia Superliga, Slovenia PrvaLiga, Spain LaLiga, Sweden Allsvenskan, Türkiye Super Lig, Japan J League, South Korea K League 1, China Super League, Argentina, Brazil, Chile, Colombia, Ecuador, Paraguay, Peru, Uruguay, MLS and Liga MX;
+- provider catalogue inspection with `all=true` also confirmed Serbia Super Liga, Switzerland Super League and Bolivia División Profesional exist in the data universe even though no William Hill events for those leagues appeared in the sampled WH snapshot;
+- exact J League test returned a current William Hill ML market with timestamp and home/draw/away prices;
+- `/odds/multi` returned 10 events in one request, demonstrating batch capability.
+
+Critical empirical limitation:
+- in the sampled free entitlement, William Hill odds responses exposed only a single `ML` market;
+- a dedicated J League all-markets request still returned only `ML`;
+- therefore Odds-API.io must **not** currently be assumed to supply William Hill BTTS or totals under the free plan, regardless of the provider's broader 500+ market catalogue.
+
+Strengths:
+- exceptionally broad event/league coverage;
+- William Hill works on the current free account;
+- 500 requests/day and 100 requests/hour are materially more generous than The Odds API's monthly budget;
+- up to 10 events can be batched for odds;
+- event discovery can directly filter by William Hill;
+- strong candidate for `WH_CONFIRMED` fixture discovery and 1X2 pricing.
+
+Role: `PRIMARY_WH_DISCOVERY_AND_1X2_CANDIDATE`.
+
+### 2. The Odds API — verified William Hill 1X2 + BTTS source
 
 Empirical result on 2026-08-11:
 - William Hill J League 1X2 data returned successfully;
 - 8 William Hill-priced events were observed from 10 events in the response;
 - one `h2h` request consumed exactly one monthly usage credit;
-- free account quota observed: 500 credits/month.
+- free account quota observed: 500 credits/month;
+- a dedicated William Hill J League BTTS request returned **Yes 2.00 / No 1.73**;
+- that BTTS request consumed exactly one additional credit.
 
 Strengths:
 - William Hill supported directly;
 - clean event and bookmaker model;
-- free `/sports` and `/events` discovery endpoints;
 - current odds available on free usage plans;
-- BTTS is an officially supported soccer market key (`btts`).
+- BTTS is empirically verified, not merely documented;
+- ideal as a market-depth verifier/fallback for selected matches.
 
 Important limitation:
-- BTTS and other non-featured markets must be requested event-by-event through `/events/{eventId}/odds`;
-- usage cost is the number of unique markets returned multiplied by regions requested;
+- non-featured markets such as BTTS are event-level and consume precious monthly credits;
 - competition catalogue is materially narrower than ElevenVector's global league universe.
 
-Role: `PRIMARY_WH_OVERLAY_CANDIDATE`.
-
-### 2. Odds-API.io — strongest alternative to test next
-
-Official current claims:
-- 265+ bookmakers including William Hill;
-- 12,000+ leagues / broad global football catalogue;
-- 500+ market types including Both Teams To Score;
-- free plan: 2 recreational bookmakers, 100 requests/hour, 500 requests/day;
-- free bookmakers can be changed according to provider guidance;
-- pre-match odds available on the free tier;
-- `/v3/odds` accepts bookmaker filtering and examples explicitly use William Hill;
-- multi-odds workflow can fetch up to 10 events at once according to provider guidance.
-
-This provider could solve two weaknesses of The Odds API simultaneously: broader small-league coverage and much larger free request budget.
-
-Unverified critical question: whether William Hill is actually selectable/usable under the free two-recreational-bookmaker allowance for this account. Marketing/docs show William Hill support but do not conclusively prove free-plan eligibility. This must be empirically tested before architectural reliance.
-
-Role: `SECONDARY_WH_OVERLAY_CANDIDATE`, potentially promotable to primary if empirical coverage is superior.
+Role: `PRIMARY_WH_BTTS_SOURCE` and `SECONDARY_WH_1X2_VERIFIER`.
 
 ### 3. UK Odds API — excellent William Hill focus, not free for William Hill
 
@@ -73,41 +80,41 @@ Official free Amateur plan:
 - moneylines, totals, live/pregame and broad odds functionality;
 - however free league access is limited to eight leagues and soccer is essentially Champions League + MLS in the published free-plan matrix.
 
-Paid Rookie expands football and bookmaker coverage but starts at $99/month.
-
-Role: `LIMITED_FREE_VERIFIER` or future paid option, not sufficient for the canonical global league universe.
+Role: `LIMITED_FREE_VERIFIER`.
 
 ### 5. Sportmonks Odds / Premium Odds — high quality, economically unsuitable for V1
 
-Sportmonks exposes bookmaker-specific odds and its examples/reference data include William Hill. Premium Odds Feed covers 120+ bookmakers and 42 markets with approximately one-minute updates and odds-history support.
-
-Pricing makes it unsuitable for the zero-cost objective:
-- Premium Odds Lite: €129/month;
-- Premium Odds Pro: €199/month;
-- underlying Football API subscription may also be relevant depending on use.
+Sportmonks exposes bookmaker-specific odds and William Hill reference data. Premium Odds covers many bookmakers/markets with fast updates, but pricing is incompatible with the zero-cost V1 objective.
 
 Role: `PREMIUM_FUTURE_OPTION` / quality benchmark.
 
 ### 6. Goalserve — broad professional feed, too expensive
 
-Official football offering:
-- William Hill among supported bookmakers;
-- 300+ football leagues and 50+ pregame markets;
-- low-latency professional odds feed.
+William Hill and broad football markets are supported, but published soccer odds pricing is far beyond the V1 cost target.
 
-Published Soccer Pregame Odds pricing starts at $250/month.
+Role: `ENTERPRISE_FUTURE_OPTION`.
 
-Role: `ENTERPRISE_FUTURE_OPTION`, rejected for current cost target.
+## Canonical provider routing recommendation
 
-## Current architecture conclusion
+Recommended free-tier mesh:
 
-No single odds provider should be mandatory for ElevenVector.
+1. **Odds-API.io** — primary William Hill fixture discovery + 1X2 pricing where a current WH event exists.
+2. **The Odds API** — BTTS source for user-selected / shortlist matches and independent 1X2 verification where its competition catalogue supports the event.
+3. If live William Hill evidence is absent because of provider coverage/timing/quota, keep an eligible ElevenVector fixture as `WH_ASSUMED` rather than dropping it.
+4. `WH_UNAVAILABLE` requires positive evidence of bookmaker non-availability and must never be inferred solely from one provider's absence.
 
-Recommended provider mesh:
-1. The Odds API — verified William Hill source where its competition catalogue supports the fixture.
-2. Odds-API.io — empirically test next, especially for missing small leagues and free BTTS economics.
-3. If neither exposes reliable William Hill evidence for an allowed fixture, retain the fixture as `WH_ASSUMED` rather than dropping it.
-4. Paid sources remain optional future upgrades and must not be required for V1.
+## Exact competition identity rule
+
+Bookmaker/provider league filtering must use **exact canonical provider IDs/slugs mapped to ElevenVector competition identities**.
+
+Substring matching is prohibited. During empirical testing, a naive substring filter such as `premier league` or `serie a` incorrectly selected Northern Premier League, women's and U20 events. Production discovery must therefore use exact mapped identifiers only.
+
+This rule is mandatory for:
+- daily match-universe construction;
+- William Hill filtering;
+- odds refresh jobs;
+- provider crosswalks;
+- coverage auditing.
 
 ## Market strategy
 
@@ -116,29 +123,36 @@ Priority:
 2. BTTS Yes/No;
 3. Over/Under 2.5.
 
-For The Odds API:
-- league-level 1X2 can be fetched efficiently with `h2h`;
-- BTTS is an additional market and is fetched one event at a time;
-- event discovery itself is free;
-- event odds cost equals unique markets actually returned × requested regions.
+Current empirical routing:
+- Odds-API.io: William Hill `ML`/1X2;
+- The Odds API: William Hill `h2h`/1X2 and empirically verified `btts`;
+- O/U 2.5 remains to be empirically verified for the chosen free routing.
 
-Therefore a practical free-tier strategy is:
-- fetch/cached 1X2 only for the day's supported allowlist competitions;
-- fetch BTTS only for user-selected matches or preliminary shortlist matches;
-- do not fetch BTTS globally.
+## Quota strategy
 
-For Odds-API.io, empirical testing should determine whether one event request can return 1X2 + BTTS + totals for William Hill without per-market credit multiplication, which could make it materially cheaper for ElevenVector.
+Odds-API.io's observed free allowance is suitable for broad daily WH discovery and 1X2 refreshes, especially with 10-event batching.
 
-## Next empirical tests
+The Odds API's 500 monthly credits are much scarcer. It should therefore be demand-driven:
+- do not fetch BTTS globally;
+- fetch BTTS only when the user selects a match, a match enters a preliminary shortlist, or the final Best Picks process requires it;
+- cache odds with provider timestamps and an appropriate TTL.
 
-1. Test The Odds API BTTS on one already-known J League William Hill event and inspect exact quota cost.
-2. Obtain/use an Odds-API.io free API key and verify:
-   - William Hill free-tier eligibility;
-   - event catalogue coverage for Bulgaria, Serbia, Switzerland, Uruguay and Bolivia;
-   - 1X2;
-   - BTTS;
-   - Over/Under 2.5;
-   - request cost and batching;
-   - timestamps/freshness.
-3. Compare fixture identity/mapping against Highlightly.
-4. Only after these tests freeze the William Hill provider routing policy.
+## Product flow supported by this architecture
+
+1. Highlightly / canonical fixture source builds today's ElevenVector allowlist universe.
+2. Odds-API.io overlays William Hill confirmation and 1X2 where available.
+3. User browses the day's eligible match cards.
+4. User selects a subset, or ElevenVector forms a shortlist using cheap structured features.
+5. Only selected/shortlisted fixtures receive deeper William Hill market pulls such as BTTS through The Odds API.
+6. Model probabilities are compared with vig-normalized William Hill fair probabilities.
+7. Final report ranks actionable selections and preserves data provenance/confidence.
+
+## Remaining Gate 1 odds questions
+
+1. Empirically verify William Hill Over/Under 2.5 on The Odds API and exact one-request cost.
+2. Measure Odds-API.io William Hill 1X2 coverage rate across representative large and small allowed leagues.
+3. Measure freshness/timestamp behaviour and define cache TTLs.
+4. Build exact league/provider crosswalks.
+5. Verify fixture identity mapping between Highlightly and both odds providers.
+6. Decide whether a second zero-cost source is needed specifically for WH evidence in rare leagues where Odds-API.io has catalogue coverage but no current WH snapshot.
+7. Backtest whether William Hill market probability should be used only as benchmark/edge evidence or also as a calibrated model feature.
