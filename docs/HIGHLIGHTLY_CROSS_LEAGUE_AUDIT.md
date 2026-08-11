@@ -94,7 +94,15 @@ Provider identity is league ID `88437`, country `Norway`, season `2026`.
 
 Page 0 contained 100 future fixtures. Page `offset=100` contained 100 records: 11 `Not started` and 89 `Finished`. The most recent completed fixture in that page was Kristiansund BK vs Molde, 2026-08-09, fixture `1272012610`.
 
-Classification: current-season completed sample found. Lineup/statistics/box-score depth still needs to be measured on fixture `1272012610`.
+Depth audit on that fixture observed:
+- 22 starters total;
+- 38 statistics per team;
+- player box score data with 18 players for the sampled team;
+- `Big Chances Created` present;
+- `Expected Goals` absent from the returned team-stat list;
+- `Expected Assists` absent from the returned team-stat list.
+
+Interpretation: operational depth is strong for lineup, broad match statistics and player box score, but critical advanced metrics are not guaranteed merely because the stat count is high. Norway should therefore be considered strong structured coverage with an advanced-metric caveat, not blindly equivalent to the Argentina sample.
 
 ### South Korea — K League 1
 Provider identity was resolved to league ID `249276`, country `South Korea`. The returned season list showed 2020–2025 but did not include 2026.
@@ -111,10 +119,13 @@ Pagination must be exhausted or intentionally traversed until the desired eviden
 
 The audit must also distinguish a real preseason state from missing data. If all pages are exhausted, canonical league/season identity is valid, future fixtures are present, and the earliest fixture date is after the audit timestamp, the state is `PRESEASON_NO_COMPLETED_SAMPLE_YET` rather than unsupported.
 
+A third correction is mandatory: **stat-count alone is not a sufficient quality metric.** League/match coverage scoring must track both broad stat depth and the presence of critical modelling features such as xG, xA, big chances, shots, possession, passing, cards and player-level performance evidence. Missing xG/xA must never be silently inferred or replaced with zero.
+
 Therefore:
 - free-text identity failures are `IDENTITY_UNRESOLVED`, not `UNSUPPORTED`;
 - first-page zero-finished results with more pages are `PAGINATION_INCOMPLETE`, not `UNSUPPORTED`;
 - canonical future schedule with season not yet started is `PRESEASON_NO_COMPLETED_SAMPLE_YET`;
+- high stat count without critical advanced metrics is `BROAD_STATS_ADVANCED_GAPS`, not full advanced coverage;
 - only after canonical identity and relevant pagination are exhausted may a true unsupported/no-data conclusion be considered.
 
 ## Current provisional picture
@@ -128,11 +139,13 @@ High-depth first samples:
 - Austria Bundesliga — 38 stats, 20-player box sample;
 - China Super League — 38 stats, 22-player box sample.
 
+Strong broad coverage with advanced-metric caveat:
+- Norway Eliteserien — 38 stats, 18-player box sample, big chances present, xG/xA absent in sampled match.
+
 Reduced-depth first sample:
 - Bulgaria First League — 22 starters, only 11 team stats, empty player box score.
 
 Current sample pending:
-- Norway Eliteserien — fixture resolved, depth audit pending;
 - Türkiye Süper Lig — current season has not yet produced a completed fixture as of 2026-08-11.
 
 Season/freshness unresolved:
