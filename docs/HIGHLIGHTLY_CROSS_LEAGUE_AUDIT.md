@@ -113,7 +113,20 @@ The `/leagues` catalogue response initially appeared stale because its returned 
 - every returned match carried season `2026` and league identity `(249276, K League 1)`;
 - the equivalent name-based query also returned 2026 K League 1 fixtures with the same canonical league ID.
 
-Interpretation: 2026 K League 1 match ingestion is operational. The missing 2026 value in the `/leagues` season list is a catalogue-metadata freshness inconsistency, not a match-data coverage gap. Runtime fixture discovery must not rely solely on the catalogue season array when direct canonical-ID evidence contradicts it. A completed 2026 fixture is already present on page 0, so lineup/statistics/box-score depth can now be sampled without additional pagination.
+A completed 2026 fixture was then sampled for match depth. Observed:
+- 22 starters total;
+- 15 team statistics per side;
+- player box score empty;
+- possession, shots on target, shots off target, cards, corners, fouls, attacks and basic shot/goalkeeper metrics present;
+- xG absent;
+- xA absent;
+- big chances absent;
+- key passes absent;
+- passes into final third absent;
+- successful tackles absent;
+- interceptions absent.
+
+Interpretation: current 2026 fixture and lineup ingestion is operational, but modelling depth is materially reduced. K League 1 should be classified as structured/basic match coverage with advanced-feature and player-box gaps. It is closer to the Bulgaria reduced-depth class than to the high-depth Argentina/Serbia/Brazil class, although its 15-stat basic match set is somewhat richer than the Bulgaria sample.
 
 ## Audit-harness corrections
 
@@ -134,6 +147,7 @@ Therefore:
 - first-page zero-finished results with more pages are `PAGINATION_INCOMPLETE`, not `UNSUPPORTED`;
 - canonical future schedule with season not yet started is `PRESEASON_NO_COMPLETED_SAMPLE_YET`;
 - high stat count without critical advanced metrics is `BROAD_STATS_ADVANCED_GAPS`, not full advanced coverage;
+- low/basic stat depth with missing advanced metrics and missing player box is `REDUCED_MATCH_DEPTH`;
 - catalogue-season disagreement with internally consistent direct match evidence is `CATALOGUE_METADATA_STALE`;
 - only after canonical identity and relevant pagination are exhausted may a true unsupported/no-data conclusion be considered.
 
@@ -151,11 +165,11 @@ High-depth first samples:
 Strong broad coverage with advanced-metric caveat:
 - Norway Eliteserien — 38 stats, 18-player box sample, big chances present, xG/xA absent in sampled match.
 
-Reduced-depth first sample:
-- Bulgaria First League — 22 starters, only 11 team stats, empty player box score.
+Reduced-depth first samples:
+- Bulgaria First League — 22 starters, 11 team stats, empty player box score;
+- South Korea K League 1 — 22 starters, 15 basic team stats, empty player box score, no xG/xA/big-chances/key-pass/final-third/tackle/interception features in sampled match.
 
 Current sample pending:
-- Türkiye Süper Lig — current season has not yet produced a completed fixture as of 2026-08-11;
-- South Korea K League 1 — 2026 match ingestion verified and completed fixtures exist; depth sample pending.
+- Türkiye Süper Lig — current season has not yet produced a completed fixture as of 2026-08-11.
 
 No final league grade is assigned from one match. Repeated samples and coverage consistency remain mandatory. League-level data quality must ultimately influence prediction confidence rather than allowing missing detailed data to be silently treated as complete.
