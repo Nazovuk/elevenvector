@@ -1,6 +1,6 @@
 # William Hill Odds & Actionability Layer
 
-**Status:** Gate 1 design — empirical validation in progress
+**Status:** Gate 1 design — core market access empirically verified
 
 ## Product role
 
@@ -19,66 +19,50 @@ All other lower divisions remain excluded from the default prediction universe e
 - `WH_ASSUMED` — fixture is in the ElevenVector allowlist but William Hill evidence is unavailable, unsupported, quota-limited or absent from the odds provider. The fixture remains analysable but the UI must not falsely claim bookmaker confirmation.
 - `WH_UNAVAILABLE` — reliable live evidence explicitly establishes that William Hill does not currently offer the fixture/market. This state must not be inferred merely from provider catalogue gaps.
 
-Market-level evidence is separate from fixture-level evidence. A fixture may be confirmed for 1X2 while BTTS is unknown/unavailable.
+Market-level evidence is separate from fixture-level evidence. A fixture may be confirmed for 1X2 while BTTS or totals are unknown.
 
-## The Odds API empirical finding — 2026-08-11
+## The Odds API empirical findings — 2026-08-11
 
-The Odds API Starter/free account was tested using the active J League competition and explicit `bookmakers=williamhill&markets=h2h` filtering.
+The Odds API free account was tested using the current J League competition and explicit William Hill filtering.
 
-Observed result:
-- 10 J League events returned by the endpoint;
-- 8 contained William Hill H2H/1X2 markets;
-- decimal home/draw/away prices were returned;
-- response quota headers reported `x-requests-last: 1`, `x-requests-used: 1`, `x-requests-remaining: 499`.
+Verified on Tokyo Verdy vs Kashiwa Reysol:
+- H2H / 1X2: YES;
+- BTTS Yes/No: YES;
+- Over/Under 2.5: YES.
 
-Therefore The Odds API is empirically verified as a working William Hill UK 1X2 source for at least J League current-season events.
+Observed William Hill prices in the tests:
+- 1X2: Tokyo Verdy 4.20, Draw 3.20, Kashiwa Reysol 1.85;
+- BTTS: Yes 2.00, No 1.73;
+- O/U 2.5: Over 2.20, Under 1.60.
 
-The fact that 8 of 10 returned events had William Hill does **not** prove the other two are unavailable at William Hill. Provider/bookmaker timing and mapping can differ. Absence from a single response is not sufficient evidence for `WH_UNAVAILABLE`.
+Each single-market request consumed exactly one credit. After all three market tests the response headers showed `x-requests-used: 3` and `x-requests-remaining: 497` from the 500-credit monthly allowance.
 
-## The Odds API competition catalogue finding
+Therefore The Odds API is empirically verified as a working William Hill source for all three ElevenVector priority benchmark markets where its competition catalogue supports the fixture.
 
-The current soccer catalogue exposed 42 active competitions. It includes useful ElevenVector competitions such as:
-- EPL;
-- Championship;
-- Bundesliga;
-- 2. Bundesliga;
-- Ligue 1;
-- Ligue 2;
-- Austria Bundesliga;
-- Belgium First Division;
-- Brazil Serie A;
-- Denmark Superliga;
-- Eredivisie;
-- Finland Veikkausliiga;
-- Greece Super League;
-- Italy Serie A;
-- Japan J League;
-- South Korea K League 1;
-- Mexico Liga MX;
-- MLS;
-- Norway Eliteserien;
-- Poland Ekstraklasa;
-- Portugal Primeira Liga;
-- Argentina Primera División;
-- Chile Primera División;
-- Russia Premier League;
-- Spain La Liga;
-- Sweden Allsvenskan;
-- China Super League;
-- Türkiye Super League.
+## Odds-API.io empirical findings — 2026-08-11
 
-However it does not currently expose the complete ElevenVector universe. Examples absent from the observed catalogue include Bulgaria First League, Serbia Super Liga, Switzerland Super League, Uruguay Primera División and Bolivia Primera División.
+A William Hill-filtered `/events` request returned 725 events across 117 leagues. The result included many ElevenVector target competitions, including Bulgaria Parva Liga, England Championship, Germany 2. Bundesliga, France Ligue 2, Austria Bundesliga, Norway Eliteserien, Japan J League, South Korea K League 1, China Super League, Brazil Serie A, Argentina top flight and Uruguay Primera División.
 
-Therefore The Odds API must be treated as a **William Hill overlay**, not as the canonical fixture-discovery provider.
+The full league catalogue also contains:
+- Serbia — Super Liga;
+- Switzerland — Super League;
+- Bolivia — División Profesional.
 
-## Required market coverage
+A direct William Hill odds request for Tokyo Verdy vs Kashiwa Reysol returned one market under the current free entitlement:
+- `ML` with home/draw/away prices.
 
-Priority markets:
-1. H2H / 1X2;
-2. BTTS Yes/No;
-3. Over/Under 2.5 as a useful secondary benchmark.
+No BTTS or totals market was empirically returned from Odds-API.io for that event under the current free setup. Therefore market breadth must not be inferred from provider-level claims.
 
-The existence and cost of BTTS/alternate market access must be empirically tested. A provider-level statement that additional markets exist is not enough to mark William Hill BTTS as operationally supported.
+Current role:
+- Odds-API.io: primary candidate for broad William Hill event discovery and 1X2;
+- The Odds API: verified source for 1X2 plus selected-event BTTS and O/U 2.5;
+- `WH_ASSUMED`: fallback when an allowed fixture cannot be confirmed through available odds providers.
+
+## Competition identity safety rule
+
+Provider league names must never be matched by broad substring rules such as `serie a` or `premier league`. Empirical audit demonstrated that such matching can accidentally include women's, youth, amateur or lower-division competitions.
+
+Production mapping must use exact canonical provider league slug/ID mappings maintained by ElevenVector.
 
 ## Price transformation
 
@@ -92,34 +76,33 @@ For a three-way 1X2 market:
 
 The normalized fair probabilities become a market benchmark, not ground truth.
 
+Equivalent margin-removal policy for BTTS and totals will be defined in the modelling gate.
+
 ElevenVector may later calculate:
 - model probability;
 - William Hill normalized fair probability;
 - probability edge in percentage points;
 - offered decimal odds;
 - model-implied fair odds;
-- expected value, subject to the final decision-model design.
+- expected value, subject to final model design.
 
-## Quota rule
+## Quota and routing rule
 
-The observed free account exposes 500 monthly request credits. Odds requests must therefore be cached and demand-driven. The product must not poll every league continuously.
+The product must be demand-driven and cache-aware.
 
 Intended flow:
-1. Highlightly/current fixture source discovers the canonical daily fixture universe.
-2. ElevenVector filters to the competition allowlist.
-3. The Odds API is queried only for supported competitions and useful refresh moments.
-4. William Hill odds are cached with timestamps.
-5. Unsupported catalogue competitions remain `WH_ASSUMED` unless another reliable William Hill source is available.
-6. Deep odds/market refreshes occur for user-selected or shortlisted matches rather than every global fixture.
+1. Highlightly/current football source discovers the canonical daily fixture universe.
+2. ElevenVector filters by exact canonical competition allowlist.
+3. Odds-API.io is used for broad William Hill confirmation and 1X2 where available.
+4. The Odds API is used selectively for supported fixtures, especially BTTS and O/U 2.5 on user-selected or shortlisted matches.
+5. Odds are cached with provider timestamp and retrieval timestamp.
+6. Missing odds evidence does not remove an otherwise eligible fixture; it remains `WH_ASSUMED` unless explicit unavailability is proven.
 
-## Open Gate 1 questions
+## Remaining Gate 1 odds questions
 
-- William Hill H2H coverage rate across representative major/small competitions.
-- BTTS market availability through The Odds API and its request-credit economics.
-- Over/Under 2.5 availability and cost.
-- Odds freshness/timestamps and appropriate cache TTL.
-- Whether a second free source can cover William Hill in competitions missing from The Odds API catalogue.
-- Mapping quality between Highlightly fixtures and The Odds API event identities/team names.
-- Handling postponements, neutral venues and renamed teams.
+- Cross-provider fixture/team identity mapping quality against Highlightly.
+- Odds freshness and appropriate cache TTL.
+- Representative William Hill coverage rate across major and smaller target competitions.
+- Handling postponements, neutral venues, renamed teams and duplicate provider competitions.
 
-No final production provider decision is made until these are tested.
+Core William Hill market accessibility is now sufficiently proven to move the main Gate 1 effort back to football-data coverage and quality.
