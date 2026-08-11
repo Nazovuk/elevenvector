@@ -1,0 +1,20 @@
+name: elevenvector
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    ports:
+      - "127.0.0.1:54329:5432"
+    environment:
+      POSTGRES_DB: elevenvector
+      POSTGRES_HOST_AUTH_METHOD: trust
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d elevenvector"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+    volumes:
+      - elevenvector-postgres-data:/var/lib/postgresql/data
+
+volumes:
+  elevenvector-postgres-data:

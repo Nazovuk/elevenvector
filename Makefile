@@ -1,7 +1,10 @@
 PYTHON ?= python3
 PYTHON_EXEC := $(if $(findstring /,$(PYTHON)),$(abspath $(PYTHON)),$(PYTHON))
+COMPOSE ?= docker compose
+DB_URL ?= postgresql://postgres@127.0.0.1:54329/elevenvector
 
-.PHONY: verify repository-sanity secret-guard python-test python-lint python-format-check typecheck
+.PHONY: verify repository-sanity secret-guard python-test python-lint python-format-check typecheck \
+	db-up db-wait db-migrate db-reset db-test db-down
 
 verify: repository-sanity secret-guard python-lint python-format-check python-test typecheck
 
@@ -22,3 +25,29 @@ python-format-check:
 
 typecheck:
 	npm run typecheck
+
+db-up:
+	$(COMPOSE) up -d postgres
+
+db-wait:
+	@for attempt in $$(seq 1 30); do \
+		if $(COMPOSE) exec -T postgres pg_isready -U postgres -d elevenvector >/dev/null; then exit 0; fi; \
+		sleep 1; \
+	done; \
+	echo "PostgreSQL did not become ready within 30 seconds." >&2; \
+	exit 1
+
+db-migrate:
+	$(PYTHON_EXEC) tools/db/migrate.py --database-url "$(DB_URL)"
+
+db-reset:
+	$(COMPOSE) down --volumes --remove-orphans
+	$(MAKE) db-up
+	$(MAKE) db-wait
+	$(MAKE) db-migrate
+
+db-test: db-reset
+	cd python && ELEVENVECTOR_DATABASE_URL="$(DB_URL)" $(PYTHON_EXEC) -m pytest -m database
+
+db-down:
+	$(COMPOSE) down --remove-orphans

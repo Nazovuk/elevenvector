@@ -1,0 +1,4 @@
+{
+  "identity_policy_version": "identity-policy-v1.0.0",
+  "fixture_kickoff_tolerance_minutes": 15
+}

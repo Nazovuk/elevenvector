@@ -8,7 +8,9 @@ version = "0.1.0"
 description = "Deterministic quantitative foundation for ElevenVector."
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+  "psycopg[binary]>=3.2,<4",
+]
 
 [project.optional-dependencies]
 dev = [
@@ -17,9 +19,12 @@ dev = [
 ]
 
 [tool.pytest.ini_options]
-addopts = "-q"
+addopts = "-q -m 'not database'"
 testpaths = ["tests"]
 pythonpath = ["src"]
+markers = [
+  "database: requires an explicitly configured local PostgreSQL database",
+]
 
 [tool.ruff]
 target-version = "py313"

@@ -10,11 +10,13 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = ROOT / "packages" / "contracts" / "version-manifest.json"
+IDENTITY_POLICY_PATH = ROOT / "packages" / "contracts" / "identity-policy.json"
 REQUIRED_PATHS = (
     ROOT / "python" / "pyproject.toml",
     ROOT / "python" / "src" / "elevenvector_quantitative" / "__init__.py",
     ROOT / "apps" / "web" / "tsconfig.json",
     MANIFEST_PATH,
+    IDENTITY_POLICY_PATH,
     ROOT / ".env.example",
 )
 REQUIRED_MANIFEST_KEYS = (
@@ -52,6 +54,21 @@ def main() -> int:
     ]
     if invalid:
         print(f"repository sanity failed: invalid manifest keys: {', '.join(invalid)}", file=sys.stderr)
+        return 1
+
+    try:
+        identity_policy = json.loads(IDENTITY_POLICY_PATH.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        print(f"repository sanity failed: invalid identity policy: {error.msg}", file=sys.stderr)
+        return 1
+
+    if (
+        not isinstance(identity_policy.get("identity_policy_version"), str)
+        or not identity_policy["identity_policy_version"].strip()
+        or not isinstance(identity_policy.get("fixture_kickoff_tolerance_minutes"), int)
+        or identity_policy["fixture_kickoff_tolerance_minutes"] <= 0
+    ):
+        print("repository sanity failed: invalid identity policy", file=sys.stderr)
         return 1
 
     print("repository sanity: ok")

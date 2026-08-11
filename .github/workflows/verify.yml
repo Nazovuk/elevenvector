@@ -12,6 +12,21 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: elevenvector
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d elevenvector"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    env:
+      ELEVENVECTOR_DATABASE_URL: postgresql://postgres@127.0.0.1:5432/elevenvector
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -26,3 +41,7 @@ jobs:
         run: npm ci
       - name: Run canonical verifier
         run: make verify PYTHON=python
+      - name: Apply canonical database migrations
+        run: python tools/db/migrate.py --database-url "$ELEVENVECTOR_DATABASE_URL"
+      - name: Run database integration tests
+        run: cd python && python -m pytest -m database

@@ -10,6 +10,7 @@ __pycache__/
 .ruff_cache/
 .cache/
 data/
+db/.local/
 *.egg-info/
 dist/
 build/

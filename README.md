@@ -6,10 +6,11 @@ ElevenVector is a private, personal football decision-support system for analysi
 
 ## Project status
 
-**M0 FOUNDATION.** The repository now contains only the minimal local tooling,
-versioning and package/workspace scaffolding required before application work.
-No football model, database schema, provider integration, UI, authentication,
-AI feature or deployment has been implemented.
+**M1 CANONICAL IDENTITY + PERSISTENCE.** The repository contains the M0
+tooling foundation plus local PostgreSQL migrations, canonical identity tables,
+provider mapping/ledger foundations and deterministic identity-resolution
+primitives. It contains no provider integration, ingestion, model, UI,
+authentication, AI feature or deployment.
 
 The project continues to follow a strict sequence:
 
@@ -37,3 +38,23 @@ secret-safety checks; it makes no provider, AI, paid-service or network calls.
 Provider credentials belong only in an ignored local environment file such as
 `.env.local`. Copy `.env.example` for the supported variable names; no provider
 credential is required for M0 verification.
+
+## Local PostgreSQL workflow
+
+M1 uses an optional, pinned PostgreSQL Docker service because it exercises real
+PostgreSQL semantics without a hosted database. Native PostgreSQL may be used
+by supplying `DB_URL`; no cloud database is required.
+
+```sh
+make db-up
+make db-wait
+make db-migrate PYTHON=.venv/bin/python
+make db-test PYTHON=.venv/bin/python
+make db-reset PYTHON=.venv/bin/python
+make db-down
+```
+
+`make db-test` performs a disposable local database reset, applies the ordered
+SQL migrations and runs database integration tests. It makes no provider or AI
+request; Docker may download the free PostgreSQL image when it is not already
+available locally.
