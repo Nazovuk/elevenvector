@@ -81,27 +81,36 @@ Observed:
 Interpretation: strong operational depth.
 
 ### Türkiye — Süper Lig
-The first direct-league Wave 2 query returned no completed fixture.
+Provider identity was resolved to league ID `173537`, country `Turkey`, and season `2026` is present.
 
-This is **not** evidence of unsupported coverage. Before assigning any league-grade interpretation, Gate 1 must verify the provider's exact country/league naming and season mapping via the Highlightly `/leagues` catalogue, then retry fixture discovery with the returned canonical identifiers/names.
+A direct `/matches?leagueId=173537&season=2026&limit=100` query returned 100 records, all `Not started`, spanning 2026-09-06 through 2026-12-13. Response pagination reported `totalCount=135`, `offset=0`, `limit=100`.
+
+Interpretation: the earlier zero-finished result was a pagination artifact, not a coverage failure. The remaining 35 records must be fetched with `offset=100`; only after pagination is exhausted may a true no-finished-fixture conclusion be made.
 
 ### Norway — Eliteserien
-The first direct-league Wave 2 query returned no completed fixture.
+Provider identity was resolved to league ID `88437`, country `Norway`, and season `2026` is present.
 
-This is **not** evidence of unsupported coverage. Exact league/country/season identity must be verified from the provider catalogue before retrying.
+A direct `/matches?leagueId=88437&season=2026&limit=100` query returned 100 records, all `Not started`, spanning 2026-08-30 through 2026-12-13. Response pagination reported `totalCount=240`, `offset=0`, `limit=100`.
+
+Interpretation: the earlier zero-finished result was a pagination artifact, not a coverage failure. Additional pages must be fetched with `offset=100` and, if needed, `offset=200` until a finished sample is found or pagination is exhausted.
 
 ### South Korea — K League 1
-The first direct-league Wave 2 query returned no completed fixture.
+Provider identity was resolved to league ID `249276`, country `South Korea`. The returned season list showed 2020–2025 but did not include 2026.
 
-This is **not** evidence of unsupported coverage. Exact league/country/season identity must be verified from the provider catalogue before retrying.
+Interpretation: this remains a genuine season/freshness anomaly requiring separate investigation. It is not equivalent to the Türkiye/Norway pagination issue.
 
-## Audit-harness correction
+## Audit-harness corrections
 
 The first cross-league harness used repeated date queries to discover completed fixtures. That is quota-inefficient and can create false `NOT_FOUND` results when no match exists inside the chosen date window.
 
-Highlightly's `/matches` route supports direct filtering by country/league/season, and the `/leagues` route exposes provider competition identity and seasons. Future cross-league discovery must first resolve exact provider league identity and season mapping, then query matches once. Date-by-date scanning is deprecated for this audit.
+Highlightly's `/matches` route supports direct filtering by country/league/season, and the `/leagues` route exposes provider competition identity and seasons. Future cross-league discovery must first resolve exact provider league identity and season mapping, then query matches by canonical league ID.
 
-A `NO FINISHED FIXTURE` result from an unverified free-text country/league name is classified as `IDENTITY_UNRESOLVED`, not `UNSUPPORTED`.
+A second correction is now mandatory: **pagination must be exhausted or intentionally traversed until the desired evidence is found.** A `NO FINISHED FIXTURE` result from the first page alone is invalid whenever `pagination.totalCount > offset + returned_count`.
+
+Therefore:
+- free-text identity failures are `IDENTITY_UNRESOLVED`, not `UNSUPPORTED`;
+- first-page zero-finished results with more pages are `PAGINATION_INCOMPLETE`, not `UNSUPPORTED`;
+- only after canonical identity and relevant pagination are exhausted may a true unsupported/no-data conclusion be considered.
 
 ## Current provisional picture
 
@@ -117,9 +126,11 @@ High-depth first samples:
 Reduced-depth first sample:
 - Bulgaria First League — 22 starters, only 11 team stats, empty player box score.
 
-Identity/sample unresolved:
+Pagination/sample unresolved:
 - Türkiye Süper Lig;
-- Norway Eliteserien;
+- Norway Eliteserien.
+
+Season/freshness unresolved:
 - South Korea K League 1.
 
 No final league grade is assigned from one match. Repeated samples and coverage consistency remain mandatory. League-level data quality must ultimately influence prediction confidence rather than allowing missing detailed data to be silently treated as complete.
