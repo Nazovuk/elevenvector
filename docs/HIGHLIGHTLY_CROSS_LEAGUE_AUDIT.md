@@ -81,23 +81,25 @@ Observed:
 Interpretation: strong operational depth.
 
 ### Türkiye — Süper Lig
-Provider identity was resolved to league ID `173537`, country `Turkey`, and season `2026` is present.
+Provider identity is league ID `173537`, country `Turkey`, season `2026`.
 
-A direct `/matches?leagueId=173537&season=2026&limit=100` query returned 100 records, all `Not started`, spanning 2026-09-06 through 2026-12-13. Response pagination reported `totalCount=135`, `offset=0`, `limit=100`.
+Pagination was fully inspected. Page 0 contained 100 `Not started` records spanning 2026-09-06 through 2026-12-13. The final page at `offset=100` contained the remaining 35 records, also all `Not started`, spanning 2026-08-14 through 2026-09-06.
 
-Interpretation: the earlier zero-finished result was a pagination artifact, not a coverage failure. The remaining 35 records must be fetched with `offset=100`; only after pagination is exhausted may a true no-finished-fixture conclusion be made.
+Therefore the provider has the 2026 competition and schedule, but as of the audit date 2026-08-11 the league has no completed current-season fixture because its returned schedule begins on 2026-08-14.
+
+Classification: `PRESEASON_NO_COMPLETED_SAMPLE_YET`, not unsupported and not a pagination problem. Current-season fixture discovery is operational. Match-depth quality should be sampled after the first completed round; a previous-season sample may be used only as structural evidence and must be labelled as such.
 
 ### Norway — Eliteserien
-Provider identity was resolved to league ID `88437`, country `Norway`, and season `2026` is present.
+Provider identity is league ID `88437`, country `Norway`, season `2026`.
 
-A direct `/matches?leagueId=88437&season=2026&limit=100` query returned 100 records, all `Not started`, spanning 2026-08-30 through 2026-12-13. Response pagination reported `totalCount=240`, `offset=0`, `limit=100`.
+Page 0 contained 100 future fixtures. Page `offset=100` contained 100 records: 11 `Not started` and 89 `Finished`. The most recent completed fixture in that page was Kristiansund BK vs Molde, 2026-08-09, fixture `1272012610`.
 
-Interpretation: the earlier zero-finished result was a pagination artifact, not a coverage failure. Additional pages must be fetched with `offset=100` and, if needed, `offset=200` until a finished sample is found or pagination is exhausted.
+Classification: current-season completed sample found. Lineup/statistics/box-score depth still needs to be measured on fixture `1272012610`.
 
 ### South Korea — K League 1
 Provider identity was resolved to league ID `249276`, country `South Korea`. The returned season list showed 2020–2025 but did not include 2026.
 
-Interpretation: this remains a genuine season/freshness anomaly requiring separate investigation. It is not equivalent to the Türkiye/Norway pagination issue.
+Interpretation: this remains a genuine season/freshness anomaly requiring separate investigation. It is not equivalent to the Türkiye preseason state or the Norway pagination issue.
 
 ## Audit-harness corrections
 
@@ -105,11 +107,14 @@ The first cross-league harness used repeated date queries to discover completed 
 
 Highlightly's `/matches` route supports direct filtering by country/league/season, and the `/leagues` route exposes provider competition identity and seasons. Future cross-league discovery must first resolve exact provider league identity and season mapping, then query matches by canonical league ID.
 
-A second correction is now mandatory: **pagination must be exhausted or intentionally traversed until the desired evidence is found.** A `NO FINISHED FIXTURE` result from the first page alone is invalid whenever `pagination.totalCount > offset + returned_count`.
+Pagination must be exhausted or intentionally traversed until the desired evidence is found. A `NO FINISHED FIXTURE` result from the first page alone is invalid whenever `pagination.totalCount > offset + returned_count`.
+
+The audit must also distinguish a real preseason state from missing data. If all pages are exhausted, canonical league/season identity is valid, future fixtures are present, and the earliest fixture date is after the audit timestamp, the state is `PRESEASON_NO_COMPLETED_SAMPLE_YET` rather than unsupported.
 
 Therefore:
 - free-text identity failures are `IDENTITY_UNRESOLVED`, not `UNSUPPORTED`;
 - first-page zero-finished results with more pages are `PAGINATION_INCOMPLETE`, not `UNSUPPORTED`;
+- canonical future schedule with season not yet started is `PRESEASON_NO_COMPLETED_SAMPLE_YET`;
 - only after canonical identity and relevant pagination are exhausted may a true unsupported/no-data conclusion be considered.
 
 ## Current provisional picture
@@ -126,9 +131,9 @@ High-depth first samples:
 Reduced-depth first sample:
 - Bulgaria First League — 22 starters, only 11 team stats, empty player box score.
 
-Pagination/sample unresolved:
-- Türkiye Süper Lig;
-- Norway Eliteserien.
+Current sample pending:
+- Norway Eliteserien — fixture resolved, depth audit pending;
+- Türkiye Süper Lig — current season has not yet produced a completed fixture as of 2026-08-11.
 
 Season/freshness unresolved:
 - South Korea K League 1.
