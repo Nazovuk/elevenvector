@@ -7,7 +7,7 @@
   "model_artifact_version": "UNASSIGNED",
   "calibration_version": "UNASSIGNED",
   "quality_policy_version": "quality-policy-v1.0.0",
-  "devig_version": "UNASSIGNED",
+  "devig_version": "proportional-devig-v1.0.0",
   "decision_policy_version": "UNASSIGNED",
   "cost_policy_version": "cost-policy-v1.0.0",
   "acquisition_contract_version": "acquisition-v1.0.0",
@@ -23,6 +23,14 @@
   "model_registry_policy_version": "registry-policy-v1.0.0",
   "promotion_policy_version": "promotion-policy-v1.0.0",
   "prediction_snapshot_schema_version": "prediction-snapshot-v1.0.0",
+  "william_hill_evidence_schema_version": "william-hill-evidence-v1.0.0",
+  "market_quote_schema_version": "market-quote-v1.0.0",
+  "market_snapshot_schema_version": "market-snapshot-v1.0.0",
+  "market_intelligence_schema_version": "market-intelligence-v1.0.0",
+  "market_freshness_policy_version": "market-freshness-v1.0.0",
+  "provider_market_normalization_policy_version": "provider-market-normalization-v1.0.0",
+  "market_consistency_policy_version": "market-consistency-v1.0.0",
+  "market_routing_policy_version": "market-routing-v1.0.0",
   "provider_mapping_version": "provider-mapping-v1.0.0",
   "ai_extraction_schema_version": "UNASSIGNED"
 }

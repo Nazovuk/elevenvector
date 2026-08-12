@@ -245,7 +245,7 @@ def test_m7_migration_chain_artifacts_and_calibrators_are_immutable(
         ).fetchall()
     }
     assert expected_tables <= tables
-    assert migrations[-1] == ("0005_m7_model_registry.sql",)
+    assert ("0005_m7_model_registry.sql",) in migrations
     assert {
         "model_artifacts_immutable",
         "calibration_artifacts_immutable",
