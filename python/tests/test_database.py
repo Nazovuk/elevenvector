@@ -14,6 +14,11 @@ from elevenvector_quantitative.features import (
     FeatureState,
     PredictionStage,
 )
+from elevenvector_quantitative.goal_model import (
+    ModelDiagnosticCode,
+    infer_goal_model,
+    input_from_feature_snapshot,
+)
 from elevenvector_quantitative.identity import IdentityResolutionState, ProviderEntityType
 
 # ruff: noqa: E501
@@ -464,6 +469,13 @@ def test_m4_feature_snapshots_are_cutoff_safe_local_and_immutable(
     assert first.provenance_summary["network_calls"] == 0
     assert first.features["home"]["form.xg_residual_for_short"].state is not FeatureState.OBSERVED
     assert connection.execute("SELECT count(*) FROM feature_snapshots").fetchone()[0] == 1
+    model_input = input_from_feature_snapshot(first)
+    assert model_input.eligibility.code is ModelDiagnosticCode.OK
+    assert model_input.input is not None
+    raw_prediction = infer_goal_model(model_input.input)
+    assert raw_prediction.eligibility.code is ModelDiagnosticCode.OK
+    assert raw_prediction.result is not None
+    assert raw_prediction.result.data_class is first.data_class
 
     after_correction = engine.build_snapshot(
         fixture_id=target_fixture_id,
