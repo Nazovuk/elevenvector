@@ -8,7 +8,8 @@
   "quality_policy_version": "UNASSIGNED",
   "devig_version": "UNASSIGNED",
   "decision_policy_version": "UNASSIGNED",
-  "cost_policy_version": "UNASSIGNED",
+  "cost_policy_version": "cost-policy-v1.0.0",
+  "acquisition_contract_version": "acquisition-v1.0.0",
   "provider_mapping_version": "provider-mapping-v1.0.0",
   "ai_extraction_schema_version": "UNASSIGNED"
 }

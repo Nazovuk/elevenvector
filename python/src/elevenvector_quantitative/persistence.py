@@ -1,4 +1,5 @@
 """Thin PostgreSQL primitives for M1 identity-mapping persistence."""
+# ruff: noqa: E501
 
 from __future__ import annotations
 
@@ -10,7 +11,203 @@ from uuid import UUID
 import psycopg
 from psycopg.rows import dict_row
 
+from .acquisition import AcquisitionStatus, CacheEntry, ProviderRequestRecord, UsageRecord
 from .identity import IdentityResolutionState, ProviderEntityType
+
+
+def persist_acquisition_records(
+    connection: psycopg.Connection[Any],
+    *,
+    provider: str,
+    operation: str,
+    endpoint: str,
+    fingerprint: str,
+    request_metadata: dict[str, Any],
+    status: str,
+    http_status: int | None,
+    quota_metadata: dict[str, Any],
+    response_hash: str | None,
+    cache_status: str,
+    reason: str,
+    units: int,
+    pricing_version: str,
+) -> tuple[UUID, UUID]:
+    """Persist one actual attempt and its linked free-tier usage record safely."""
+
+    with connection.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(
+            """
+            INSERT INTO usage_ledger (
+                provider, service, endpoint_or_model, reason, cache_status, actual_units,
+                actual_cost, currency, pricing_version, quota_after, approval_mode
+            ) VALUES (%s, %s, %s, %s, %s, %s, 0, 'GBP', %s, %s::jsonb, 'FREE_ONLY')
+            RETURNING operation_id
+            """,
+            (
+                provider,
+                provider,
+                operation,
+                reason,
+                cache_status,
+                units,
+                pricing_version,
+                json.dumps(quota_metadata, sort_keys=True),
+            ),
+        )
+        usage_id = cursor.fetchone()["operation_id"]
+        cursor.execute(
+            """
+            INSERT INTO provider_requests (
+                provider, endpoint, operation, request_fingerprint, completed_at, result_state,
+                http_status, quota_metadata, usage_operation_id, response_hash, request_metadata
+            ) VALUES (%s, %s, %s, %s, CURRENT_TIMESTAMP, %s, %s, %s::jsonb, %s, %s, %s::jsonb)
+            RETURNING id
+            """,
+            (
+                provider,
+                endpoint,
+                operation,
+                fingerprint,
+                _provider_request_state(status),
+                http_status,
+                json.dumps(quota_metadata, sort_keys=True),
+                usage_id,
+                response_hash,
+                json.dumps(request_metadata, sort_keys=True),
+            ),
+        )
+        request_id = cursor.fetchone()["id"]
+    return request_id, usage_id
+
+
+def _provider_request_state(status: str) -> str:
+    if status in {"SUCCESS_DATA", "SUCCESS_EMPTY"}:
+        return "SUCCEEDED"
+    if status == "RATE_LIMITED":
+        return "RATE_LIMITED"
+    if status in {"QUOTA_BLOCKED", "NETWORK_DISABLED", "OFFLINE_CACHE_MISS"}:
+        return "REJECTED"
+    return "FAILED"
+
+
+class PostgresAcquisitionStore:
+    """Focused durable M2 cache/request/usage store for an existing connection.
+
+    It stores provider-shaped cache payloads only under the caller's explicit
+    retention state.  All request metadata arrives pre-sanitised from the
+    acquisition service, never as a credential-bearing URL.
+    """
+
+    def __init__(self, connection: psycopg.Connection[Any]) -> None:
+        self.connection = connection
+        self._usage_ids: dict[str, UUID] = {}
+
+    def get_cache(self, fingerprint: str) -> CacheEntry | None:
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                "SELECT * FROM provider_response_cache WHERE request_fingerprint = %s",
+                (fingerprint,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            return None
+        return CacheEntry(
+            fingerprint=row["request_fingerprint"],
+            provider=row["provider"],
+            operation=row["operation"],
+            payload=row["payload"],
+            response_hash=row["response_hash"],
+            observed_at=row["observed_at"],
+            provider_updated_at=row["provider_updated_at"],
+            expires_at=row["expires_at"],
+            status=AcquisitionStatus(row["status"]),
+            schema_version=row["schema_version"],
+            fingerprint_version=row["fingerprint_version"],
+            retention_state=row["retention_state"],
+        )
+
+    def put_cache(self, entry: CacheEntry) -> None:
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO provider_response_cache (
+                    request_fingerprint, provider, operation, payload, response_hash, observed_at,
+                    provider_updated_at, expires_at, status, schema_version, fingerprint_version, retention_state
+                ) VALUES (%s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (request_fingerprint) DO UPDATE SET
+                    payload = EXCLUDED.payload, response_hash = EXCLUDED.response_hash,
+                    observed_at = EXCLUDED.observed_at, provider_updated_at = EXCLUDED.provider_updated_at,
+                    expires_at = EXCLUDED.expires_at, status = EXCLUDED.status,
+                    schema_version = EXCLUDED.schema_version, fingerprint_version = EXCLUDED.fingerprint_version,
+                    retention_state = EXCLUDED.retention_state, updated_at = CURRENT_TIMESTAMP
+                """,
+                (
+                    entry.fingerprint,
+                    entry.provider,
+                    entry.operation,
+                    json.dumps(entry.payload, sort_keys=True),
+                    entry.response_hash,
+                    entry.observed_at,
+                    entry.provider_updated_at,
+                    entry.expires_at,
+                    entry.status.value,
+                    entry.schema_version,
+                    entry.fingerprint_version,
+                    entry.retention_state,
+                ),
+            )
+
+    def record_usage(self, record: UsageRecord) -> None:
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                INSERT INTO usage_ledger (
+                    provider, service, endpoint_or_model, reason, cache_status, actual_units, actual_cost,
+                    currency, pricing_version, quota_before, quota_after, approval_mode, occurred_at
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, 'GBP', %s, %s::jsonb, %s::jsonb, 'FREE_ONLY', %s)
+                RETURNING operation_id
+                """,
+                (
+                    record.provider,
+                    record.provider,
+                    record.operation,
+                    record.reason,
+                    record.cache_state.value,
+                    record.units,
+                    record.cost,
+                    record.pricing_version,
+                    json.dumps(record.quota_before.safe_dict(), sort_keys=True),
+                    json.dumps(record.quota_after.safe_dict(), sort_keys=True),
+                    record.occurred_at,
+                ),
+            )
+            self._usage_ids[record.id] = cursor.fetchone()["operation_id"]
+
+    def record_provider_request(self, record: ProviderRequestRecord) -> None:
+        with self.connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO provider_requests (
+                    provider, endpoint, operation, request_fingerprint, requested_at, completed_at, result_state,
+                    http_status, quota_metadata, usage_operation_id, response_hash, request_metadata
+                ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s::jsonb)
+                """,
+                (
+                    record.provider,
+                    record.endpoint,
+                    record.operation,
+                    record.fingerprint,
+                    record.requested_at,
+                    record.completed_at,
+                    _provider_request_state(record.status.value),
+                    record.http_status,
+                    json.dumps(record.quota.safe_dict(), sort_keys=True),
+                    self._usage_ids.get(record.id.replace("request", "usage")),
+                    record.response_hash,
+                    json.dumps(record.request_metadata, sort_keys=True),
+                ),
+            )
+
 
 TARGET_COLUMNS: dict[ProviderEntityType, str] = {
     ProviderEntityType.COMPETITION: "competition_id",

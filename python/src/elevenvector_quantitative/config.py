@@ -6,6 +6,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 
 
 class EnvironmentCategory(StrEnum):
@@ -66,3 +67,27 @@ def format_readiness_report(readiness: tuple[EnvironmentReadiness, ...]) -> str:
         f"({item.category.value})"
         for item in readiness
     )
+
+
+def load_local_environment(path: Path | None = None) -> dict[str, str]:
+    """Load simple local dotenv assignments only for explicit local commands.
+
+    This function deliberately returns no diagnostic output.  Callers must use
+    ``inspect_environment`` for safe readiness reporting rather than printing
+    this mapping or its values.
+    """
+
+    env_path = path or Path.cwd() / ".env.local"
+    values = dict(os.environ)
+    if not env_path.is_file():
+        return values
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, value = line.split("=", 1)
+        name = name.strip()
+        value = value.strip().strip('"').strip("'")
+        if name and name not in values:
+            values[name] = value
+    return values

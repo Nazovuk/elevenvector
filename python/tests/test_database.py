@@ -7,7 +7,11 @@ import pytest
 from psycopg import errors
 
 from elevenvector_quantitative.identity import IdentityResolutionState, ProviderEntityType
-from elevenvector_quantitative.persistence import ProviderMappingWrite, write_provider_mapping
+from elevenvector_quantitative.persistence import (
+    ProviderMappingWrite,
+    persist_acquisition_records,
+    write_provider_mapping,
+)
 
 pytestmark = pytest.mark.database
 DatabaseConnection = psycopg.Connection[tuple[object, ...]]
@@ -83,6 +87,57 @@ def test_migrations_created_m1_tables(connection: DatabaseConnection) -> None:
     assert ("0001_m1_identity_persistence.sql",) in migrations
 
 
+def test_m2_acquisition_cache_and_ledger_are_durable_and_secret_safe(
+    connection: DatabaseConnection,
+) -> None:
+    tables = {
+        row[0]
+        for row in connection.execute(
+            "SELECT tablename FROM pg_tables WHERE schemaname = 'public'"
+        ).fetchall()
+    }
+    assert "provider_response_cache" in tables
+    assert ("0002_m2_acquisition_cache.sql",) in connection.execute(
+        "SELECT version FROM schema_migrations"
+    ).fetchall()
+    request_id, usage_id = persist_acquisition_records(
+        connection,
+        provider="the_odds_api",
+        operation="william_hill_event_odds",
+        endpoint="/sports/soccer_japan_j_league/events/event-17/odds",
+        fingerprint=f"m2-request-{uuid4()}",
+        request_metadata={
+            "query": {"markets": "btts"},
+            "fingerprint_version": "acquisition-fingerprint-v1.0.0",
+        },
+        status="SUCCESS_DATA",
+        http_status=200,
+        quota_metadata={"used": 1, "remaining": 499, "visibility": "KNOWN"},
+        response_hash="safe-response-hash",
+        cache_status="MISS",
+        reason="database-test",
+        units=1,
+        pricing_version="cost-policy-v1.0.0",
+    )
+    connection.commit()
+    stored = connection.execute(
+        """
+        SELECT endpoint, operation, request_metadata, usage_operation_id, response_hash
+        FROM provider_requests WHERE id = %s
+        """,
+        (request_id,),
+    ).fetchone()
+    usage = connection.execute(
+        "SELECT actual_units, actual_cost FROM usage_ledger WHERE operation_id = %s", (usage_id,)
+    ).fetchone()
+    assert stored[0] == "/sports/soccer_japan_j_league/events/event-17/odds"
+    assert stored[1] == "william_hill_event_odds"
+    assert stored[2]["query"]["markets"] == "btts"
+    assert stored[3] == usage_id
+    assert stored[4] == "safe-response-hash"
+    assert usage == (1, 0)
+
+
 def test_identity_constraints_and_mapping_write_are_conflict_safe(
     connection: DatabaseConnection,
 ) -> None:
@@ -152,7 +207,7 @@ def test_identity_constraints_and_mapping_write_are_conflict_safe(
     connection.rollback()
 
 
-def test_request_deduplication_and_usage_without_cost(
+def test_provider_request_attempts_have_operations_and_link_usage_without_cost(
     connection: DatabaseConnection,
 ) -> None:
     operation_id = connection.execute(
@@ -166,19 +221,30 @@ def test_request_deduplication_and_usage_without_cost(
     connection.execute(
         """
         INSERT INTO provider_requests (
-            provider, endpoint, request_fingerprint, result_state, usage_operation_id
-        ) VALUES ('fixture-source', '/future-endpoint', %s, 'PENDING', %s)
+            provider, endpoint, operation, request_fingerprint, result_state, usage_operation_id
+        ) VALUES (
+            'fixture-source',
+            '/future-endpoint',
+            'fixture_metadata_discovery',
+            %s,
+            'PENDING',
+            %s
+        )
         """,
         (fingerprint, operation_id),
     )
     connection.commit()
 
-    with pytest.raises(errors.UniqueViolation):
-        connection.execute(
-            """
-            INSERT INTO provider_requests (provider, endpoint, request_fingerprint, result_state)
-            VALUES ('fixture-source', '/future-endpoint', %s, 'PENDING')
-            """,
-            (fingerprint,),
+    repeated_attempt = connection.execute(
+        """
+        INSERT INTO provider_requests (
+            provider, endpoint, operation, request_fingerprint, result_state
         )
-    connection.rollback()
+        VALUES ('fixture-source', '/future-endpoint', 'fixture_metadata_discovery', %s, 'PENDING')
+        RETURNING operation, request_fingerprint
+        """,
+        (fingerprint,),
+    ).fetchone()
+    connection.commit()
+
+    assert repeated_attempt == ("fixture_metadata_discovery", fingerprint)

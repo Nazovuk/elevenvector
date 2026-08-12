@@ -1,0 +1,15 @@
+{
+  "data": [
+    {
+      "id": "oio-event-17",
+      "bookmaker": {"key": "williamhill", "name": "William Hill"},
+      "market": "ML",
+      "updatedAt": "2026-08-11T10:00:00Z",
+      "outcomes": [
+        {"name": "Harbor FC", "price": 2.1},
+        {"name": "Draw", "price": 3.2},
+        {"name": "Valley FC", "price": 3.7}
+      ]
+    }
+  ]
+}

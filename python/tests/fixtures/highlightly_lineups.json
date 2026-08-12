@@ -1,0 +1,4 @@
+{
+  "homeTeam": {"initialLineup": [[{"id": "p1"}]], "substitutes": [{"id": "p12"}]},
+  "awayTeam": {"initialLineup": [[{"id": "p2"}]], "substitutes": [{"id": "p13"}]}
+}

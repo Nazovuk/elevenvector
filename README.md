@@ -6,11 +6,11 @@ ElevenVector is a private, personal football decision-support system for analysi
 
 ## Project status
 
-**M1 CANONICAL IDENTITY + PERSISTENCE.** The repository contains the M0
-tooling foundation plus local PostgreSQL migrations, canonical identity tables,
-provider mapping/ledger foundations and deterministic identity-resolution
-primitives. It contains no provider integration, ingestion, model, UI,
-authentication, AI feature or deployment.
+**M2 PROVIDER ACQUISITION LAYER.** The repository contains M0/M1 foundations
+plus one Python acquisition boundary for future provider access. Provider
+adapters preserve provider-shaped evidence and can only execute through
+cache-first, mode-gated transport, quota/reserve, retry and ledger controls.
+M3 canonical football-history ingestion has not started.
 
 The project continues to follow a strict sequence:
 
@@ -37,7 +37,28 @@ secret-safety checks; it makes no provider, AI, paid-service or network calls.
 
 Provider credentials belong only in an ignored local environment file such as
 `.env.local`. Copy `.env.example` for the supported variable names; no provider
-credential is required for M0 verification.
+credential is required for automated verification. `make verify` and
+`make acquisition-test` use fake transport/frozen JSON only, so they make zero
+provider requests and have £0.00 external cost.
+
+## M2 acquisition boundary
+
+Future external football/odds code must call an M2 provider adapter, which in
+turn calls `AcquisitionService`; no UI/model code may use a provider transport
+directly. The service fingerprints non-secret request semantics, checks an
+in-flight operation and durable cache first, records actual attempts and usage,
+and permits network activity only in `FREE_ONLY` or explicit `LIVE_ALLOWED`
+mode. It never permits automatic paid overage.
+
+The optional smoke command is separate from tests and CI. It prints only safe
+readiness/cost state by default and performs no request unless `--live` is
+given; do not use it for routine verification:
+
+```sh
+cd python
+../.venv/bin/python -m elevenvector_quantitative.smoke --provider odds_api_io
+../.venv/bin/python -m elevenvector_quantitative.smoke --provider odds_api_io --live
+```
 
 ## Local PostgreSQL workflow
 
