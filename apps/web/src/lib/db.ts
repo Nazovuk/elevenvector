@@ -1,0 +1,560 @@
+import "server-only";
+
+import { Pool, type QueryResultRow } from "pg";
+
+import type {
+  ChampionStatus,
+  CostSummary,
+  DailyFixture,
+  DataEnvelope,
+  DecisionView,
+  FixtureDetail,
+  HistoryFixture,
+  IntelligenceView,
+  MarketView,
+  PredictionView,
+  SystemStatus,
+} from "@/lib/types";
+
+declare global {
+  var elevenVectorPool: Pool | undefined;
+}
+
+const databaseUrl = process.env.DATABASE_URL?.trim();
+
+function getPool(): Pool | null {
+  if (!databaseUrl) return null;
+  if (!globalThis.elevenVectorPool) {
+    globalThis.elevenVectorPool = new Pool({
+      connectionString: databaseUrl,
+      max: 3,
+      idleTimeoutMillis: 10_000,
+      connectionTimeoutMillis: 4_000,
+      options: "-c default_transaction_read_only=on -c statement_timeout=5000",
+    });
+  }
+  return globalThis.elevenVectorPool;
+}
+
+async function query<T extends QueryResultRow>(
+  text: string,
+  values: readonly unknown[] = [],
+): Promise<DataEnvelope<T[]>> {
+  const pool = getPool();
+  if (!pool) {
+    return {
+      data: [],
+      databaseState: "NOT_CONFIGURED",
+      message: "No hosted ElevenVector database connected",
+    };
+  }
+  try {
+    const result = await pool.query<T>(text, [...values]);
+    return { data: result.rows, databaseState: "CONNECTED", message: null };
+  } catch {
+    return {
+      data: [],
+      databaseState: "UNAVAILABLE",
+      message: "Persisted ElevenVector data is temporarily unavailable",
+    };
+  }
+}
+
+function numberOrNull(value: unknown): number | null {
+  return value === null || value === undefined ? null : Number(value);
+}
+
+function iso(value: unknown): string {
+  return value instanceof Date ? value.toISOString() : String(value);
+}
+
+function stringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.map(String) : [];
+}
+
+interface FixtureRow extends QueryResultRow {
+  id: string;
+  kickoff_at: Date;
+  fixture_status: string;
+  competition: string;
+  association_code: string | null;
+  home_team: string;
+  away_team: string;
+  data_class: string | null;
+  prediction_stage: string | null;
+  prediction_role: string | null;
+  wh_state: string | null;
+  market_freshness: string | null;
+  decision_state: string | null;
+  decision_mode: string | null;
+  reason_codes: unknown;
+  feq: unknown;
+  baq: unknown;
+}
+
+function mapFixture(row: FixtureRow): DailyFixture {
+  return {
+    id: row.id,
+    kickoffAt: iso(row.kickoff_at),
+    fixtureStatus: row.fixture_status,
+    competition: row.competition,
+    associationCode: row.association_code,
+    homeTeam: row.home_team,
+    awayTeam: row.away_team,
+    dataClass: row.data_class,
+    predictionStage: row.prediction_stage,
+    predictionRole: row.prediction_role,
+    whState: row.wh_state ?? "WH_ASSUMED",
+    marketFreshness: row.market_freshness,
+    decisionState: row.decision_state ?? "WATCH",
+    decisionMode: row.decision_mode,
+    reasonCodes: stringArray(row.reason_codes),
+    feq: numberOrNull(row.feq),
+    baq: numberOrNull(row.baq),
+  };
+}
+
+const FIXTURE_SELECT = `
+  SELECT fixture.id, fixture.kickoff_at, fixture.fixture_status,
+         fixture.home_team_id, fixture.away_team_id, competition.competition_type,
+         competition.canonical_name AS competition, competition.association_code,
+         home.canonical_name AS home_team, away.canonical_name AS away_team,
+         prediction.data_class, prediction.prediction_stage,
+         prediction.registry_role AS prediction_role,
+         COALESCE(wh.evidence_state, 'WH_ASSUMED') AS wh_state,
+         market.freshness_state AS market_freshness,
+         decision.state AS decision_state, decision.mode AS decision_mode,
+         decision.reason_codes, decision.feq, decision.baq
+  FROM fixtures AS fixture
+  JOIN competition_seasons AS season ON season.id = fixture.competition_season_id
+  JOIN competitions AS competition ON competition.id = season.competition_id
+  JOIN teams AS home ON home.id = fixture.home_team_id
+  JOIN teams AS away ON away.id = fixture.away_team_id
+  LEFT JOIN LATERAL (
+    SELECT data_class, prediction_stage, registry_role
+    FROM prediction_snapshots
+    WHERE fixture_id = fixture.id
+    ORDER BY prediction_timestamp DESC, created_at DESC LIMIT 1
+  ) AS prediction ON TRUE
+  LEFT JOIN LATERAL (
+    SELECT evidence_state
+    FROM william_hill_evidence_observations
+    WHERE fixture_id = fixture.id AND evidence_scope = 'FIXTURE'
+    ORDER BY observed_at DESC, created_at DESC LIMIT 1
+  ) AS wh ON TRUE
+  LEFT JOIN LATERAL (
+    SELECT freshness_state
+    FROM market_snapshots
+    WHERE fixture_id = fixture.id
+    ORDER BY observed_at DESC, created_at DESC LIMIT 1
+  ) AS market ON TRUE
+  LEFT JOIN LATERAL (
+    SELECT state, mode, reason_codes, feq, baq
+    FROM decision_snapshots
+    WHERE fixture_id = fixture.id
+    ORDER BY (mode = 'PRODUCTION') DESC, decided_at DESC, created_at DESC LIMIT 1
+  ) AS decision ON TRUE`;
+
+export async function getDailyFixtures(day: string): Promise<DataEnvelope<DailyFixture[]>> {
+  const result = await query<FixtureRow>(
+    `${FIXTURE_SELECT}
+     WHERE (fixture.kickoff_at AT TIME ZONE 'Europe/London')::date = $1::date
+     ORDER BY fixture.kickoff_at, competition.canonical_name, home.canonical_name`,
+    [day],
+  );
+  return { ...result, data: result.data.map(mapFixture) };
+}
+
+interface MarketRow extends QueryResultRow {
+  id: string;
+  fixture_id: string;
+  fixture_label: string;
+  kickoff_at: Date;
+  market: string;
+  completion_state: string;
+  evidence_state: string;
+  freshness_state: string;
+  evidence_quality_state: string;
+  source_provider: string;
+  overround: unknown;
+  fair_probabilities: Record<string, number> | null;
+  odds: Record<string, number> | null;
+  observed_at: Date;
+}
+
+function mapMarket(row: MarketRow): MarketView {
+  return {
+    id: row.id,
+    fixtureId: row.fixture_id,
+    fixtureLabel: row.fixture_label,
+    kickoffAt: iso(row.kickoff_at),
+    market: row.market,
+    completionState: row.completion_state,
+    evidenceState: row.evidence_state,
+    freshnessState: row.freshness_state,
+    qualityState: row.evidence_quality_state,
+    sourceProvider: row.source_provider,
+    overround: numberOrNull(row.overround),
+    fairProbabilities: row.fair_probabilities,
+    odds: row.odds ?? {},
+    observedAt: iso(row.observed_at),
+  };
+}
+
+const MARKET_SELECT = `
+  SELECT market.id, market.fixture_id,
+         home.canonical_name || ' · ' || away.canonical_name AS fixture_label,
+         fixture.kickoff_at, market.market, market.completion_state,
+         market.evidence_state, market.freshness_state, market.evidence_quality_state,
+         market.source_provider, market.overround, market.fair_probabilities,
+         jsonb_strip_nulls(jsonb_build_object(
+           'HOME', home_q.decimal_odds, 'DRAW', draw_q.decimal_odds,
+           'AWAY', away_q.decimal_odds, 'YES', yes_q.decimal_odds,
+           'NO', no_q.decimal_odds, 'OVER', over_q.decimal_odds,
+           'UNDER', under_q.decimal_odds
+         )) AS odds,
+         market.observed_at
+  FROM market_snapshots AS market
+  JOIN fixtures AS fixture ON fixture.id = market.fixture_id
+  JOIN teams AS home ON home.id = fixture.home_team_id
+  JOIN teams AS away ON away.id = fixture.away_team_id
+  LEFT JOIN market_quote_observations AS home_q ON home_q.id = market.home_quote_id
+  LEFT JOIN market_quote_observations AS draw_q ON draw_q.id = market.draw_quote_id
+  LEFT JOIN market_quote_observations AS away_q ON away_q.id = market.away_quote_id
+  LEFT JOIN market_quote_observations AS yes_q ON yes_q.id = market.yes_quote_id
+  LEFT JOIN market_quote_observations AS no_q ON no_q.id = market.no_quote_id
+  LEFT JOIN market_quote_observations AS over_q ON over_q.id = market.over_quote_id
+  LEFT JOIN market_quote_observations AS under_q ON under_q.id = market.under_quote_id`;
+
+export async function getLatestMarkets(limit = 100): Promise<DataEnvelope<MarketView[]>> {
+  const result = await query<MarketRow>(
+    `SELECT * FROM (
+       SELECT DISTINCT ON (market_view.fixture_id, market_view.market) *
+       FROM (${MARKET_SELECT}) AS market_view
+       ORDER BY market_view.fixture_id, market_view.market, market_view.observed_at DESC
+     ) AS latest_market
+     ORDER BY latest_market.observed_at DESC
+     LIMIT $1`,
+    [limit],
+  );
+  return { ...result, data: result.data.map(mapMarket) };
+}
+
+interface DecisionRow extends QueryResultRow {
+  id: string;
+  fixture_id: string;
+  fixture_label: string;
+  kickoff_at: Date;
+  market: string;
+  outcome: string;
+  mode: string;
+  state: string;
+  reason_codes: unknown;
+  robustness_tier: string;
+  feq: unknown;
+  baq: unknown;
+  is_primary: boolean;
+  rank: number | null;
+  decision_policy_version: string;
+  decided_at: Date;
+  previous_decision_id: string | null;
+}
+
+function mapDecision(row: DecisionRow): DecisionView {
+  return {
+    id: row.id,
+    fixtureId: row.fixture_id,
+    fixtureLabel: row.fixture_label,
+    kickoffAt: iso(row.kickoff_at),
+    market: row.market,
+    outcome: row.outcome,
+    mode: row.mode,
+    state: row.state,
+    reasonCodes: stringArray(row.reason_codes),
+    robustnessTier: row.robustness_tier,
+    feq: numberOrNull(row.feq),
+    baq: Number(row.baq),
+    primary: row.is_primary,
+    rank: row.rank,
+    policyVersion: row.decision_policy_version,
+    decidedAt: iso(row.decided_at),
+    previousDecisionId: row.previous_decision_id,
+  };
+}
+
+const DECISION_SELECT = `
+  SELECT decision.id, decision.fixture_id,
+         home.canonical_name || ' · ' || away.canonical_name AS fixture_label,
+         fixture.kickoff_at, decision.market, decision.outcome, decision.mode,
+         decision.state, decision.reason_codes, decision.robustness_tier,
+         decision.feq, decision.baq, decision.is_primary, decision.rank,
+         decision.decision_policy_version, decision.decided_at,
+         decision.previous_decision_id
+  FROM decision_snapshots AS decision
+  JOIN fixtures AS fixture ON fixture.id = decision.fixture_id
+  JOIN teams AS home ON home.id = fixture.home_team_id
+  JOIN teams AS away ON away.id = fixture.away_team_id`;
+
+export async function getDecisions(limit = 200): Promise<DataEnvelope<DecisionView[]>> {
+  const result = await query<DecisionRow>(
+    `${DECISION_SELECT} ORDER BY decision.decided_at DESC LIMIT $1`,
+    [limit],
+  );
+  return { ...result, data: result.data.map(mapDecision) };
+}
+
+interface PredictionRow extends QueryResultRow {
+  id: string;
+  prediction_timestamp: Date;
+  prediction_stage: string;
+  registry_role: string;
+  calibration_state: string;
+  raw_probabilities: Record<string, Record<string, number>>;
+  calibrated_probabilities: Record<string, Record<string, number>> | null;
+  raw_lambdas: Record<string, number>;
+  data_class: string;
+  feq_snapshot: Record<string, unknown>;
+  model_specification_version: string;
+}
+
+interface IntelligenceRow extends QueryResultRow {
+  id: string;
+  market: string;
+  outcome: string;
+  comparison_scope: string;
+  comparison_state: string;
+  probability_source: string;
+  model_probability: unknown;
+  market_fair_probability: unknown;
+  offered_decimal_odds: unknown;
+  model_fair_odds: unknown;
+  edge_pp: unknown;
+  expected_value: unknown;
+  freshness_state: string;
+}
+
+function mapIntelligence(row: IntelligenceRow): IntelligenceView {
+  return {
+    id: row.id,
+    market: row.market,
+    outcome: row.outcome,
+    scope: row.comparison_scope,
+    state: row.comparison_state,
+    probabilitySource: row.probability_source,
+    modelProbability: numberOrNull(row.model_probability),
+    marketProbability: numberOrNull(row.market_fair_probability),
+    offeredOdds: numberOrNull(row.offered_decimal_odds),
+    modelFairOdds: numberOrNull(row.model_fair_odds),
+    edgePp: numberOrNull(row.edge_pp),
+    expectedValue: numberOrNull(row.expected_value),
+    freshnessState: row.freshness_state,
+  };
+}
+
+interface HistoryRow extends QueryResultRow {
+  id: string;
+  kickoff_at: Date;
+  competition: string;
+  home_team_id: string;
+  away_team_id: string;
+  home_name: string;
+  away_name: string;
+  home_score: number | null;
+  away_score: number | null;
+}
+
+function mapHistory(row: HistoryRow, teamId: string): HistoryFixture {
+  const isHome = row.home_team_id === teamId;
+  return {
+    id: row.id,
+    kickoffAt: iso(row.kickoff_at),
+    competition: row.competition,
+    opponent: isHome ? row.away_name : row.home_name,
+    venue: isHome ? "HOME" : "AWAY",
+    goalsFor: isHome ? row.home_score : row.away_score,
+    goalsAgainst: isHome ? row.away_score : row.home_score,
+  };
+}
+
+async function getHistory(teamId: string, asOf: string, future: boolean) {
+  const result = await query<HistoryRow>(
+    `SELECT fixture.id, fixture.kickoff_at, competition.canonical_name AS competition,
+            fixture.home_team_id, fixture.away_team_id,
+            home.canonical_name AS home_name, away.canonical_name AS away_name,
+            result.home_score, result.away_score
+     FROM fixtures AS fixture
+     JOIN competition_seasons AS season ON season.id = fixture.competition_season_id
+     JOIN competitions AS competition ON competition.id = season.competition_id
+     JOIN teams AS home ON home.id = fixture.home_team_id
+     JOIN teams AS away ON away.id = fixture.away_team_id
+     LEFT JOIN fixture_current_results AS result ON result.fixture_id = fixture.id
+       AND result.result_finality = 'FINAL'
+     WHERE $1::uuid IN (fixture.home_team_id, fixture.away_team_id)
+       AND competition.is_official
+       AND fixture.fixture_status = $3
+       AND fixture.kickoff_at ${future ? ">" : "<"} $2::timestamptz
+     ORDER BY fixture.kickoff_at ${future ? "ASC" : "DESC"}, fixture.id
+     LIMIT $4`,
+    [teamId, asOf, future ? "SCHEDULED" : "COMPLETED", future ? 3 : 5],
+  );
+  return { ...result, data: result.data.map((row) => mapHistory(row, teamId)) };
+}
+
+export async function getFixtureDetail(id: string): Promise<DataEnvelope<FixtureDetail | null>> {
+  const base = await query<FixtureRow & {
+    home_team_id: string;
+    away_team_id: string;
+    competition_type: string;
+  }>(
+    `${FIXTURE_SELECT} WHERE fixture.id = $1::uuid`,
+    [id],
+  );
+  const row = base.data[0];
+  if (!row) return { ...base, data: null };
+  const [prediction, markets, intelligence, decisions, homeHistory, awayHistory, homeNext, awayNext] =
+    await Promise.all([
+      query<PredictionRow>(
+        `SELECT id, prediction_timestamp, prediction_stage, registry_role,
+                calibration_state, raw_probabilities, calibrated_probabilities,
+                raw_lambdas, data_class, feq_snapshot, model_specification_version
+         FROM prediction_snapshots WHERE fixture_id = $1::uuid
+         ORDER BY prediction_timestamp DESC, created_at DESC LIMIT 1`,
+        [id],
+      ),
+      query<MarketRow>(`${MARKET_SELECT} WHERE market.fixture_id = $1::uuid ORDER BY market.observed_at DESC`, [id]),
+      query<IntelligenceRow>(
+        `SELECT id, market, outcome, comparison_scope, comparison_state,
+                probability_source, model_probability, market_fair_probability,
+                offered_decimal_odds, model_fair_odds, edge_pp, expected_value,
+                freshness_state
+         FROM market_intelligence_snapshots WHERE fixture_id = $1::uuid
+         ORDER BY created_at DESC`,
+        [id],
+      ),
+      query<DecisionRow>(`${DECISION_SELECT} WHERE decision.fixture_id = $1::uuid ORDER BY decision.decided_at`, [id]),
+      getHistory(row.home_team_id, iso(row.kickoff_at), false),
+      getHistory(row.away_team_id, iso(row.kickoff_at), false),
+      getHistory(row.home_team_id, iso(row.kickoff_at), true),
+      getHistory(row.away_team_id, iso(row.kickoff_at), true),
+    ]);
+  const predictionRow = prediction.data[0];
+  const predictionView: PredictionView | null = predictionRow
+    ? {
+        id: predictionRow.id,
+        predictionTimestamp: iso(predictionRow.prediction_timestamp),
+        stage: predictionRow.prediction_stage,
+        role: predictionRow.registry_role,
+        calibrationState: predictionRow.calibration_state,
+        probabilitySource: predictionRow.calibrated_probabilities ? "CALIBRATED" : "RAW",
+        probabilities: predictionRow.calibrated_probabilities ?? predictionRow.raw_probabilities,
+        lambdas: predictionRow.raw_lambdas,
+        dataClass: predictionRow.data_class,
+        feq: predictionRow.feq_snapshot,
+        modelVersion: predictionRow.model_specification_version,
+      }
+    : null;
+  return {
+    data: {
+      fixture: {
+        ...mapFixture(row),
+        homeTeamId: row.home_team_id,
+        awayTeamId: row.away_team_id,
+        competitionType: row.competition_type,
+      },
+      prediction: predictionView,
+      markets: markets.data.map(mapMarket),
+      intelligence: intelligence.data.map(mapIntelligence),
+      decisions: decisions.data.map(mapDecision),
+      homeHistory: homeHistory.data,
+      awayHistory: awayHistory.data,
+      homeNext: homeNext.data,
+      awayNext: awayNext.data,
+    },
+    databaseState: "CONNECTED",
+    message: null,
+  };
+}
+
+interface CostRow extends QueryResultRow {
+  provider: string;
+  used_today: number;
+  estimated_planned: number;
+  known_remaining: number | null;
+  reserve: number;
+  cache_hit_count: number;
+  real_request_count: number;
+  blocked_count: number;
+  monetary_cost_gbp: unknown;
+  status: string;
+}
+
+export async function getCostSummary(): Promise<DataEnvelope<CostSummary[]>> {
+  const result = await query<CostRow>(
+    `SELECT cost.provider, cost.used_today, cost.estimated_planned,
+            cost.known_remaining, cost.reserve, cost.cache_hit_count,
+            cost.real_request_count, cost.blocked_count,
+            cost.monetary_cost_gbp, cost.status
+     FROM decision_cost_summaries AS cost
+     JOIN daily_decision_runs AS run ON run.id = cost.run_id
+     WHERE run.id = (SELECT id FROM daily_decision_runs ORDER BY as_of DESC LIMIT 1)
+     ORDER BY cost.provider`,
+  );
+  return {
+    ...result,
+    data: result.data.map((row) => ({
+      provider: row.provider,
+      usedToday: Number(row.used_today),
+      estimatedPlanned: Number(row.estimated_planned),
+      knownRemaining: row.known_remaining === null ? null : Number(row.known_remaining),
+      reserve: Number(row.reserve),
+      cacheHits: Number(row.cache_hit_count),
+      realRequests: Number(row.real_request_count),
+      blockedRequests: Number(row.blocked_count),
+      monetaryCostGbp: Number(row.monetary_cost_gbp),
+      status: row.status,
+    })),
+  };
+}
+
+export async function getChampionStatus(): Promise<DataEnvelope<ChampionStatus>> {
+  const result = await query<{ active_count: string }>(
+    `WITH latest AS (
+       SELECT DISTINCT ON (data_class, prediction_stage, competition_id)
+              model_artifact_id
+       FROM champion_assignments
+       WHERE effective_from <= CURRENT_TIMESTAMP
+       ORDER BY data_class, prediction_stage, competition_id, effective_from DESC, created_at DESC
+     ) SELECT count(*) FILTER (WHERE model_artifact_id IS NOT NULL)::text AS active_count FROM latest`,
+  );
+  const active = Number(result.data[0]?.active_count ?? 0);
+  const registryAvailable = result.databaseState === "CONNECTED";
+  return {
+    data: active > 0
+      ? { availability: "CHAMPION_AVAILABLE", reason: "Promoted registry assignment" }
+      : {
+          availability: "NO_CHAMPION",
+          reason: registryAvailable ? "Insufficient real history" : "Registry data not connected",
+        },
+    databaseState: result.databaseState,
+    message: result.message,
+  };
+}
+
+export async function getSystemStatus(): Promise<SystemStatus> {
+  const [migration, fixture, quote, champion] = await Promise.all([
+    query<{ version: string }>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"),
+    query<{ latest: Date | null }>("SELECT max(updated_at) AS latest FROM fixtures"),
+    query<{ latest: Date | null }>("SELECT max(observed_at) AS latest FROM market_quote_observations"),
+    getChampionStatus(),
+  ]);
+  const databaseState = [migration, fixture, quote, champion].find(
+    (item) => item.databaseState !== "CONNECTED",
+  )?.databaseState ?? "CONNECTED";
+  return {
+    databaseState,
+    latestMigration: migration.data[0]?.version ?? null,
+    latestFixtureAt: fixture.data[0]?.latest ? iso(fixture.data[0].latest) : null,
+    latestQuoteAt: quote.data[0]?.latest ? iso(quote.data[0].latest) : null,
+    champion: champion.data,
+  };
+}

@@ -6,6 +6,9 @@
     "apps/web"
   ],
   "scripts": {
+    "build": "npm run build --workspace @elevenvector/web",
+    "dev": "npm run dev --workspace @elevenvector/web",
+    "start": "npm run start --workspace @elevenvector/web",
     "typecheck": "npm run typecheck --workspace @elevenvector/web",
     "verify": "make verify"
   },
@@ -13,6 +16,6 @@
     "typescript": "5.9.3"
   },
   "engines": {
-    "node": ">=22"
+    "node": "24.x"
   }
 }
