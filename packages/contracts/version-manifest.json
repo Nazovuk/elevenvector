@@ -1,16 +1,17 @@
 {
   "foundation_version": "m0-v1.0.0",
   "version_manifest_schema_version": "version-manifest-v1.0.0",
-  "data_contract_version": "UNASSIGNED",
-  "feature_schema_version": "UNASSIGNED",
+  "data_contract_version": "data-v1.0.0",
+  "feature_schema_version": "features-v1.0.0",
   "model_version": "UNASSIGNED",
   "calibration_version": "UNASSIGNED",
-  "quality_policy_version": "UNASSIGNED",
+  "quality_policy_version": "quality-policy-v1.0.0",
   "devig_version": "UNASSIGNED",
   "decision_policy_version": "UNASSIGNED",
   "cost_policy_version": "cost-policy-v1.0.0",
   "acquisition_contract_version": "acquisition-v1.0.0",
   "historical_ingestion_contract_version": "historical-ingestion-v1.0.0",
+  "feature_configuration_version": "feature-config-v1.0.0",
   "provider_mapping_version": "provider-mapping-v1.0.0",
   "ai_extraction_schema_version": "UNASSIGNED"
 }

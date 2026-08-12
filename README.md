@@ -6,12 +6,10 @@ ElevenVector is a private, personal football decision-support system for analysi
 
 ## Project status
 
-**M3 HISTORICAL CANONICAL INGESTION.** The repository contains M0/M1 identity
-and persistence foundations, M2 cache-first acquisition, and an M3
-provider-neutral normalisation/persistence boundary for completed football
-history. Completed results retain correction lineage; statistics, lineups and
-player boxes are durable canonical evidence; last-five and next-three are local
-database queries, never page-view provider calls.
+**M4 V1 FEATURE ENGINE.** The repository contains canonical M0–M3 evidence
+layers plus local-only, timestamp-safe, immutable feature snapshots. M4
+reconstructs past canonical evidence at a prediction cutoff and never fetches a
+provider, reads market data or calculates score-model probabilities.
 
 The project continues to follow a strict sequence:
 
@@ -39,7 +37,7 @@ secret-safety checks; it makes no provider, AI, paid-service or network calls.
 Provider credentials belong only in an ignored local environment file such as
 `.env.local`. Copy `.env.example` for the supported variable names; no provider
 credential is required for automated verification. `make verify`,
-`make acquisition-test` and `make ingestion-test` use fake transport/frozen
+`make acquisition-test`, `make ingestion-test` and `make feature-test` use fake transport/frozen
 JSON only, so they make zero provider requests and have £0.00 external cost.
 
 ## M2 acquisition boundary
@@ -96,3 +94,11 @@ Run the focused, network-free normaliser tests with:
 ```sh
 make ingestion-test PYTHON=.venv/bin/python
 ```
+
+## M4 feature engine
+
+The M4 engine reads canonical PostgreSQL evidence through one cutoff-safe
+boundary, enforces the V1 feature allow-list, and produces immutable feature
+snapshots with explicit missingness, provenance and deterministic hashes. See
+[`docs/M4_FEATURE_ENGINE.md`](docs/M4_FEATURE_ENGINE.md) for its scope and
+deferred domains.

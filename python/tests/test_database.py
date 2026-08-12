@@ -9,6 +9,11 @@ import psycopg
 import pytest
 from psycopg import errors
 
+from elevenvector_quantitative.features import (
+    FeatureEngine,
+    FeatureState,
+    PredictionStage,
+)
 from elevenvector_quantitative.identity import IdentityResolutionState, ProviderEntityType
 
 # ruff: noqa: E501
@@ -108,6 +113,7 @@ def test_migrations_created_m1_tables(connection: DatabaseConnection) -> None:
     assert expected_tables <= tables
     assert ("0001_m1_identity_persistence.sql",) in migrations
     assert ("0003_m3_historical_ingestion.sql",) in migrations
+    assert ("0004_m4_feature_snapshots.sql",) in migrations
 
 
 def test_m3_historical_ingestion_is_idempotent_and_corrections_keep_lineage(
@@ -328,6 +334,150 @@ def test_m3_local_history_and_schedule_include_official_cross_competition_only(
         connection, team_id=home_team_id, as_of=datetime(2026, 9, 1, tzinfo=UTC)
     )
     assert all(fixture.competition_name != "Sample Cup" for fixture in conflict_safe_history)
+
+
+def test_m4_feature_snapshots_are_cutoff_safe_local_and_immutable(
+    connection: DatabaseConnection,
+) -> None:
+    season_id, home_team_id, away_team_id, target_fixture_id = seed_fixture(connection)
+    connection.execute(
+        "UPDATE fixtures SET kickoff_at = '2026-08-20T15:00:00Z' WHERE id = %s",
+        (target_fixture_id,),
+    )
+    opponents = [
+        connection.execute(
+            "INSERT INTO teams (canonical_name, team_class) VALUES (%s, 'SENIOR_MEN') RETURNING id",
+            (f"M4 Opponent {index}",),
+        ).fetchone()[0]
+        for index in range(6)
+    ]
+    history_ids: list[object] = []
+    history_result_ids: list[object] = []
+    for index in range(3):
+        for team_id, opponent_id, home_score, away_score in (
+            (home_team_id, opponents[index], 2, 1),
+            (away_team_id, opponents[index + 3], 1, 2),
+        ):
+            fixture_id = connection.execute(
+                """
+                INSERT INTO fixtures (competition_season_id, home_team_id, away_team_id, kickoff_at, fixture_status)
+                VALUES (%s, %s, %s, %s, 'COMPLETED') RETURNING id
+                """,
+                (season_id, team_id, opponent_id, f"2026-08-{index + 1:02d}T15:00:00Z"),
+            ).fetchone()[0]
+            history_ids.append(fixture_id)
+            result_id = connection.execute(
+                """
+                INSERT INTO fixture_results (
+                    fixture_id, home_score, away_score, result_finality, provider, provider_fixture_id,
+                    observed_at, normalizer_version, content_hash
+                ) VALUES (%s, %s, %s, 'FINAL', 'fixture-source', %s, %s, 'test-v1', %s)
+                RETURNING id
+                """,
+                (
+                    fixture_id,
+                    home_score,
+                    away_score,
+                    f"m4-{fixture_id}",
+                    f"2026-08-{index + 2:02d}T00:00:00Z",
+                    f"m4-hash-{fixture_id}",
+                ),
+            ).fetchone()[0]
+            history_result_ids.append(result_id)
+            for stat_key, value in (
+                ("expected_goals", 1.5),
+                ("expected_assists", 0.7),
+                ("shots_on_target", 5),
+                ("shots_off_target", 4),
+                ("blocked_shots", 2),
+                ("big_chances_created", 2),
+                ("possession", 55),
+                ("key_passes", 8),
+                ("passes_into_final_third", 20),
+                ("tackles", 12),
+                ("interceptions", 9),
+            ):
+                connection.execute(
+                    """
+                    INSERT INTO team_match_statistics (
+                        fixture_id, team_id, canonical_stat_key, provider_stat_name, numeric_value,
+                        provider, provider_fixture_id, observed_at, methodology_version, content_hash
+                    ) VALUES (%s, %s, %s, %s, %s, 'fixture-source', %s, %s, 'method-v1', %s)
+                    """,
+                    (
+                        fixture_id,
+                        team_id,
+                        stat_key,
+                        stat_key,
+                        value,
+                        f"m4-{fixture_id}",
+                        f"2026-08-{index + 2:02d}T00:00:00Z",
+                        f"m4-stat-{fixture_id}-{stat_key}",
+                    ),
+                )
+    # A later correction exists but was not available at the first reconstruction cutoff.
+    connection.execute(
+        """
+        INSERT INTO fixture_results (
+            fixture_id, home_score, away_score, result_finality, provider, provider_fixture_id,
+            observed_at, normalizer_version, content_hash, supersedes_result_id
+        ) VALUES (%s, 5, 1, 'FINAL', 'fixture-source', 'm4-correction', '2026-08-15T00:00:00Z',
+                  'test-v1', 'm4-correction-hash', %s)
+        """,
+        (history_ids[0], history_result_ids[0]),
+    )
+    connection.execute(
+        """
+        INSERT INTO fixture_results (
+            fixture_id, home_score, away_score, result_finality, provider, provider_fixture_id,
+            observed_at, normalizer_version, content_hash
+        ) VALUES (%s, 9, 0, 'FINAL', 'fixture-source', 'target-result', '2026-08-21T00:00:00Z',
+                  'test-v1', 'target-result-hash')
+        """,
+        (target_fixture_id,),
+    )
+    connection.commit()
+
+    engine = FeatureEngine(connection)
+    cutoff = datetime(2026, 8, 10, tzinfo=UTC)
+    first = engine.build_snapshot(
+        fixture_id=target_fixture_id,
+        prediction_timestamp=cutoff,
+        prediction_stage=PredictionStage.EARLY,
+    )
+    duplicate = engine.build_snapshot(
+        fixture_id=target_fixture_id,
+        prediction_timestamp=cutoff,
+        prediction_stage=PredictionStage.EARLY,
+    )
+    persisted = engine.persist(first)
+    duplicate_persisted = engine.persist(duplicate)
+    connection.commit()
+    assert first.content_hash == duplicate.content_hash
+    assert persisted.created_at is not None
+    assert duplicate_persisted.created_at == persisted.created_at
+    assert first.data_class.value == "MODEL_RICH"
+    assert first.features["home"]["advanced.xg_for"].value is not None
+    assert first.features["home"]["process.possession_share"].value == pytest.approx(0.55)
+    assert first.features["home"]["schedule.rest_asymmetry"].value is not None
+    assert first.provenance_summary["provider_calls"] == 0
+    assert first.provenance_summary["network_calls"] == 0
+    assert first.features["home"]["form.xg_residual_for_short"].state is not FeatureState.OBSERVED
+    assert connection.execute("SELECT count(*) FROM feature_snapshots").fetchone()[0] == 1
+
+    after_correction = engine.build_snapshot(
+        fixture_id=target_fixture_id,
+        prediction_timestamp=datetime(2026, 8, 16, tzinfo=UTC),
+    )
+    assert after_correction.content_hash != first.content_hash
+    with pytest.raises(ValueError, match="after target kickoff"):
+        engine.build_snapshot(
+            fixture_id=target_fixture_id,
+            prediction_timestamp=datetime(2026, 8, 22, tzinfo=UTC),
+        )
+    with pytest.raises(errors.RaiseException):
+        connection.execute("UPDATE feature_snapshots SET data_class = 'MODEL_BASIC'")
+    connection.rollback()
 
 
 def test_m2_acquisition_cache_and_ledger_are_durable_and_secret_safe(
