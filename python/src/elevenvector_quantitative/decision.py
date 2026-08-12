@@ -109,6 +109,8 @@ class ReasonCode(StrEnum):
     UNVALIDATED_HIGH_RECALL_POLICY = "UNVALIDATED_HIGH_RECALL_POLICY"
     SAME_FIXTURE_SECONDARY = "SAME_FIXTURE_SECONDARY"
     NEAR_TIE = "NEAR_TIE"
+    LINEUP_EVIDENCE_REQUIRED = "LINEUP_EVIDENCE_REQUIRED"
+    LINEUP_UNCERTAINTY_HIGH = "LINEUP_UNCERTAINTY_HIGH"
 
 
 class RobustnessTier(StrEnum):
@@ -507,6 +509,9 @@ class CandidateEvidence:
     uncertainty_supported: bool = False
     model_disagreement: float | None = None
     previous_decision_id: UUID | None = None
+    lineup_required: bool = False
+    xi_evidence_available: bool = True
+    lineup_uncertainty: float | None = None
 
 
 @dataclass(frozen=True)
@@ -564,6 +569,14 @@ def evaluate_candidate(
         state, reasons = DecisionState.PASS_DATA, [ReasonCode.UNSUPPORTED_MODEL_ROUTE]
     elif evidence.blocking_warning:
         state, reasons = DecisionState.PASS_DATA, [ReasonCode.BLOCKING_DATA_WARNING]
+    elif evidence.lineup_required and not evidence.xi_evidence_available:
+        state, reasons = DecisionState.WATCH, [ReasonCode.LINEUP_EVIDENCE_REQUIRED]
+    elif (
+        evidence.lineup_required
+        and evidence.lineup_uncertainty is not None
+        and evidence.lineup_uncertainty > 0.5
+    ):
+        state, reasons = DecisionState.PASS_UNCERTAINTY, [ReasonCode.LINEUP_UNCERTAINTY_HIGH]
     elif evidence.model_probability is not None and not 0 < evidence.model_probability <= 1:
         state, reasons = DecisionState.PASS_DATA, [ReasonCode.INVALID_PROBABILITY]
     elif not evidence.production_prediction_compatible:

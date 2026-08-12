@@ -47,6 +47,7 @@ CALIBRATION_RESEARCH_SCHEMA_VERSION = "calibration-research-v1.0.0"
 METRIC_EPSILON = 1e-15
 RELIABILITY_BIN_COUNT = 10
 ISOTONIC_MINIMUM_SAMPLES = 1_000
+M10_ABLATION_MINIMUM_SAMPLES = 200
 
 
 class ResearchStatus(StrEnum):
@@ -68,6 +69,27 @@ class BenchmarkModel(StrEnum):
     B2_INDEPENDENT_POISSON = "B2_INDEPENDENT_POISSON"
     B3_DIXON_COLES = "B3_DIXON_COLES"
     B3_DIXON_COLES_CALIBRATED = "B3_DIXON_COLES_CALIBRATED_RESEARCH"
+
+
+def m10_ablation_readiness(
+    *, total_samples: int, timestamp_safe_confirmed_xi_samples: int
+) -> dict[str, Any]:
+    """Expose M10 as an optional M6 ablation without fabricating an uplift."""
+    if min(total_samples, timestamp_safe_confirmed_xi_samples) < 0:
+        raise ValueError("M10 ablation sample counts cannot be negative")
+    if timestamp_safe_confirmed_xi_samples > total_samples:
+        raise ValueError("timestamp-safe M10 samples cannot exceed total samples")
+    eligible = timestamp_safe_confirmed_xi_samples >= M10_ABLATION_MINIMUM_SAMPLES
+    return {
+        "status": (
+            "ELIGIBLE_FOR_M10_ABLATION" if eligible else "INSUFFICIENT_EVIDENCE_FOR_M10_ABLATION"
+        ),
+        "total_samples": total_samples,
+        "timestamp_safe_confirmed_xi_samples": timestamp_safe_confirmed_xi_samples,
+        "required_samples": M10_ABLATION_MINIMUM_SAMPLES,
+        "metrics": None,
+        "uplift_claimed": False,
+    }
 
 
 @dataclass(frozen=True)

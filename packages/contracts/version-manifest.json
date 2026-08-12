@@ -3,6 +3,7 @@
   "version_manifest_schema_version": "version-manifest-v1.0.0",
   "data_contract_version": "data-v1.0.0",
   "feature_schema_version": "features-v1.0.0",
+  "m10_feature_schema_version": "features-v1.1.0-m10",
   "model_version": "goal-model-v1.0.0",
   "model_artifact_version": "UNASSIGNED",
   "calibration_version": "UNASSIGNED",
@@ -37,6 +38,11 @@
   "decision_snapshot_schema_version": "decision-snapshot-v1.0.0",
   "decision_run_schema_version": "decision-run-v1.0.0",
   "cost_planning_policy_version": "cost-planning-v1.0.0-free-only",
+  "player_impact_policy_version": "player-impact-v1.0.0-reduced-provisional",
+  "availability_policy_version": "availability-v1.0.0-reduced",
+  "expected_xi_policy_version": "expected-xi-v1.0.0-reduced",
+  "rotation_schema_version": "rotation-features-v1.0.0",
+  "delta_xi_adjustment_version": "delta-xi-adjustment-v1.0.0-provisional",
   "provider_mapping_version": "provider-mapping-v1.0.0",
   "ai_extraction_schema_version": "UNASSIGNED"
 }

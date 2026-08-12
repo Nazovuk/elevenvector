@@ -106,6 +106,13 @@ FEATURE_ALLOWLIST = frozenset(
         "schedule.next_match_days",
         "schedule.rest_asymmetry",
         "schedule.fixture_count_14d",
+        "xi.delta_attack",
+        "xi.delta_defence",
+        "xi.delta_gk",
+        "xi.expected_starter_changes",
+        "xi.continuity",
+        "xi.expected_minutes_retained",
+        "xi.lineup_entropy",
     }
 )
 

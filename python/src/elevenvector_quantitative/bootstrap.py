@@ -848,6 +848,11 @@ REQUIRED_TABLES = frozenset(
         "daily_decision_runs",
         "decision_snapshots",
         "decision_cost_summaries",
+        "player_impact_snapshots",
+        "player_availability_observations",
+        "expected_xi_snapshots",
+        "expected_xi_players",
+        "prediction_xi_adjustments",
     }
 )
 

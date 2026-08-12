@@ -103,6 +103,33 @@ export interface HistoryFixture {
   goalsAgainst: number | null;
 }
 
+export interface XiPlayerView {
+  id: string;
+  name: string;
+  role: string;
+  availabilityState: string;
+  probabilityStart: number | null;
+  expectedMinutes: number | null;
+  sourceStage: string;
+}
+
+export interface XiTeamView {
+  id: string;
+  teamId: string;
+  teamName: string;
+  predictionTimestamp: string;
+  stage: string;
+  confirmationState: string;
+  qualityState: string;
+  deltaAttack: number | null;
+  deltaDefence: number | null;
+  deltaGoalkeeper: number | null;
+  expectedStarterChanges: number | null;
+  continuity: number | null;
+  lineupEntropy: number | null;
+  players: XiPlayerView[];
+}
+
 export interface FixtureDetail {
   fixture: DailyFixture & {
     homeTeamId: string;
@@ -117,6 +144,7 @@ export interface FixtureDetail {
   awayHistory: HistoryFixture[];
   homeNext: HistoryFixture[];
   awayNext: HistoryFixture[];
+  xi: { home: XiTeamView | null; away: XiTeamView | null };
 }
 
 export interface CostSummary {
@@ -151,4 +179,10 @@ export interface SystemStatus {
     largestTables: { table: string; bytes: number }[];
   };
   champion: ChampionStatus;
+  m10: {
+    playerImpactSnapshots: number;
+    expectedXiSnapshots: number;
+    confirmedXiSnapshots: number;
+    latestXiEvidenceAt: string | null;
+  };
 }

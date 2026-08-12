@@ -215,5 +215,7 @@ operation.
   itself. Exact progress is reported after live bootstrap; champion promotion
   remains an M6/M7 governed action.
 - William Hill BTTS and totals are intentionally not acquired globally.
-- M10 player/XI/rotation, M11 context, AI, paid data, automatic betting,
-  staking, and authentication are out of scope.
+- M10 now adds append-only player/XI tables via migration
+  `0008_m10_player_xi_engine.sql`. It does not fabricate current XI data or
+  alter the M9.6 provider bootstrap. M11 context, AI, paid data, automatic
+  betting, staking, and authentication remain out of scope.

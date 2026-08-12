@@ -14,6 +14,8 @@ import type {
   MarketView,
   PredictionView,
   SystemStatus,
+  XiPlayerView,
+  XiTeamView,
 } from "@/lib/types";
 
 declare global {
@@ -383,6 +385,77 @@ function mapHistory(row: HistoryRow, teamId: string): HistoryFixture {
   };
 }
 
+interface XiRow extends QueryResultRow {
+  id: string;
+  team_id: string;
+  team_name: string;
+  prediction_timestamp: Date;
+  prediction_stage: string;
+  confirmation_state: string;
+  quality_state: string;
+  delta_xi_attack: unknown;
+  delta_xi_defence: unknown;
+  delta_xi_gk: unknown;
+  expected_starter_changes: unknown;
+  xi_continuity: unknown;
+  lineup_entropy: unknown;
+  players: XiPlayerView[];
+}
+
+function mapXi(row: XiRow): XiTeamView {
+  return {
+    id: row.id,
+    teamId: row.team_id,
+    teamName: row.team_name,
+    predictionTimestamp: iso(row.prediction_timestamp),
+    stage: row.prediction_stage,
+    confirmationState: row.confirmation_state,
+    qualityState: row.quality_state,
+    deltaAttack: numberOrNull(row.delta_xi_attack),
+    deltaDefence: numberOrNull(row.delta_xi_defence),
+    deltaGoalkeeper: numberOrNull(row.delta_xi_gk),
+    expectedStarterChanges: numberOrNull(row.expected_starter_changes),
+    continuity: numberOrNull(row.xi_continuity),
+    lineupEntropy: numberOrNull(row.lineup_entropy),
+    players: row.players ?? [],
+  };
+}
+
+async function getLatestXi(fixtureId: string) {
+  const result = await query<XiRow>(
+    `WITH latest AS (
+       SELECT DISTINCT ON (team_id) *
+       FROM expected_xi_snapshots
+       WHERE fixture_id = $1::uuid
+       ORDER BY team_id, prediction_timestamp DESC, created_at DESC
+     )
+     SELECT xi.id, xi.team_id, team.canonical_name AS team_name,
+            xi.prediction_timestamp, xi.prediction_stage, xi.confirmation_state,
+            xi.quality_state, xi.delta_xi_attack, xi.delta_xi_defence, xi.delta_xi_gk,
+            xi.expected_starter_changes, xi.xi_continuity, xi.lineup_entropy,
+            COALESCE(jsonb_agg(jsonb_build_object(
+              'id', player.id,
+              'name', player.canonical_name,
+              'role', entry.role_group,
+              'availabilityState', entry.availability_state,
+              'probabilityStart', entry.probability_start,
+              'expectedMinutes', entry.expected_minutes,
+              'sourceStage', entry.source_stage
+            ) ORDER BY entry.probability_start DESC NULLS LAST, player.canonical_name)
+            FILTER (WHERE entry.id IS NOT NULL), '[]'::jsonb) AS players
+     FROM latest AS xi
+     JOIN teams AS team ON team.id = xi.team_id
+     LEFT JOIN expected_xi_players AS entry ON entry.xi_snapshot_id = xi.id
+     LEFT JOIN players AS player ON player.id = entry.player_id
+     GROUP BY xi.id, xi.team_id, team.canonical_name, xi.prediction_timestamp,
+              xi.prediction_stage, xi.confirmation_state, xi.quality_state,
+              xi.delta_xi_attack, xi.delta_xi_defence, xi.delta_xi_gk,
+              xi.expected_starter_changes, xi.xi_continuity, xi.lineup_entropy`,
+    [fixtureId],
+  );
+  return { ...result, data: result.data.map(mapXi) };
+}
+
 async function getHistory(teamId: string, asOf: string, future: boolean) {
   const result = await query<HistoryRow>(
     `SELECT fixture.id, fixture.kickoff_at, competition.canonical_name AS competition,
@@ -418,7 +491,7 @@ export async function getFixtureDetail(id: string): Promise<DataEnvelope<Fixture
   );
   const row = base.data[0];
   if (!row) return { ...base, data: null };
-  const [prediction, markets, intelligence, decisions, homeHistory, awayHistory, homeNext, awayNext] =
+  const [prediction, markets, intelligence, decisions, homeHistory, awayHistory, homeNext, awayNext, xi] =
     await Promise.all([
       query<PredictionRow>(
         `SELECT id, prediction_timestamp, prediction_stage, registry_role,
@@ -446,6 +519,7 @@ export async function getFixtureDetail(id: string): Promise<DataEnvelope<Fixture
       getHistory(row.away_team_id, iso(row.kickoff_at), false),
       getHistory(row.home_team_id, iso(row.kickoff_at), true),
       getHistory(row.away_team_id, iso(row.kickoff_at), true),
+      getLatestXi(id),
     ]);
   const predictionRow = prediction.data[0];
   const predictionView: PredictionView | null = predictionRow
@@ -479,6 +553,10 @@ export async function getFixtureDetail(id: string): Promise<DataEnvelope<Fixture
       awayHistory: awayHistory.data,
       homeNext: homeNext.data,
       awayNext: awayNext.data,
+      xi: {
+        home: xi.data.find((item) => item.teamId === row.home_team_id) ?? null,
+        away: xi.data.find((item) => item.teamId === row.away_team_id) ?? null,
+      },
     },
     databaseState: "CONNECTED",
     message: null,
@@ -551,7 +629,7 @@ export async function getChampionStatus(): Promise<DataEnvelope<ChampionStatus>>
 }
 
 export async function getSystemStatus(): Promise<SystemStatus> {
-  const [migration, fixture, historical, quote, storage, largestTables, champion] = await Promise.all([
+  const [migration, fixture, historical, quote, storage, largestTables, champion, m10] = await Promise.all([
     query<{ version: string }>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"),
     query<{ latest: Date | null }>("SELECT max(updated_at) AS latest FROM fixtures"),
     query<{ latest: Date | null }>(
@@ -570,8 +648,21 @@ export async function getSystemStatus(): Promise<SystemStatus> {
        ORDER BY pg_total_relation_size(relid) DESC, relname LIMIT 5`,
     ),
     getChampionStatus(),
+    query<{
+      player_impact_count: string;
+      expected_xi_count: string;
+      confirmed_xi_count: string;
+      latest_xi_evidence_at: Date | null;
+    }>(
+      `SELECT
+         (SELECT count(*)::text FROM player_impact_snapshots) AS player_impact_count,
+         count(*)::text AS expected_xi_count,
+         count(*) FILTER (WHERE confirmation_state = 'CONFIRMED')::text AS confirmed_xi_count,
+         max(evidence_observed_at) AS latest_xi_evidence_at
+       FROM expected_xi_snapshots`,
+    ),
   ]);
-  const databaseState = [migration, fixture, historical, quote, storage, largestTables, champion].find(
+  const databaseState = [migration, fixture, historical, quote, storage, largestTables, champion, m10].find(
     (item) => item.databaseState !== "CONNECTED",
   )?.databaseState ?? "CONNECTED";
   const storageBytes = Number(storage.data[0]?.bytes ?? 0);
@@ -594,5 +685,13 @@ export async function getSystemStatus(): Promise<SystemStatus> {
       })),
     },
     champion: champion.data,
+    m10: {
+      playerImpactSnapshots: Number(m10.data[0]?.player_impact_count ?? 0),
+      expectedXiSnapshots: Number(m10.data[0]?.expected_xi_count ?? 0),
+      confirmedXiSnapshots: Number(m10.data[0]?.confirmed_xi_count ?? 0),
+      latestXiEvidenceAt: m10.data[0]?.latest_xi_evidence_at
+        ? iso(m10.data[0].latest_xi_evidence_at)
+        : null,
+    },
   };
 }

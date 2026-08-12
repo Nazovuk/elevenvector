@@ -27,3 +27,14 @@ def test_db_adapter_enforces_read_only_transactions() -> None:
     assert "INSERT INTO" not in source.upper()
     assert "UPDATE " not in source.upper()
     assert "DELETE FROM" not in source.upper()
+
+
+def test_m10_fixture_render_reads_persisted_xi_and_never_acquires() -> None:
+    db_source = (WEB / "lib" / "db.ts").read_text(encoding="utf-8")
+    fixture_source = (WEB / "app" / "matches" / "[fixtureId]" / "page.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "FROM expected_xi_snapshots" in db_source
+    assert "Player/XI evidence not available" in fixture_source
+    assert "acquisition" not in fixture_source.lower()
+    assert "fetch(" not in fixture_source

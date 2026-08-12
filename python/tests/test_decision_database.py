@@ -87,9 +87,10 @@ def baq():
 
 
 def test_m9_clean_migration_chain_and_immutable_lifecycle(connection) -> None:
-    assert connection.execute(
-        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"
-    ).fetchone() == ("0007_m9_decision_engine.sql",)
+    migrations = {
+        row[0] for row in connection.execute("SELECT version FROM schema_migrations").fetchall()
+    }
+    assert "0007_m9_decision_engine.sql" in migrations
     tables = {
         row[0]
         for row in connection.execute(

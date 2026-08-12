@@ -256,6 +256,49 @@ def test_current_no_champion_production_is_never_actionable() -> None:
     assert research.mode is RunMode.RESEARCH
 
 
+def test_m10_lineup_gate_and_selective_s2_enrichment() -> None:
+    missing = evaluate_candidate(
+        candidate(lineup_required=True, xi_evidence_available=False),
+        mode=RunMode.PRODUCTION,
+        as_of=NOW,
+    )
+    assert missing.state is DecisionState.WATCH
+    assert missing.reason_codes == (ReasonCode.LINEUP_EVIDENCE_REQUIRED,)
+    uncertain = evaluate_candidate(
+        candidate(lineup_required=True, lineup_uncertainty=0.8),
+        mode=RunMode.PRODUCTION,
+        as_of=NOW,
+    )
+    assert uncertain.state is DecisionState.PASS_UNCERTAINTY
+    survivor, eliminated = uuid4(), uuid4()
+    plan = plan_s2_enrichment(
+        {survivor},
+        [
+            EnrichmentNeed(
+                survivor,
+                "PLAYER_XI",
+                "lineup readiness",
+                EnrichmentProvider.HIGHLIGHTLY,
+                "fixture-lineups",
+                True,
+                1,
+            ),
+            EnrichmentNeed(
+                eliminated,
+                "PLAYER_XI",
+                "not a survivor",
+                EnrichmentProvider.HIGHLIGHTLY,
+                "fixture-lineups",
+                False,
+                1,
+            ),
+        ],
+        {EnrichmentProvider.HIGHLIGHTLY: ProviderBudget(EnrichmentProvider.HIGHLIGHTLY)},
+    )
+    assert len(plan) == 1
+    assert plan[0].status is PlanStatus.CACHE_HIT
+
+
 def test_robustness_does_not_fabricate_r3_or_lower_bound() -> None:
     decision = evaluate_candidate(candidate(), mode=RunMode.PRODUCTION, as_of=NOW)
     assert decision.robustness_tier is RobustnessTier.R2
