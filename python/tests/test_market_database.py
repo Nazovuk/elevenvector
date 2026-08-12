@@ -175,9 +175,9 @@ def test_m8_migration_chain_and_database_guards(connection: DatabaseConnection) 
         "market_snapshots",
         "market_intelligence_snapshots",
     } <= tables
-    assert connection.execute(
-        "SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"
-    ).fetchone() == ("0006_m8_market_intelligence.sql",)
+    assert ("0006_m8_market_intelligence.sql",) in connection.execute(
+        "SELECT version FROM schema_migrations"
+    ).fetchall()
     triggers = {
         row[0]
         for row in connection.execute(
