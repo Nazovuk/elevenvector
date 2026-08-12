@@ -235,6 +235,8 @@ def test_request_records_and_usage_reconcile_without_secrets() -> None:
     store = MemoryAcquisitionStore()
     result = service(transport, store=store).acquire(request())
     assert result.response_hash is not None
+    assert result.provider_request_id is not None
+    assert result.usage_id == result.provider_request_id.replace("request", "usage", 1)
     assert len(store.provider_requests) == 1
     assert store.usage[0].units == 1
     serialized = json.dumps(store.provider_requests[0].request_metadata)
@@ -248,6 +250,8 @@ def test_adapters_preserve_frozen_provider_payloads_and_william_hill_identity() 
     response = oio.william_hill_moneyline(("oio-event-17",), mode=AcquisitionMode.FREE_ONLY)
     assert response.payload == fixture("odds_api_io_moneyline.json")
     assert "/odds/multi" in oio_transport.calls[0].url
+    assert "apiKey=safe-oio-key" in oio_transport.calls[0].url
+    assert "x-api-key" not in {key.casefold() for key in oio_transport.calls[0].headers}
     highlighted = HighlightlyAdapter(
         service(FakeTransport([success_response(fixture("highlightly_matches.json"))])),
         "safe-h-key",

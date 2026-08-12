@@ -37,6 +37,19 @@ def test_fixture_state_mapping_is_central_and_unknown_is_honest() -> None:
     assert (result.home_score, result.away_score) == (2, 1)
 
 
+def test_result_normalization_supports_highlightly_list_score_shape() -> None:
+    result = normalize_highlightly_result(
+        {
+            "id": 1341291669,
+            "state": {"description": "Finished", "score": {"current": "3 - 1"}},
+            "homeTeam": {"id": 1, "name": "Energie Cottbus"},
+            "awayTeam": {"id": 2, "name": "Hannover 96"},
+        }
+    )
+    assert result.state is FixtureState.COMPLETED
+    assert (result.home_score, result.away_score) == (3, 1)
+
+
 def test_statistics_normalization_preserves_missingness_and_methodology_boundary() -> None:
     payload = historical_fixture()
     statistics = normalize_highlightly_statistics(payload["statistics"])

@@ -3,7 +3,7 @@ PYTHON_EXEC := $(if $(findstring /,$(PYTHON)),$(abspath $(PYTHON)),$(PYTHON))
 COMPOSE ?= docker compose
 DB_URL ?= postgresql://postgres@127.0.0.1:54329/elevenvector
 
-.PHONY: verify repository-sanity secret-guard python-test acquisition-test ingestion-test feature-test model-test research-test registry-test market-test decision-test python-lint python-format-check typecheck \
+.PHONY: verify repository-sanity secret-guard python-test acquisition-test ingestion-test feature-test model-test research-test registry-test market-test decision-test bootstrap-test python-lint python-format-check typecheck \
 	db-up db-wait db-migrate db-reset db-test db-down
 
 verify: repository-sanity secret-guard python-lint python-format-check python-test typecheck
@@ -41,6 +41,9 @@ market-test:
 decision-test:
 	cd python && $(PYTHON_EXEC) -m pytest tests/test_decision.py
 
+bootstrap-test:
+	cd python && $(PYTHON_EXEC) -m pytest tests/test_bootstrap.py tests/test_db_safety.py tests/test_web_isolation.py
+
 python-lint:
 	cd python && $(PYTHON_EXEC) -m ruff check src tests
 
@@ -62,9 +65,10 @@ db-wait:
 	exit 1
 
 db-migrate:
-	$(PYTHON_EXEC) tools/db/migrate.py --database-url "$(DB_URL)"
+	$(PYTHON_EXEC) tools/db/migrate.py --environment local --database-url "$(DB_URL)"
 
 db-reset:
+	cd python && $(PYTHON_EXEC) -m elevenvector_quantitative.db_safety --operation reset --environment test --database-url "$(DB_URL)"
 	$(COMPOSE) down --volumes --remove-orphans
 	$(MAKE) db-up
 	$(MAKE) db-wait

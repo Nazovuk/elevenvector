@@ -254,11 +254,23 @@ def normalize_highlightly_result(payload: dict[str, Any]) -> NormalizedResult:
     state = map_highlightly_fixture_state(payload.get("state") or payload.get("status"))
     home = payload.get("homeTeam") if isinstance(payload.get("homeTeam"), dict) else {}
     away = payload.get("awayTeam") if isinstance(payload.get("awayTeam"), dict) else {}
+    home_score = _score(payload.get("homeScore", home.get("score")))
+    away_score = _score(payload.get("awayScore", away.get("score")))
+    state_payload = payload.get("state")
+    if (
+        (home_score is None or away_score is None)
+        and isinstance(state_payload, dict)
+        and isinstance(state_payload.get("score"), dict)
+    ):
+        current = state_payload["score"].get("current")
+        if isinstance(current, str) and "-" in current:
+            home_text, away_text = current.split("-", 1)
+            home_score, away_score = _score(home_text.strip()), _score(away_text.strip())
     return NormalizedResult(
         provider_fixture_id=provider_fixture_id,
         state=state,
-        home_score=_score(payload.get("homeScore", home.get("score"))),
-        away_score=_score(payload.get("awayScore", away.get("score"))),
+        home_score=home_score,
+        away_score=away_score,
         provider_observed_at=_as_datetime(payload.get("updatedAt") or payload.get("lastUpdated")),
     )
 

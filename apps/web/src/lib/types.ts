@@ -141,6 +141,14 @@ export interface SystemStatus {
   databaseState: DatabaseState;
   latestMigration: string | null;
   latestFixtureAt: string | null;
+  latestHistoricalEvidenceAt: string | null;
   latestQuoteAt: string | null;
+  storage: {
+    bytes: number;
+    budgetBytes: number;
+    usedPercent: number;
+    measuredAt: string | null;
+    largestTables: { table: string; bytes: number }[];
+  };
   champion: ChampionStatus;
 }

@@ -5,13 +5,21 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-from pathlib import Path
+import os
 import sys
+from pathlib import Path
 
 import psycopg
 
-
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "python" / "src"))
+
+from elevenvector_quantitative.db_safety import (  # noqa: E402
+    DatabaseEnvironment,
+    DatabaseSafetyError,
+    require_safe_migration,
+)
+
 MIGRATIONS_DIR = ROOT / "db" / "migrations"
 MIGRATION_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -62,14 +70,37 @@ def apply_migrations(database_url: str) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--database-url", required=True, help="PostgreSQL connection URL")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--database-url", help="PostgreSQL connection URL")
+    source.add_argument(
+        "--database-url-env",
+        help="environment variable containing the PostgreSQL connection URL",
+    )
+    parser.add_argument(
+        "--environment",
+        choices=tuple(DatabaseEnvironment),
+        default=DatabaseEnvironment.LOCAL,
+    )
+    parser.add_argument("--allow-production-migration", action="store_true")
     return parser.parse_args()
 
 
 def main() -> int:
+    args = parse_args()
+    database_url = args.database_url or os.environ.get(args.database_url_env or "", "")
     try:
-        apply_migrations(parse_args().database_url)
-    except (psycopg.Error, OSError, RuntimeError) as error:
+        if not database_url:
+            raise DatabaseSafetyError("configured database URL is missing")
+        require_safe_migration(
+            database_url,
+            args.environment,
+            allow_production_migration=args.allow_production_migration,
+        )
+        apply_migrations(database_url)
+    except psycopg.Error:
+        print("migration failed: PostgreSQL operation was not completed", file=sys.stderr)
+        return 1
+    except (DatabaseSafetyError, OSError, RuntimeError) as error:
         print(f"migration failed: {error}", file=sys.stderr)
         return 1
     print("migrations: ok")

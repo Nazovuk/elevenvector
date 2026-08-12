@@ -498,7 +498,7 @@ class AcquisitionService:
 
         now = self._now()
         request_id = self._next_id("request")
-        usage_id = self._next_id("usage")
+        usage_id = request_id.replace("request", "usage", 1)
         if response is None:
             result = AcquisitionResult(
                 request.provider,

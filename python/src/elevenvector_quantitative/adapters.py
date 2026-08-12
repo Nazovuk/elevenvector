@@ -48,7 +48,7 @@ class OddsApiIoAdapter:
         to_date: str | None = None,
         mode: AcquisitionMode = AcquisitionMode.OFFLINE,
     ) -> AcquisitionResult:
-        query: dict[str, str] = {"bookmakers": WILLIAM_HILL_KEY}
+        query: dict[str, str] = {"sport": "football", "bookmaker": "William Hill"}
         if league_id:
             query["leagueId"] = league_id
         if from_date:
@@ -95,7 +95,7 @@ class OddsApiIoAdapter:
             cache_policy=CachePolicy(
                 timedelta(minutes=30), retain_payload=True, retention_state="LOCAL_EPHEMERAL"
             ),
-            secret_headers={"x-api-key": _non_empty(self.api_key, "ODDS_API_IO_KEY")},
+            secret_query={"apiKey": _non_empty(self.api_key, "ODDS_API_IO_KEY")},
         )
 
 

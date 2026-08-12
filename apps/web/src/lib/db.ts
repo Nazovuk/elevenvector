@@ -1,6 +1,6 @@
 import "server-only";
 
-import { Pool, type QueryResultRow } from "pg";
+import { Pool, type PoolClient, type QueryResultRow } from "pg";
 
 import type {
   ChampionStatus,
@@ -30,7 +30,6 @@ function getPool(): Pool | null {
       max: 3,
       idleTimeoutMillis: 10_000,
       connectionTimeoutMillis: 4_000,
-      options: "-c default_transaction_read_only=on -c statement_timeout=5000",
     });
   }
   return globalThis.elevenVectorPool;
@@ -48,15 +47,23 @@ async function query<T extends QueryResultRow>(
       message: "No hosted ElevenVector database connected",
     };
   }
+  let client: PoolClient | null = null;
   try {
-    const result = await pool.query<T>(text, [...values]);
+    client = await pool.connect();
+    await client.query("BEGIN READ ONLY");
+    await client.query("SET LOCAL statement_timeout = '5s'");
+    const result = await client.query<T>(text, [...values]);
+    await client.query("COMMIT");
     return { data: result.rows, databaseState: "CONNECTED", message: null };
   } catch {
+    await client?.query("ROLLBACK").catch(() => undefined);
     return {
       data: [],
       databaseState: "UNAVAILABLE",
       message: "Persisted ElevenVector data is temporarily unavailable",
     };
+  } finally {
+    client?.release();
   }
 }
 
@@ -421,7 +428,10 @@ export async function getFixtureDetail(id: string): Promise<DataEnvelope<Fixture
          ORDER BY prediction_timestamp DESC, created_at DESC LIMIT 1`,
         [id],
       ),
-      query<MarketRow>(`${MARKET_SELECT} WHERE market.fixture_id = $1::uuid ORDER BY market.observed_at DESC`, [id]),
+      query<MarketRow>(
+        `${MARKET_SELECT} WHERE market.fixture_id = $1::uuid ORDER BY market.observed_at DESC`,
+        [id],
+      ),
       query<IntelligenceRow>(
         `SELECT id, market, outcome, comparison_scope, comparison_state,
                 probability_source, model_probability, market_fair_probability,
@@ -541,20 +551,48 @@ export async function getChampionStatus(): Promise<DataEnvelope<ChampionStatus>>
 }
 
 export async function getSystemStatus(): Promise<SystemStatus> {
-  const [migration, fixture, quote, champion] = await Promise.all([
+  const [migration, fixture, historical, quote, storage, largestTables, champion] = await Promise.all([
     query<{ version: string }>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"),
     query<{ latest: Date | null }>("SELECT max(updated_at) AS latest FROM fixtures"),
+    query<{ latest: Date | null }>(
+      `SELECT max(observed_at) AS latest FROM (
+         SELECT observed_at FROM fixture_results
+         UNION ALL SELECT observed_at FROM fixture_ingestion_states
+       ) AS historical_evidence`,
+    ),
     query<{ latest: Date | null }>("SELECT max(observed_at) AS latest FROM market_quote_observations"),
+    query<{ bytes: string; measured_at: Date }>(
+      "SELECT pg_database_size(current_database())::text AS bytes, CURRENT_TIMESTAMP AS measured_at",
+    ),
+    query<{ table_name: string; bytes: string }>(
+      `SELECT relname AS table_name, pg_total_relation_size(relid)::text AS bytes
+       FROM pg_catalog.pg_statio_user_tables
+       ORDER BY pg_total_relation_size(relid) DESC, relname LIMIT 5`,
+    ),
     getChampionStatus(),
   ]);
-  const databaseState = [migration, fixture, quote, champion].find(
+  const databaseState = [migration, fixture, historical, quote, storage, largestTables, champion].find(
     (item) => item.databaseState !== "CONNECTED",
   )?.databaseState ?? "CONNECTED";
+  const storageBytes = Number(storage.data[0]?.bytes ?? 0);
   return {
     databaseState,
     latestMigration: migration.data[0]?.version ?? null,
     latestFixtureAt: fixture.data[0]?.latest ? iso(fixture.data[0].latest) : null,
+    latestHistoricalEvidenceAt: historical.data[0]?.latest
+      ? iso(historical.data[0].latest)
+      : null,
     latestQuoteAt: quote.data[0]?.latest ? iso(quote.data[0].latest) : null,
+    storage: {
+      bytes: storageBytes,
+      budgetBytes: 500_000_000,
+      usedPercent: storageBytes ? (storageBytes / 500_000_000) * 100 : 0,
+      measuredAt: storage.data[0]?.measured_at ? iso(storage.data[0].measured_at) : null,
+      largestTables: largestTables.data.map((row) => ({
+        table: row.table_name,
+        bytes: Number(row.bytes),
+      })),
+    },
     champion: champion.data,
   };
 }
