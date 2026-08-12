@@ -1,5 +1,8 @@
+import json
 import os
 from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
 from uuid import uuid4
 
 import psycopg
@@ -7,6 +10,15 @@ import pytest
 from psycopg import errors
 
 from elevenvector_quantitative.identity import IdentityResolutionState, ProviderEntityType
+
+# ruff: noqa: E501
+from elevenvector_quantitative.ingestion import (
+    HistoricalIngestionCoordinator,
+    HistoricalIngestionService,
+    HistoricalProviderPayload,
+    last_five_local,
+    next_three_local,
+)
 from elevenvector_quantitative.persistence import (
     ProviderMappingWrite,
     persist_acquisition_records,
@@ -15,6 +27,7 @@ from elevenvector_quantitative.persistence import (
 
 pytestmark = pytest.mark.database
 DatabaseConnection = psycopg.Connection[tuple[object, ...]]
+FIXTURES = Path(__file__).parent / "fixtures"
 
 
 @pytest.fixture()
@@ -73,6 +86,15 @@ def test_migrations_created_m1_tables(connection: DatabaseConnection) -> None:
         "provider_entity_mappings",
         "provider_requests",
         "usage_ledger",
+        "players",
+        "provider_player_mappings",
+        "fixture_results",
+        "team_match_statistics",
+        "fixture_lineups",
+        "fixture_lineup_players",
+        "player_match_statistics",
+        "fixture_ingestion_states",
+        "fixture_coverage_observations",
     }
 
     tables = {
@@ -85,6 +107,227 @@ def test_migrations_created_m1_tables(connection: DatabaseConnection) -> None:
 
     assert expected_tables <= tables
     assert ("0001_m1_identity_persistence.sql",) in migrations
+    assert ("0003_m3_historical_ingestion.sql",) in migrations
+
+
+def test_m3_historical_ingestion_is_idempotent_and_corrections_keep_lineage(
+    connection: DatabaseConnection,
+) -> None:
+    _season_id, home_team_id, away_team_id, fixture_id = seed_fixture(connection)
+    provider = "highlightly"
+    fixture_provider_id = f"fixture-{uuid4()}"
+    for entity_type, provider_id, canonical_id in (
+        (ProviderEntityType.FIXTURE, fixture_provider_id, fixture_id),
+        (ProviderEntityType.TEAM, "home-provider", home_team_id),
+        (ProviderEntityType.TEAM, "away-provider", away_team_id),
+    ):
+        write_provider_mapping(
+            connection,
+            ProviderMappingWrite(
+                provider=provider,
+                entity_type=entity_type,
+                provider_entity_id=provider_id,
+                state=IdentityResolutionState.VERIFIED,
+                mapping_version="provider-mapping-v1.0.0",
+                canonical_entity_id=canonical_id,
+                confidence=1.0,
+            ),
+        )
+    connection.execute(
+        """
+        INSERT INTO provider_player_mappings (provider, provider_player_id, mapping_state, mapping_version)
+        VALUES (%s, 'h1', 'UNRESOLVED', 'provider-player-mapping-v1.0.0')
+        """,
+        (provider,),
+    )
+    connection.commit()
+    payload = json.loads((FIXTURES / "highlightly_historical_completed.json").read_text())
+    payload["match"]["id"] = fixture_provider_id
+    observed_at = datetime(2026, 8, 12, tzinfo=UTC)
+    service = HistoricalIngestionService(connection)
+    coordinator = HistoricalIngestionCoordinator(service)
+    acquisition_calls: list[object] = []
+
+    def acquire(_domains: object) -> HistoricalProviderPayload:
+        acquisition_calls.append(_domains)
+        return HistoricalProviderPayload(
+            match=payload["match"],
+            statistics=payload["statistics"],
+            lineups=payload["lineups"],
+            box_score=payload["boxScore"],
+        )
+
+    assert coordinator.acquire_and_ingest_if_needed(
+        fixture_id=fixture_id,
+        provider=provider,
+        observed_at=observed_at,
+        acquire=acquire,
+    )
+    connection.commit()
+    assert not coordinator.acquire_and_ingest_if_needed(
+        fixture_id=fixture_id,
+        provider=provider,
+        observed_at=observed_at,
+        acquire=acquire,
+    )
+    connection.commit()
+
+    assert len(acquisition_calls) == 1
+    assert connection.execute("SELECT count(*) FROM fixture_results").fetchone()[0] == 1
+    assert connection.execute("SELECT count(*) FROM team_match_statistics").fetchone()[0] == 12
+    assert connection.execute("SELECT count(*) FROM fixture_lineups").fetchone()[0] == 2
+    assert connection.execute("SELECT count(*) FROM player_match_statistics").fetchone()[0] == 2
+    assert connection.execute("SELECT count(*) FROM fixture_ingestion_states").fetchone()[0] == 4
+    assert connection.execute(
+        "SELECT player_id IS NULL FROM player_match_statistics WHERE provider_player_id = 'h1'"
+    ).fetchone() == (True,)
+
+    payload["match"]["awayScore"] = "2"
+    service.ingest_completed_fixture(
+        fixture_id=fixture_id,
+        provider=provider,
+        match=payload["match"],
+        statistics_payload=payload["statistics"],
+        lineups_payload=payload["lineups"],
+        box_score_payload=payload["boxScore"],
+        observed_at=datetime(2026, 8, 13, tzinfo=UTC),
+    )
+    connection.commit()
+    current = connection.execute(
+        "SELECT home_score, away_score FROM fixture_current_results WHERE fixture_id = %s",
+        (fixture_id,),
+    ).fetchone()
+    assert connection.execute("SELECT count(*) FROM fixture_results").fetchone()[0] == 2
+    assert current == (2, 2)
+
+
+def test_m3_local_history_and_schedule_include_official_cross_competition_only(
+    connection: DatabaseConnection,
+) -> None:
+    season_id, home_team_id, _away_team_id, _fixture_id = seed_fixture(connection)
+    opponent_ids = [
+        connection.execute(
+            "INSERT INTO teams (canonical_name, team_class) VALUES (%s, 'SENIOR_MEN') RETURNING id",
+            (f"Opponent {index}",),
+        ).fetchone()[0]
+        for index in range(8)
+    ]
+    for index, opponent_id in enumerate(opponent_ids[:6]):
+        fixture_id = connection.execute(
+            """
+            INSERT INTO fixtures (competition_season_id, home_team_id, away_team_id, kickoff_at, fixture_status)
+            VALUES (%s, %s, %s, %s, 'COMPLETED') RETURNING id
+            """,
+            (season_id, home_team_id, opponent_id, f"2026-08-{index + 1:02d}T15:00:00Z"),
+        ).fetchone()[0]
+        connection.execute(
+            """
+            INSERT INTO fixture_results (
+                fixture_id, home_score, away_score, result_finality, provider, provider_fixture_id,
+                observed_at, normalizer_version, content_hash
+            ) VALUES (%s, 1, 0, 'FINAL', 'fixture-source', %s, '2026-08-12T00:00:00Z', 'test-v1', %s)
+            """,
+            (fixture_id, f"history-{index}", f"history-hash-{index}"),
+        )
+    for index, opponent_id in enumerate(opponent_ids[6:]):
+        connection.execute(
+            """
+            INSERT INTO fixtures (competition_season_id, home_team_id, away_team_id, kickoff_at, fixture_status)
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            (
+                season_id,
+                home_team_id,
+                opponent_id,
+                f"2026-09-{index + 1:02d}T15:00:00Z",
+                "SCHEDULED" if index == 0 else "CANCELLED",
+            ),
+        )
+    cup_competition_id = connection.execute(
+        """
+        INSERT INTO competitions (canonical_name, competition_type)
+        VALUES ('Sample Cup', 'DOMESTIC_CUP') RETURNING id
+        """
+    ).fetchone()[0]
+    cup_season_id = connection.execute(
+        """
+        INSERT INTO competition_seasons (competition_id, season_label)
+        VALUES (%s, '2026-27') RETURNING id
+        """,
+        (cup_competition_id,),
+    ).fetchone()[0]
+    cup_fixture_id = connection.execute(
+        """
+        INSERT INTO fixtures (competition_season_id, home_team_id, away_team_id, kickoff_at, fixture_status)
+        VALUES (%s, %s, %s, '2026-08-20T15:00:00Z', 'COMPLETED') RETURNING id
+        """,
+        (cup_season_id, home_team_id, opponent_ids[0]),
+    ).fetchone()[0]
+    connection.execute(
+        """
+        INSERT INTO fixture_results (
+            fixture_id, home_score, away_score, result_finality, provider, provider_fixture_id,
+            observed_at, normalizer_version, content_hash
+        ) VALUES (%s, 2, 1, 'FINAL', 'fixture-source', 'cup-fixture', '2026-08-21T00:00:00Z', 'test-v1', 'cup-hash')
+        """,
+        (cup_fixture_id,),
+    )
+    friendly_competition_id = connection.execute(
+        """
+        INSERT INTO competitions (canonical_name, competition_type, is_official)
+        VALUES ('Summer Friendly', 'OTHER', FALSE) RETURNING id
+        """
+    ).fetchone()[0]
+    friendly_season_id = connection.execute(
+        """
+        INSERT INTO competition_seasons (competition_id, season_label)
+        VALUES (%s, '2026') RETURNING id
+        """,
+        (friendly_competition_id,),
+    ).fetchone()[0]
+    friendly_fixture_id = connection.execute(
+        """
+        INSERT INTO fixtures (competition_season_id, home_team_id, away_team_id, kickoff_at, fixture_status)
+        VALUES (%s, %s, %s, '2026-08-22T15:00:00Z', 'COMPLETED') RETURNING id
+        """,
+        (friendly_season_id, home_team_id, opponent_ids[1]),
+    ).fetchone()[0]
+    connection.execute(
+        """
+        INSERT INTO fixture_results (
+            fixture_id, home_score, away_score, result_finality, provider, provider_fixture_id,
+            observed_at, normalizer_version, content_hash
+        ) VALUES (%s, 4, 0, 'FINAL', 'fixture-source', 'friendly-fixture', '2026-08-23T00:00:00Z', 'test-v1', 'friendly-hash')
+        """,
+        (friendly_fixture_id,),
+    )
+    connection.commit()
+
+    history = last_five_local(
+        connection, team_id=home_team_id, as_of=datetime(2026, 9, 1, tzinfo=UTC)
+    )
+    next_three = next_three_local(
+        connection, team_id=home_team_id, as_of=datetime(2026, 8, 20, tzinfo=UTC)
+    )
+    assert len(history) == 5
+    assert history[0].competition_name == "Sample Cup"
+    assert history[0].goals_for == 2
+    assert len(next_three) == 1
+
+    connection.execute(
+        """
+        INSERT INTO fixture_results (
+            fixture_id, home_score, away_score, result_finality, provider, provider_fixture_id,
+            observed_at, normalizer_version, content_hash
+        ) VALUES (%s, 0, 0, 'FINAL', 'other-source', 'cup-fixture-other', '2026-08-21T01:00:00Z', 'test-v1', 'cup-conflict-hash')
+        """,
+        (cup_fixture_id,),
+    )
+    connection.commit()
+    conflict_safe_history = last_five_local(
+        connection, team_id=home_team_id, as_of=datetime(2026, 9, 1, tzinfo=UTC)
+    )
+    assert all(fixture.competition_name != "Sample Cup" for fixture in conflict_safe_history)
 
 
 def test_m2_acquisition_cache_and_ledger_are_durable_and_secret_safe(

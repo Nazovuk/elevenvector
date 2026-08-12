@@ -1,0 +1,35 @@
+{
+  "match": {
+    "id": "fixture-completed-1",
+    "state": "Finished",
+    "homeScore": "2",
+    "awayScore": "1",
+    "updatedAt": "2026-08-11T18:00:00Z"
+  },
+  "statistics": [
+    {"team": {"id": "home-provider"}, "statistics": [
+      {"displayName": "Expected Goals", "value": "1.40"},
+      {"displayName": "Expected Assists", "value": "0.80"},
+      {"displayName": "Big Chances Created", "value": "3"},
+      {"displayName": "Possession", "value": "55%"},
+      {"displayName": "Shots On Target", "value": "6"},
+      {"displayName": "Corners", "value": "4"},
+      {"displayName": "Fouls", "value": "N/A"}
+    ]},
+    {"team": {"id": "away-provider"}, "statistics": [
+      {"displayName": "Expected Goals", "value": "0.60"},
+      {"displayName": "Possession", "value": "45%"},
+      {"displayName": "Shots On Target", "value": "2"},
+      {"displayName": "Corners", "value": "1"},
+      {"displayName": "Fouls", "value": "10"}
+    ]}
+  ],
+  "lineups": {
+    "homeTeam": {"id": "home-provider", "formation": "4-3-3", "initialLineup": [[{"id": "h1", "name": "Home One"}]], "substitutes": [{"id": "h12", "name": "Home Twelve"}]},
+    "awayTeam": {"id": "away-provider", "formation": "4-4-2", "initialLineup": [[{"id": "a1", "name": "Away One"}]], "substitutes": [{"id": "a12", "name": "Away Twelve"}]}
+  },
+  "boxScore": [
+    {"team": {"id": "home-provider"}, "players": [{"id": "h1", "name": "Home One", "minutesPlayed": "90", "position": "Goalkeeper", "isSubstitute": false, "matchRating": "7.2", "statistics": {"saves": "4", "expectedGoalsPrevented": "0.3"}}]},
+    {"team": {"id": "away-provider"}, "players": [{"id": "a1", "name": "Away One", "minutesPlayed": 90, "position": "Goalkeeper", "isSubstitute": false, "matchRating": "6.8", "statistics": {"saves": "3"}}]}
+  ]
+}

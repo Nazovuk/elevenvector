@@ -31,6 +31,7 @@ REQUIRED_MANIFEST_KEYS = (
     "decision_policy_version",
     "cost_policy_version",
     "acquisition_contract_version",
+    "historical_ingestion_contract_version",
     "provider_mapping_version",
     "ai_extraction_schema_version",
 )

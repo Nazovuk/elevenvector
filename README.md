@@ -6,11 +6,12 @@ ElevenVector is a private, personal football decision-support system for analysi
 
 ## Project status
 
-**M2 PROVIDER ACQUISITION LAYER.** The repository contains M0/M1 foundations
-plus one Python acquisition boundary for future provider access. Provider
-adapters preserve provider-shaped evidence and can only execute through
-cache-first, mode-gated transport, quota/reserve, retry and ledger controls.
-M3 canonical football-history ingestion has not started.
+**M3 HISTORICAL CANONICAL INGESTION.** The repository contains M0/M1 identity
+and persistence foundations, M2 cache-first acquisition, and an M3
+provider-neutral normalisation/persistence boundary for completed football
+history. Completed results retain correction lineage; statistics, lineups and
+player boxes are durable canonical evidence; last-five and next-three are local
+database queries, never page-view provider calls.
 
 The project continues to follow a strict sequence:
 
@@ -37,9 +38,9 @@ secret-safety checks; it makes no provider, AI, paid-service or network calls.
 
 Provider credentials belong only in an ignored local environment file such as
 `.env.local`. Copy `.env.example` for the supported variable names; no provider
-credential is required for automated verification. `make verify` and
-`make acquisition-test` use fake transport/frozen JSON only, so they make zero
-provider requests and have £0.00 external cost.
+credential is required for automated verification. `make verify`,
+`make acquisition-test` and `make ingestion-test` use fake transport/frozen
+JSON only, so they make zero provider requests and have £0.00 external cost.
 
 ## M2 acquisition boundary
 
@@ -79,3 +80,19 @@ make db-down
 SQL migrations and runs database integration tests. It makes no provider or AI
 request; Docker may download the free PostgreSQL image when it is not already
 available locally.
+
+## M3 historical ingestion
+
+`HistoricalIngestionService` accepts only payloads already acquired through M2.
+It requires an existing safe provider-fixture mapping, records completed-match
+evidence transactionally, and never creates a fixture from a guessed name
+match. Highlightly-shaped normalisers preserve absent metrics as `NULL`, retain
+unrecognised provider stat names separately, flatten nested confirmed lineup
+rows, and create a provider-scoped player identity rather than merging players
+by name.
+
+Run the focused, network-free normaliser tests with:
+
+```sh
+make ingestion-test PYTHON=.venv/bin/python
+```
