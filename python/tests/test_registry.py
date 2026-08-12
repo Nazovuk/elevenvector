@@ -1,0 +1,451 @@
+from __future__ import annotations
+
+import socket
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from uuid import UUID, uuid5
+
+import pytest
+
+from elevenvector_quantitative.features import (
+    DATA_CONTRACT_VERSION,
+    FEATURE_CONFIGURATION_VERSION,
+    FEATURE_SCHEMA_VERSION,
+    DataClass,
+    FeatureSnapshot,
+    PredictionStage,
+)
+from elevenvector_quantitative.goal_model import GoalModelVariant
+from elevenvector_quantitative.registry import (
+    INSUFFICIENT_HISTORY_STATE,
+    ArtifactStatus,
+    CalibrationArtifact,
+    CalibrationBundle,
+    CalibrationDomain,
+    CalibrationMethod,
+    CalibrationState,
+    CompatibilityError,
+    EvidenceState,
+    ModelArtifact,
+    ProductionRegistryStatus,
+    PromotionDecision,
+    PromotionEvidence,
+    RegistryAvailability,
+    RegistryError,
+    RegistryRole,
+    SubgroupStatus,
+    apply_calibrators,
+    build_prediction_snapshot,
+    evaluate_promotion,
+    infer_with_artifact,
+    model_artifact_from_m6,
+)
+from elevenvector_quantitative.research import FittedGoalParameters
+
+NAMESPACE = UUID("c130ed56-3c2a-4fae-947e-19f18537c617")
+COMPETITION_ID = uuid5(NAMESPACE, "competition")
+HOME_TEAM_ID = uuid5(NAMESPACE, "home")
+AWAY_TEAM_ID = uuid5(NAMESPACE, "away")
+FIXTURE_ID = uuid5(NAMESPACE, "fixture")
+FEATURE_SNAPSHOT_ID = uuid5(NAMESPACE, "feature-snapshot")
+NOW = datetime(2026, 8, 12, 12, tzinfo=UTC)
+
+
+def model_artifact(
+    *,
+    status: ArtifactStatus = ArtifactStatus.RESEARCH_ONLY,
+    fingerprint: str = "training-fingerprint",
+    report_id: str = "report-hash",
+    data_class: DataClass = DataClass.MODEL_BASIC,
+) -> ModelArtifact:
+    return ModelArtifact.create(
+        model_variant=GoalModelVariant.DIXON_COLES,
+        training_cutoff=NOW - timedelta(days=1),
+        training_data_fingerprint=fingerprint,
+        feature_schema_version=FEATURE_SCHEMA_VERSION,
+        data_contract_version=DATA_CONTRACT_VERSION,
+        data_class=data_class,
+        prediction_stage=PredictionStage.EARLY,
+        fitting_configuration={"goal_model_configuration_version": "goal-model-config-v1.0.0"},
+        hyperparameters={"half_life_days": 90.0, "l2_penalty": 0.1},
+        fitted_parameters={
+            "competition_intercepts": {str(COMPETITION_ID): 0.15},
+            "home_advantages": {str(COMPETITION_ID): 0.2},
+            "attack": {str(HOME_TEAM_ID): 0.25, str(AWAY_TEAM_ID): -0.25},
+            "defence": {str(HOME_TEAM_ID): -0.05, str(AWAY_TEAM_ID): 0.05},
+            "rho": -0.05,
+        },
+        source_evaluation_report_id=report_id,
+        source_evaluation_report_hash=report_id,
+        code_commit="4d1cbd00d799854f52a2a151146e43cec94ab0d2",
+        status=status,
+        created_at=NOW,
+    )
+
+
+def feature_snapshot(
+    *,
+    data_class: DataClass = DataClass.MODEL_BASIC,
+    feature_version: str = FEATURE_SCHEMA_VERSION,
+    data_version: str = DATA_CONTRACT_VERSION,
+) -> FeatureSnapshot:
+    return FeatureSnapshot(
+        fixture_id=FIXTURE_ID,
+        prediction_timestamp=NOW,
+        prediction_stage=PredictionStage.EARLY,
+        feature_schema_version=feature_version,
+        data_contract_version=data_version,
+        feature_configuration_version=FEATURE_CONFIGURATION_VERSION,
+        data_class=data_class,
+        features={},
+        missingness_metadata={},
+        provenance_summary={"provider_calls": 0, "network_calls": 0},
+        feq_inputs={"history": {"status": "AVAILABLE"}},
+        content_hash="feature-content-hash",
+    )
+
+
+def calibrator(
+    artifact: ModelArtifact,
+    domain: CalibrationDomain,
+    *,
+    status: ArtifactStatus | None = None,
+    evidence: EvidenceState = EvidenceState.SUFFICIENT,
+) -> CalibrationArtifact:
+    method = (
+        CalibrationMethod.TEMPERATURE
+        if domain is CalibrationDomain.ONE_X_TWO
+        else CalibrationMethod.PLATT
+    )
+    parameters = (
+        {"temperature": 1.2}
+        if method is CalibrationMethod.TEMPERATURE
+        else {"intercept": -0.1, "slope": 0.9}
+    )
+    return CalibrationArtifact.create(
+        model_artifact=artifact,
+        calibration_method=method,
+        target_domain=domain,
+        fitting_sample_fingerprint=f"oof-{domain.value}",
+        calibration_configuration={"fit_source": "OOF_DEVELOPMENT_ONLY"},
+        fitted_parameters=parameters,
+        sample_count=1_200,
+        evidence_state=evidence,
+        status=status or artifact.status,
+        created_at=NOW,
+    )
+
+
+def sufficient_evidence(artifact: ModelArtifact) -> PromotionEvidence:
+    return PromotionEvidence(
+        evaluation_report_id=artifact.source_evaluation_report_id,
+        evaluation_report_hash=artifact.source_evaluation_report_hash,
+        sample_sufficiency=EvidenceState.SUFFICIENT,
+        final_holdout_sample_count=200,
+        data_integrity_passed=True,
+        proper_scoring_acceptable=True,
+        calibration_acceptable=True,
+        subgroup_status=SubgroupStatus.CLEAR,
+        subgroup_warnings=(),
+        cost_complexity_acceptable=True,
+        scoring_deltas={"one_x_two_log_loss": -0.02, "brier": -0.01, "rps": -0.01},
+        calibration_deltas={"ece": -0.01},
+        cost_complexity_effect={"external_cost_gbp": 0.0},
+    )
+
+
+def test_model_artifact_identity_is_deterministic_and_content_sensitive() -> None:
+    first = model_artifact()
+    repeated = model_artifact()
+    later_creation = replace(first, created_at=NOW + timedelta(days=1))
+    different_data = model_artifact(fingerprint="different-training-fingerprint")
+    assert first.id == repeated.id == later_creation.id
+    assert first.artifact_hash == repeated.artifact_hash == later_creation.artifact_hash
+    assert different_data.id != first.id
+    assert different_data.artifact_hash != first.artifact_hash
+    with pytest.raises(RegistryError, match="non-finite"):
+        ModelArtifact.create(
+            model_variant=GoalModelVariant.DIXON_COLES,
+            training_cutoff=NOW,
+            training_data_fingerprint="fingerprint",
+            feature_schema_version=FEATURE_SCHEMA_VERSION,
+            data_contract_version=DATA_CONTRACT_VERSION,
+            data_class=DataClass.MODEL_BASIC,
+            prediction_stage=PredictionStage.EARLY,
+            fitting_configuration={},
+            hyperparameters={},
+            fitted_parameters={"rho": float("nan")},
+            source_evaluation_report_id="report",
+            source_evaluation_report_hash="report",
+            code_commit="commit",
+            status=ArtifactStatus.RESEARCH_ONLY,
+        )
+
+
+def test_m6_bridge_preserves_insufficient_history_and_blocks_production() -> None:
+    fitted = FittedGoalParameters(
+        competition_intercepts={COMPETITION_ID: 0.1},
+        home_advantages={COMPETITION_ID: 0.2},
+        attack={HOME_TEAM_ID: 0.1, AWAY_TEAM_ID: -0.1},
+        defence={HOME_TEAM_ID: -0.1, AWAY_TEAM_ID: 0.1},
+        rho=-0.05,
+        half_life_days=90,
+        l2_penalty=0.1,
+        training_cutoff=NOW - timedelta(days=1),
+        iterations=600,
+    )
+    report = {
+        "report_id": "insufficient-report",
+        "dataset_fingerprint": "real-local-history",
+        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+        "data_contract_version": DATA_CONTRACT_VERSION,
+        "model_specification_version": "goal-model-v1.0.0",
+        "code_commit": "4d1cbd0",
+        "sample_sufficiency_status": INSUFFICIENT_HISTORY_STATE,
+        "status": "INSUFFICIENT_EVIDENCE",
+        "final_holdout": {"sample_count": 0},
+        "selected_candidate": None,
+    }
+    research = model_artifact_from_m6(
+        report,
+        fitted,
+        model_variant=GoalModelVariant.DIXON_COLES,
+        data_class=DataClass.MODEL_BASIC,
+    )
+    assert research.status is ArtifactStatus.RESEARCH_ONLY
+    with pytest.raises(RegistryError, match=INSUFFICIENT_HISTORY_STATE):
+        model_artifact_from_m6(
+            report,
+            fitted,
+            model_variant=GoalModelVariant.DIXON_COLES,
+            data_class=DataClass.MODEL_BASIC,
+            requested_status=ArtifactStatus.PRODUCTION_ELIGIBLE,
+        )
+
+
+def test_artifact_inference_requires_exact_feature_and_data_compatibility() -> None:
+    artifact = model_artifact()
+    result = infer_with_artifact(
+        artifact,
+        feature_snapshot(),
+        competition_id=COMPETITION_ID,
+        home_team_id=HOME_TEAM_ID,
+        away_team_id=AWAY_TEAM_ID,
+    )
+    assert result.model_specification_version == artifact.model_specification_version
+    assert result.lambda_home > result.lambda_away
+    with pytest.raises(CompatibilityError, match="feature schema"):
+        infer_with_artifact(
+            artifact,
+            feature_snapshot(feature_version="features-v1.1.0"),
+            competition_id=COMPETITION_ID,
+            home_team_id=HOME_TEAM_ID,
+            away_team_id=AWAY_TEAM_ID,
+        )
+    with pytest.raises(CompatibilityError, match="data contract"):
+        infer_with_artifact(
+            artifact,
+            feature_snapshot(data_version="data-v1.1.0"),
+            competition_id=COMPETITION_ID,
+            home_team_id=HOME_TEAM_ID,
+            away_team_id=AWAY_TEAM_ID,
+        )
+    with pytest.raises(CompatibilityError, match="specification"):
+        infer_with_artifact(
+            replace(artifact, model_specification_version="goal-model-v9.0.0"),
+            feature_snapshot(),
+            competition_id=COMPETITION_ID,
+            home_team_id=HOME_TEAM_ID,
+            away_team_id=AWAY_TEAM_ID,
+        )
+
+
+def test_calibration_is_deterministic_coherent_and_model_coupled() -> None:
+    artifact = model_artifact()
+    result = infer_with_artifact(
+        artifact,
+        feature_snapshot(),
+        competition_id=COMPETITION_ID,
+        home_team_id=HOME_TEAM_ID,
+        away_team_id=AWAY_TEAM_ID,
+    )
+    bundle = CalibrationBundle(
+        one_x_two=calibrator(artifact, CalibrationDomain.ONE_X_TWO),
+        btts=calibrator(artifact, CalibrationDomain.BTTS),
+        over_2_5=calibrator(artifact, CalibrationDomain.OVER_2_5),
+    )
+    first = apply_calibrators(result, artifact, bundle)
+    second = apply_calibrators(result, artifact, bundle)
+    assert first == second
+    assert first.state is CalibrationState.CALIBRATED
+    assert first.raw_probabilities != first.calibrated_probabilities
+    one_x_two = first.calibrated_probabilities["ONE_X_TWO"]
+    assert sum(one_x_two.values()) == pytest.approx(1.0)
+    for domain in ("BTTS", "OVER_2_5"):
+        assert sum(first.calibrated_probabilities[domain].values()) == pytest.approx(1.0)
+    other_model = model_artifact(fingerprint="retrained")
+    with pytest.raises(CompatibilityError, match="different model artifact"):
+        apply_calibrators(result, other_model, bundle)
+    wrong_domain = replace(bundle.btts, target_domain=CalibrationDomain.OVER_2_5)
+    with pytest.raises(CompatibilityError, match="target-domain"):
+        apply_calibrators(result, artifact, CalibrationBundle(btts=wrong_domain))
+    with pytest.raises(CompatibilityError, match="binary-only"):
+        CalibrationArtifact.create(
+            model_artifact=artifact,
+            calibration_method=CalibrationMethod.PLATT,
+            target_domain=CalibrationDomain.ONE_X_TWO,
+            fitting_sample_fingerprint="bad",
+            calibration_configuration={},
+            fitted_parameters={"intercept": 0.0, "slope": 1.0},
+            sample_count=100,
+            evidence_state=EvidenceState.SUFFICIENT,
+            status=ArtifactStatus.RESEARCH_ONLY,
+        )
+    insufficient = calibrator(
+        artifact,
+        CalibrationDomain.BTTS,
+        evidence=EvidenceState.INSUFFICIENT_EVIDENCE,
+    )
+    assert insufficient.evidence_state is EvidenceState.INSUFFICIENT_EVIDENCE
+
+
+def test_calibration_failure_is_explicit_and_preserves_raw_result() -> None:
+    artifact = model_artifact()
+    result = infer_with_artifact(
+        artifact,
+        feature_snapshot(),
+        competition_id=COMPETITION_ID,
+        home_team_id=HOME_TEAM_ID,
+        away_team_id=AWAY_TEAM_ID,
+    )
+    invalid = replace(
+        calibrator(artifact, CalibrationDomain.BTTS),
+        fitted_parameters={"intercept": "invalid", "slope": 1.0},
+    )
+    application = apply_calibrators(result, artifact, CalibrationBundle(btts=invalid))
+    assert application.state is CalibrationState.FAILED
+    assert application.calibrated_probabilities is None
+    assert application.raw_probabilities["BTTS"]["yes"] == result.btts.yes
+    assert application.diagnostics
+
+
+def test_prediction_snapshot_is_idempotent_raw_preserving_and_market_free() -> None:
+    artifact = model_artifact(status=ArtifactStatus.SHADOW_ELIGIBLE)
+    feature = feature_snapshot()
+    result = infer_with_artifact(
+        artifact,
+        feature,
+        competition_id=COMPETITION_ID,
+        home_team_id=HOME_TEAM_ID,
+        away_team_id=AWAY_TEAM_ID,
+    )
+    bundle = CalibrationBundle(btts=calibrator(artifact, CalibrationDomain.BTTS))
+    application = apply_calibrators(result, artifact, bundle)
+    first = build_prediction_snapshot(
+        feature_snapshot_id=FEATURE_SNAPSHOT_ID,
+        feature_snapshot=feature,
+        model_artifact=artifact,
+        result=result,
+        calibration=application,
+        calibrators=bundle,
+        registry_role=RegistryRole.CHALLENGER,
+        code_commit="4d1cbd0",
+        created_at=NOW,
+    )
+    second = build_prediction_snapshot(
+        feature_snapshot_id=FEATURE_SNAPSHOT_ID,
+        feature_snapshot=feature,
+        model_artifact=artifact,
+        result=result,
+        calibration=application,
+        calibrators=bundle,
+        registry_role=RegistryRole.CHALLENGER,
+        code_commit="4d1cbd0",
+        created_at=NOW + timedelta(days=1),
+    )
+    assert first.id == second.id
+    assert first.content_hash == second.content_hash
+    assert first.registry_role is RegistryRole.CHALLENGER
+    assert first.raw_probabilities["BTTS"]["yes"] == result.btts.yes
+    assert first.calibrated_probabilities["BTTS"]["yes"] != result.btts.yes
+    serialized = str(asdict_without_created_at(first)).lower()
+    for forbidden in ("odds", "market", "edge", "expected_value", "decision"):
+        assert forbidden not in serialized
+
+
+def asdict_without_created_at(snapshot) -> dict[str, object]:
+    return {key: value for key, value in snapshot.__dict__.items() if key != "created_at"}
+
+
+def test_promotion_uses_all_gates_and_requires_explicit_approval() -> None:
+    challenger = model_artifact(status=ArtifactStatus.PRODUCTION_ELIGIBLE)
+    evidence = sufficient_evidence(challenger)
+    needs_review = evaluate_promotion(challenger, None, evidence)
+    approved = evaluate_promotion(
+        challenger,
+        None,
+        evidence,
+        approved_by="synthetic-test-governor",
+        approved_at=NOW,
+    )
+    assert needs_review.decision is PromotionDecision.REQUIRES_REVIEW
+    assert approved.decision is PromotionDecision.APPROVED
+    assert approved.approved_at == NOW
+    missing_holdout = evaluate_promotion(
+        challenger,
+        None,
+        replace(evidence, final_holdout_sample_count=0),
+        approved_by="synthetic-test-governor",
+    )
+    subgroup_blocked = evaluate_promotion(
+        challenger,
+        None,
+        replace(evidence, subgroup_status=SubgroupStatus.BLOCKING),
+        approved_by="synthetic-test-governor",
+    )
+    assert missing_holdout.decision is PromotionDecision.REJECTED
+    assert "holdout" in missing_holdout.decision_reason
+    assert subgroup_blocked.decision is PromotionDecision.REJECTED
+    assert "subgroup" in subgroup_blocked.decision_reason
+
+
+def test_current_insufficient_evidence_can_never_create_production_champion() -> None:
+    research = model_artifact(status=ArtifactStatus.RESEARCH_ONLY)
+    evidence = replace(
+        sufficient_evidence(research),
+        sample_sufficiency=EvidenceState.INSUFFICIENT_EVIDENCE,
+        final_holdout_sample_count=0,
+    )
+    record = evaluate_promotion(
+        research,
+        None,
+        evidence,
+        approved_by="must-not-override-evidence",
+    )
+    empty = ProductionRegistryStatus(
+        RegistryAvailability.NO_CHAMPION,
+        "INSUFFICIENT_EVIDENCE: no production-eligible artifact has been promoted",
+        None,
+    )
+    assert record.decision is PromotionDecision.REJECTED
+    assert INSUFFICIENT_HISTORY_STATE in record.decision_reason
+    assert empty.availability is RegistryAvailability.NO_CHAMPION
+
+
+def test_registry_math_has_no_network_or_credential_dependency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def forbidden(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("M7 registry must remain local-only")
+
+    monkeypatch.setattr(socket, "socket", forbidden)
+    artifact = model_artifact()
+    result = infer_with_artifact(
+        artifact,
+        feature_snapshot(),
+        competition_id=COMPETITION_ID,
+        home_team_id=HOME_TEAM_ID,
+        away_team_id=AWAY_TEAM_ID,
+    )
+    application = apply_calibrators(result, artifact)
+    assert application.state is CalibrationState.UNAVAILABLE

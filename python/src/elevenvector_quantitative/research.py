@@ -1153,6 +1153,28 @@ def dataset_fingerprint(samples: Sequence[ResearchSample]) -> str:
     )
 
 
+def calibration_fitting_sample_fingerprint(
+    predictions: Sequence[BenchmarkPrediction],
+) -> str:
+    """Fingerprint the exact OOF raw predictions and targets used to fit calibration."""
+
+    return _hash(
+        [
+            {
+                "fixture_id": str(prediction.fixture_id),
+                "model": prediction.model.value,
+                "one_x_two": prediction.one_x_two,
+                "btts": prediction.btts,
+                "over_2_5": prediction.over_2_5,
+                "actual_outcome": prediction.actual_outcome.value,
+                "actual_btts": prediction.actual_btts,
+                "actual_over_2_5": prediction.actual_over_2_5,
+            }
+            for prediction in predictions
+        ]
+    )
+
+
 def _metric_dict(summary: MetricSummary) -> dict[str, object]:
     result = asdict(summary)
     result["status"] = summary.status.value
@@ -1223,6 +1245,7 @@ def build_evaluation_report(
         selection = select_hyperparameters(plan.development, candidates)
         oof = development_oof_predictions(plan.development, selection.selected)
         oof_dc = [value for value in oof if value.model is BenchmarkModel.B3_DIXON_COLES]
+        calibration_sample_fingerprint = calibration_fitting_sample_fingerprint(oof_dc)
         temperature = fit_temperature_calibrator(
             [value.one_x_two for value in oof_dc], [value.actual_outcome for value in oof_dc]
         )
@@ -1300,6 +1323,7 @@ def build_evaluation_report(
         base["calibration_candidates"] = {
             "1x2_temperature": {
                 **asdict(temperature),
+                "fitting_sample_fingerprint": calibration_sample_fingerprint,
                 "raw_log_loss": multiclass_log_loss(raw_1x2, actual_1x2),
                 "candidate_log_loss": multiclass_log_loss(calibrated_1x2, actual_1x2),
                 "raw_ece": raw_1x2_ece.expected_calibration_error,
@@ -1308,6 +1332,7 @@ def build_evaluation_report(
             },
             "btts_platt": {
                 **asdict(btts_platt),
+                "fitting_sample_fingerprint": calibration_sample_fingerprint,
                 "raw_log_loss": binary_log_loss(raw_btts, actual_btts),
                 "candidate_log_loss": binary_log_loss(calibrated_btts, actual_btts),
                 "raw_ece": raw_btts_ece.expected_calibration_error,
@@ -1316,6 +1341,7 @@ def build_evaluation_report(
             },
             "over_2_5_platt": {
                 **asdict(over_platt),
+                "fitting_sample_fingerprint": calibration_sample_fingerprint,
                 "raw_log_loss": binary_log_loss(raw_over, actual_over),
                 "candidate_log_loss": binary_log_loss(calibrated_over, actual_over),
                 "raw_ece": raw_over_ece.expected_calibration_error,

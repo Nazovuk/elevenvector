@@ -1,0 +1,1905 @@
+"""M7 immutable model registry, calibration, promotion and prediction snapshots.
+
+The module is deliberately local-only.  It contains no provider, HTTP,
+credential, market, decision or AI integration.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import subprocess
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from typing import Any
+from uuid import UUID, uuid4, uuid5
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from .features import DataClass, FeatureSnapshot, PredictionStage
+from .goal_model import (
+    GOAL_MODEL_CONFIGURATION_VERSION,
+    GOAL_MODEL_SPECIFICATION_VERSION,
+    GoalModelInput,
+    GoalModelResult,
+    GoalModelVariant,
+    ModelDiagnosticCode,
+    infer_goal_model,
+)
+from .research import FittedGoalParameters, PlattCalibrator, TemperatureCalibrator
+
+MODEL_ARTIFACT_SCHEMA_VERSION = "model-artifact-v1.0.0"
+CALIBRATION_ARTIFACT_SCHEMA_VERSION = "calibration-artifact-v1.0.0"
+REGISTRY_POLICY_VERSION = "registry-policy-v1.0.0"
+PROMOTION_POLICY_VERSION = "promotion-policy-v1.0.0"
+PREDICTION_SNAPSHOT_SCHEMA_VERSION = "prediction-snapshot-v1.0.0"
+ARTIFACT_NAMESPACE = UUID("7c9304d7-940e-508a-80dd-a307cd10efca")
+PROBABILITY_TOLERANCE = 1e-10
+INSUFFICIENT_HISTORY_STATE = "INSUFFICIENT_REAL_HISTORY_FOR_MODEL_SELECTION"
+
+
+class RegistryError(ValueError):
+    """Base class for explicit registry boundary failures."""
+
+
+class CompatibilityError(RegistryError):
+    """An artifact, feature snapshot or calibrator is not compatible."""
+
+
+class PromotionError(RegistryError):
+    """A governed champion operation is invalid."""
+
+
+class ArtifactStatus(StrEnum):
+    RESEARCH_ONLY = "RESEARCH_ONLY"
+    SHADOW_ELIGIBLE = "SHADOW_ELIGIBLE"
+    PRODUCTION_ELIGIBLE = "PRODUCTION_ELIGIBLE"
+    RETIRED = "RETIRED"
+
+
+class EvidenceState(StrEnum):
+    SUFFICIENT = "SUFFICIENT"
+    INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
+
+
+class CalibrationMethod(StrEnum):
+    PLATT = "PLATT"
+    TEMPERATURE = "TEMPERATURE"
+
+
+class CalibrationDomain(StrEnum):
+    ONE_X_TWO = "ONE_X_TWO"
+    BTTS = "BTTS"
+    OVER_2_5 = "OVER_2_5"
+
+
+class ProbabilitySemantics(StrEnum):
+    MULTICLASS_1X2_SIMPLEX = "MULTICLASS_1X2_SIMPLEX"
+    BINARY_YES_NO = "BINARY_YES_NO"
+
+
+class CalibrationState(StrEnum):
+    UNAVAILABLE = "UNAVAILABLE"
+    PARTIAL = "PARTIAL"
+    CALIBRATED = "CALIBRATED"
+    FAILED = "FAILED"
+
+
+class RegistryRole(StrEnum):
+    CHAMPION = "CHAMPION"
+    CHALLENGER = "CHALLENGER"
+    RESEARCH = "RESEARCH"
+
+
+class PromotionDecision(StrEnum):
+    APPROVED = "APPROVED"
+    REJECTED = "REJECTED"
+    REQUIRES_REVIEW = "REQUIRES_REVIEW"
+
+
+class SubgroupStatus(StrEnum):
+    CLEAR = "CLEAR"
+    REVIEW_REQUIRED = "REVIEW_REQUIRED"
+    BLOCKING = "BLOCKING"
+
+
+class ChampionEventType(StrEnum):
+    PROMOTION = "PROMOTION"
+    ROLLBACK = "ROLLBACK"
+    CLEAR = "CLEAR"
+
+
+class RegistryAvailability(StrEnum):
+    ACTIVE_CHAMPION = "ACTIVE_CHAMPION"
+    NO_CHAMPION = "NO_CHAMPION"
+
+
+def _canonical_json(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _content_hash(value: object) -> str:
+    return hashlib.sha256(_canonical_json(value).encode("utf-8")).hexdigest()
+
+
+def _content_id(prefix: str, digest: str) -> UUID:
+    return uuid5(ARTIFACT_NAMESPACE, f"{prefix}:{digest}")
+
+
+def _utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        raise RegistryError("registry timestamps must be timezone-aware")
+    return value.astimezone(UTC)
+
+
+def _validate_json_numbers(value: object, path: str = "payload") -> None:
+    if isinstance(value, bool) or value is None or isinstance(value, (str, int)):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise RegistryError(f"{path} contains a non-finite number")
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise RegistryError(f"{path} must use string JSON keys")
+            _validate_json_numbers(item, f"{path}.{key}")
+        return
+    if isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _validate_json_numbers(item, f"{path}[{index}]")
+        return
+    raise RegistryError(f"{path} contains a non-JSON value: {type(value).__name__}")
+
+
+def _validate_probability(value: float, label: str) -> None:
+    if not math.isfinite(value) or not 0 <= value <= 1:
+        raise RegistryError(f"{label} must be finite and within [0, 1]")
+
+
+def _validate_simplex(values: tuple[float, float, float], label: str) -> None:
+    for index, value in enumerate(values):
+        _validate_probability(value, f"{label}[{index}]")
+    if abs(math.fsum(values) - 1.0) > PROBABILITY_TOLERANCE:
+        raise RegistryError(f"{label} must sum to one")
+
+
+def _validate_binary(yes: float, no: float, label: str) -> None:
+    _validate_probability(yes, f"{label}.yes")
+    _validate_probability(no, f"{label}.no")
+    if abs(yes + no - 1.0) > PROBABILITY_TOLERANCE:
+        raise RegistryError(f"{label} must contain complementary probabilities")
+
+
+@dataclass(frozen=True)
+class ModelArtifact:
+    id: UUID
+    model_specification_version: str
+    model_variant: GoalModelVariant
+    training_cutoff: datetime
+    training_data_fingerprint: str
+    feature_schema_version: str
+    data_contract_version: str
+    data_class: DataClass
+    prediction_stage: PredictionStage
+    fitting_configuration: dict[str, Any]
+    hyperparameters: dict[str, Any]
+    fitted_parameters: dict[str, Any]
+    source_evaluation_report_id: str
+    source_evaluation_report_hash: str
+    code_commit: str
+    artifact_hash: str
+    status: ArtifactStatus
+    artifact_schema_version: str = MODEL_ARTIFACT_SCHEMA_VERSION
+    created_at: datetime | None = None
+
+    def identity_content(self) -> dict[str, Any]:
+        return {
+            "artifact_schema_version": self.artifact_schema_version,
+            "model_specification_version": self.model_specification_version,
+            "model_variant": self.model_variant.value,
+            "training_cutoff": _utc(self.training_cutoff).isoformat(),
+            "training_data_fingerprint": self.training_data_fingerprint,
+            "feature_schema_version": self.feature_schema_version,
+            "data_contract_version": self.data_contract_version,
+            "data_class": self.data_class.value,
+            "prediction_stage": self.prediction_stage.value,
+            "fitting_configuration": self.fitting_configuration,
+            "hyperparameters": self.hyperparameters,
+            "fitted_parameters": self.fitted_parameters,
+            "source_evaluation_report_id": self.source_evaluation_report_id,
+            "source_evaluation_report_hash": self.source_evaluation_report_hash,
+            "code_commit": self.code_commit,
+            "status": self.status.value,
+        }
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        model_variant: GoalModelVariant,
+        training_cutoff: datetime,
+        training_data_fingerprint: str,
+        feature_schema_version: str,
+        data_contract_version: str,
+        data_class: DataClass,
+        prediction_stage: PredictionStage,
+        fitting_configuration: dict[str, Any],
+        hyperparameters: dict[str, Any],
+        fitted_parameters: dict[str, Any],
+        source_evaluation_report_id: str,
+        source_evaluation_report_hash: str,
+        code_commit: str,
+        status: ArtifactStatus,
+        model_specification_version: str = GOAL_MODEL_SPECIFICATION_VERSION,
+        created_at: datetime | None = None,
+    ) -> ModelArtifact:
+        for label, value in (
+            ("training_data_fingerprint", training_data_fingerprint),
+            ("feature_schema_version", feature_schema_version),
+            ("data_contract_version", data_contract_version),
+            ("source_evaluation_report_id", source_evaluation_report_id),
+            ("source_evaluation_report_hash", source_evaluation_report_hash),
+            ("code_commit", code_commit),
+        ):
+            if not value.strip():
+                raise RegistryError(f"{label} must be non-empty")
+        for payload in (fitting_configuration, hyperparameters, fitted_parameters):
+            _validate_json_numbers(payload)
+        provisional = cls(
+            id=UUID(int=0),
+            model_specification_version=model_specification_version,
+            model_variant=model_variant,
+            training_cutoff=_utc(training_cutoff),
+            training_data_fingerprint=training_data_fingerprint,
+            feature_schema_version=feature_schema_version,
+            data_contract_version=data_contract_version,
+            data_class=data_class,
+            prediction_stage=prediction_stage,
+            fitting_configuration=fitting_configuration,
+            hyperparameters=hyperparameters,
+            fitted_parameters=fitted_parameters,
+            source_evaluation_report_id=source_evaluation_report_id,
+            source_evaluation_report_hash=source_evaluation_report_hash,
+            code_commit=code_commit,
+            artifact_hash="",
+            status=status,
+            created_at=_utc(created_at) if created_at else None,
+        )
+        digest = _content_hash(provisional.identity_content())
+        return cls(
+            **{
+                **asdict(provisional),
+                "id": _content_id("model", digest),
+                "artifact_hash": digest,
+            }
+        )
+
+
+@dataclass(frozen=True)
+class CalibrationArtifact:
+    id: UUID
+    calibration_method: CalibrationMethod
+    target_domain: CalibrationDomain
+    probability_semantics: ProbabilitySemantics
+    compatible_model_artifact_id: UUID
+    compatible_model_specification_version: str
+    compatible_model_variant: GoalModelVariant
+    prediction_stage: PredictionStage
+    data_class: DataClass
+    source_evaluation_report_id: str
+    source_evaluation_report_hash: str
+    fitting_sample_fingerprint: str
+    calibration_configuration: dict[str, Any]
+    fitted_parameters: dict[str, Any]
+    sample_count: int
+    evidence_state: EvidenceState
+    artifact_hash: str
+    status: ArtifactStatus
+    fit_source: str = "OOF_DEVELOPMENT_ONLY"
+    calibration_artifact_schema_version: str = CALIBRATION_ARTIFACT_SCHEMA_VERSION
+    created_at: datetime | None = None
+
+    def identity_content(self) -> dict[str, Any]:
+        return {
+            "calibration_artifact_schema_version": self.calibration_artifact_schema_version,
+            "calibration_method": self.calibration_method.value,
+            "target_domain": self.target_domain.value,
+            "probability_semantics": self.probability_semantics.value,
+            "compatible_model_artifact_id": str(self.compatible_model_artifact_id),
+            "compatible_model_specification_version": self.compatible_model_specification_version,
+            "compatible_model_variant": self.compatible_model_variant.value,
+            "prediction_stage": self.prediction_stage.value,
+            "data_class": self.data_class.value,
+            "source_evaluation_report_id": self.source_evaluation_report_id,
+            "source_evaluation_report_hash": self.source_evaluation_report_hash,
+            "fitting_sample_fingerprint": self.fitting_sample_fingerprint,
+            "calibration_configuration": self.calibration_configuration,
+            "fitted_parameters": self.fitted_parameters,
+            "sample_count": self.sample_count,
+            "evidence_state": self.evidence_state.value,
+            "fit_source": self.fit_source,
+            "status": self.status.value,
+        }
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        model_artifact: ModelArtifact,
+        calibration_method: CalibrationMethod,
+        target_domain: CalibrationDomain,
+        fitting_sample_fingerprint: str,
+        calibration_configuration: dict[str, Any],
+        fitted_parameters: dict[str, Any],
+        sample_count: int,
+        evidence_state: EvidenceState,
+        status: ArtifactStatus,
+        source_evaluation_report_id: str | None = None,
+        source_evaluation_report_hash: str | None = None,
+        created_at: datetime | None = None,
+    ) -> CalibrationArtifact:
+        semantics = (
+            ProbabilitySemantics.MULTICLASS_1X2_SIMPLEX
+            if target_domain is CalibrationDomain.ONE_X_TWO
+            else ProbabilitySemantics.BINARY_YES_NO
+        )
+        if (calibration_method is CalibrationMethod.TEMPERATURE) != (
+            target_domain is CalibrationDomain.ONE_X_TWO
+        ):
+            raise CompatibilityError("temperature is 1X2-only and Platt is binary-only")
+        if sample_count <= 0:
+            raise RegistryError("calibration sample_count must be positive")
+        if not fitting_sample_fingerprint.strip():
+            raise RegistryError("fitting_sample_fingerprint must be non-empty")
+        if status is ArtifactStatus.PRODUCTION_ELIGIBLE and (
+            evidence_state is not EvidenceState.SUFFICIENT
+            or model_artifact.status is not ArtifactStatus.PRODUCTION_ELIGIBLE
+        ):
+            raise RegistryError(
+                "production calibration requires sufficient evidence and production model"
+            )
+        if status is ArtifactStatus.SHADOW_ELIGIBLE and model_artifact.status not in (
+            ArtifactStatus.SHADOW_ELIGIBLE,
+            ArtifactStatus.PRODUCTION_ELIGIBLE,
+        ):
+            raise RegistryError("shadow calibrator requires a shadow/production model artifact")
+        _validate_json_numbers(calibration_configuration)
+        _validate_json_numbers(fitted_parameters)
+        report_id = source_evaluation_report_id or model_artifact.source_evaluation_report_id
+        report_hash = source_evaluation_report_hash or model_artifact.source_evaluation_report_hash
+        provisional = cls(
+            id=UUID(int=0),
+            calibration_method=calibration_method,
+            target_domain=target_domain,
+            probability_semantics=semantics,
+            compatible_model_artifact_id=model_artifact.id,
+            compatible_model_specification_version=model_artifact.model_specification_version,
+            compatible_model_variant=model_artifact.model_variant,
+            prediction_stage=model_artifact.prediction_stage,
+            data_class=model_artifact.data_class,
+            source_evaluation_report_id=report_id,
+            source_evaluation_report_hash=report_hash,
+            fitting_sample_fingerprint=fitting_sample_fingerprint,
+            calibration_configuration=calibration_configuration,
+            fitted_parameters=fitted_parameters,
+            sample_count=sample_count,
+            evidence_state=evidence_state,
+            artifact_hash="",
+            status=status,
+            created_at=_utc(created_at) if created_at else None,
+        )
+        digest = _content_hash(provisional.identity_content())
+        return cls(
+            **{
+                **asdict(provisional),
+                "id": _content_id("calibration", digest),
+                "artifact_hash": digest,
+            }
+        )
+
+
+@dataclass(frozen=True)
+class CalibrationBundle:
+    one_x_two: CalibrationArtifact | None = None
+    btts: CalibrationArtifact | None = None
+    over_2_5: CalibrationArtifact | None = None
+
+    def artifacts(self) -> tuple[CalibrationArtifact, ...]:
+        return tuple(value for value in (self.one_x_two, self.btts, self.over_2_5) if value)
+
+
+@dataclass(frozen=True)
+class CalibrationApplication:
+    state: CalibrationState
+    raw_probabilities: dict[str, Any]
+    calibrated_probabilities: dict[str, Any] | None
+    calibration_artifact_ids: dict[str, str]
+    diagnostics: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class PromotionEvidence:
+    evaluation_report_id: str
+    evaluation_report_hash: str
+    sample_sufficiency: EvidenceState
+    final_holdout_sample_count: int
+    data_integrity_passed: bool
+    proper_scoring_acceptable: bool
+    calibration_acceptable: bool
+    subgroup_status: SubgroupStatus
+    subgroup_warnings: tuple[str, ...]
+    cost_complexity_acceptable: bool
+    scoring_deltas: dict[str, Any]
+    calibration_deltas: dict[str, Any]
+    cost_complexity_effect: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class PromotionRecord:
+    id: UUID
+    challenger_artifact_id: UUID
+    incumbent_artifact_id: UUID | None
+    evaluation_report_id: str
+    evaluation_report_hash: str
+    decision: PromotionDecision
+    decision_reason: str
+    scoring_deltas: dict[str, Any]
+    calibration_deltas: dict[str, Any]
+    subgroup_warnings: tuple[str, ...]
+    cost_complexity_effect: dict[str, Any]
+    evidence_sufficiency: EvidenceState
+    evidence: dict[str, Any]
+    approved_by: str | None
+    approved_at: datetime | None
+    record_hash: str
+    promotion_policy_version: str = PROMOTION_POLICY_VERSION
+    created_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class ChampionAssignment:
+    id: UUID
+    data_class: DataClass
+    prediction_stage: PredictionStage
+    competition_id: UUID | None
+    model_artifact_id: UUID | None
+    one_x_two_calibration_artifact_id: UUID | None
+    btts_calibration_artifact_id: UUID | None
+    over_2_5_calibration_artifact_id: UUID | None
+    promotion_record_id: UUID | None
+    event_type: ChampionEventType
+    reason: str
+    effective_from: datetime
+    assigned_by: str
+    event_hash: str
+    registry_policy_version: str = REGISTRY_POLICY_VERSION
+    created_at: datetime | None = None
+
+
+@dataclass(frozen=True)
+class ProductionRegistryStatus:
+    availability: RegistryAvailability
+    reason: str
+    assignment: ChampionAssignment | None
+
+
+@dataclass(frozen=True)
+class PredictionSnapshot:
+    id: UUID
+    fixture_id: UUID
+    feature_snapshot_id: UUID
+    prediction_timestamp: datetime
+    prediction_stage: PredictionStage
+    registry_role: RegistryRole
+    model_artifact_id: UUID
+    model_specification_version: str
+    raw_probabilities: dict[str, Any]
+    raw_lambdas: dict[str, float]
+    model_diagnostics: dict[str, Any]
+    one_x_two_calibration_artifact_id: UUID | None
+    btts_calibration_artifact_id: UUID | None
+    over_2_5_calibration_artifact_id: UUID | None
+    calibration_state: CalibrationState
+    calibrated_probabilities: dict[str, Any] | None
+    data_class: DataClass
+    feq_snapshot: dict[str, Any]
+    content_hash: str
+    code_commit: str
+    prediction_snapshot_schema_version: str = PREDICTION_SNAPSHOT_SCHEMA_VERSION
+    created_at: datetime | None = None
+
+
+def fitted_parameters_payload(parameters: FittedGoalParameters) -> dict[str, Any]:
+    def keyed(values: dict[UUID, float]) -> dict[str, float]:
+        return {
+            str(key): value for key, value in sorted(values.items(), key=lambda item: str(item[0]))
+        }
+
+    return {
+        "competition_intercepts": keyed(parameters.competition_intercepts),
+        "home_advantages": keyed(parameters.home_advantages),
+        "attack": keyed(parameters.attack),
+        "defence": keyed(parameters.defence),
+        "rho": parameters.rho,
+    }
+
+
+def model_artifact_from_m6(
+    report: dict[str, Any],
+    fitted_parameters: FittedGoalParameters,
+    *,
+    model_variant: GoalModelVariant,
+    data_class: DataClass,
+    prediction_stage: PredictionStage = PredictionStage.EARLY,
+    requested_status: ArtifactStatus = ArtifactStatus.RESEARCH_ONLY,
+) -> ModelArtifact:
+    required = (
+        "report_id",
+        "dataset_fingerprint",
+        "feature_schema_version",
+        "data_contract_version",
+        "model_specification_version",
+        "code_commit",
+        "sample_sufficiency_status",
+    )
+    missing = [key for key in required if not report.get(key)]
+    if missing:
+        raise RegistryError(f"M6 report is missing required fields: {', '.join(missing)}")
+    if report["model_specification_version"] != GOAL_MODEL_SPECIFICATION_VERSION:
+        raise CompatibilityError("M6 report model specification does not match M5")
+    selected = report.get("selected_candidate")
+    if selected is not None and (
+        float(selected["half_life_days"]) != fitted_parameters.half_life_days
+        or float(selected["l2_penalty"]) != fitted_parameters.l2_penalty
+    ):
+        raise RegistryError("fitted parameters do not match the M6 selected hyperparameters")
+    sufficient = (
+        report.get("status") == "OK"
+        and report["sample_sufficiency_status"] == "EVALUATED"
+        and int(report.get("final_holdout", {}).get("sample_count", 0)) > 0
+    )
+    if requested_status is ArtifactStatus.PRODUCTION_ELIGIBLE and not sufficient:
+        raise RegistryError(INSUFFICIENT_HISTORY_STATE)
+    if not sufficient and requested_status is not ArtifactStatus.RESEARCH_ONLY:
+        raise RegistryError("insufficient M6 evidence may only create RESEARCH_ONLY artifacts")
+    return ModelArtifact.create(
+        model_variant=model_variant,
+        training_cutoff=fitted_parameters.training_cutoff,
+        training_data_fingerprint=report["dataset_fingerprint"],
+        feature_schema_version=report["feature_schema_version"],
+        data_contract_version=report["data_contract_version"],
+        data_class=data_class,
+        prediction_stage=prediction_stage,
+        fitting_configuration={"iterations": fitted_parameters.iterations},
+        hyperparameters={
+            "half_life_days": fitted_parameters.half_life_days,
+            "l2_penalty": fitted_parameters.l2_penalty,
+        },
+        fitted_parameters=fitted_parameters_payload(fitted_parameters),
+        source_evaluation_report_id=report["report_id"],
+        source_evaluation_report_hash=report["report_id"],
+        code_commit=report["code_commit"],
+        status=requested_status,
+        model_specification_version=report["model_specification_version"],
+    )
+
+
+def calibration_artifact_from_m6(
+    report: dict[str, Any],
+    model_artifact: ModelArtifact,
+    *,
+    target_domain: CalibrationDomain,
+    requested_status: ArtifactStatus = ArtifactStatus.RESEARCH_ONLY,
+) -> CalibrationArtifact:
+    key = {
+        CalibrationDomain.ONE_X_TWO: "1x2_temperature",
+        CalibrationDomain.BTTS: "btts_platt",
+        CalibrationDomain.OVER_2_5: "over_2_5_platt",
+    }[target_domain]
+    candidate = report.get("calibration_candidates", {}).get(key)
+    if not isinstance(candidate, dict):
+        raise RegistryError(f"M6 report has no serializable {key} candidate")
+    if report.get("report_id") != model_artifact.source_evaluation_report_id:
+        raise CompatibilityError("calibrator report does not match the model artifact report")
+    method = (
+        CalibrationMethod.TEMPERATURE
+        if target_domain is CalibrationDomain.ONE_X_TWO
+        else CalibrationMethod.PLATT
+    )
+    parameters = (
+        {"temperature": candidate["temperature"]}
+        if method is CalibrationMethod.TEMPERATURE
+        else {"intercept": candidate["intercept"], "slope": candidate["slope"]}
+    )
+    sample_count = int(candidate["fit_sample_count"])
+    sufficient = (
+        report.get("sample_sufficiency_status") == "EVALUATED"
+        and report.get("status") == "OK"
+        and bool(candidate.get("selected"))
+    )
+    evidence_state = EvidenceState.SUFFICIENT if sufficient else EvidenceState.INSUFFICIENT_EVIDENCE
+    if requested_status is ArtifactStatus.PRODUCTION_ELIGIBLE and not sufficient:
+        raise RegistryError("insufficient OOF calibration evidence cannot be production eligible")
+    if not sufficient and requested_status is not ArtifactStatus.RESEARCH_ONLY:
+        raise RegistryError(
+            "insufficient calibration evidence may only create RESEARCH_ONLY artifacts"
+        )
+    fingerprint = candidate.get("fitting_sample_fingerprint")
+    if not fingerprint:
+        raise RegistryError("M6 calibration candidate lacks fitting_sample_fingerprint")
+    return CalibrationArtifact.create(
+        model_artifact=model_artifact,
+        calibration_method=method,
+        target_domain=target_domain,
+        fitting_sample_fingerprint=fingerprint,
+        calibration_configuration={
+            "fit_source": candidate.get("fit_source", "OOF_DEVELOPMENT_ONLY")
+        },
+        fitted_parameters=parameters,
+        sample_count=sample_count,
+        evidence_state=evidence_state,
+        status=requested_status,
+        source_evaluation_report_id=report["report_id"],
+        source_evaluation_report_hash=report["report_id"],
+    )
+
+
+def _raw_probability_payload(result: GoalModelResult) -> dict[str, Any]:
+    values = (result.one_x_two.home, result.one_x_two.draw, result.one_x_two.away)
+    _validate_simplex(values, "raw.ONE_X_TWO")
+    _validate_binary(result.btts.yes, result.btts.no, "raw.BTTS")
+    _validate_binary(result.over_under_2_5.yes, result.over_under_2_5.no, "raw.OVER_2_5")
+    return {
+        "ONE_X_TWO": {"home": values[0], "draw": values[1], "away": values[2]},
+        "BTTS": {"yes": result.btts.yes, "no": result.btts.no},
+        "OVER_2_5": {
+            "yes": result.over_under_2_5.yes,
+            "no": result.over_under_2_5.no,
+        },
+    }
+
+
+def _require_calibrator_compatibility(
+    artifact: CalibrationArtifact,
+    model_artifact: ModelArtifact,
+    domain: CalibrationDomain,
+) -> None:
+    if artifact.compatible_model_artifact_id != model_artifact.id:
+        raise CompatibilityError("calibrator is fitted to a different model artifact")
+    if (
+        artifact.compatible_model_specification_version
+        != model_artifact.model_specification_version
+    ):
+        raise CompatibilityError("calibrator model specification mismatch")
+    if artifact.compatible_model_variant is not model_artifact.model_variant:
+        raise CompatibilityError("calibrator model variant mismatch")
+    if artifact.prediction_stage is not model_artifact.prediction_stage:
+        raise CompatibilityError("calibrator prediction-stage mismatch")
+    if artifact.data_class is not model_artifact.data_class:
+        raise CompatibilityError("calibrator data-class mismatch")
+    if artifact.target_domain is not domain:
+        raise CompatibilityError("calibrator target-domain mismatch")
+    if artifact.status is ArtifactStatus.RETIRED:
+        raise CompatibilityError("retired calibrator cannot be applied")
+
+
+def apply_calibrators(
+    result: GoalModelResult,
+    model_artifact: ModelArtifact,
+    calibrators: CalibrationBundle = CalibrationBundle(),
+) -> CalibrationApplication:
+    raw = _raw_probability_payload(result)
+    if not calibrators.artifacts():
+        return CalibrationApplication(CalibrationState.UNAVAILABLE, raw, None, {}, ())
+    calibrated: dict[str, Any] = {}
+    artifact_ids: dict[str, str] = {}
+    try:
+        if calibrators.one_x_two:
+            artifact = calibrators.one_x_two
+            _require_calibrator_compatibility(artifact, model_artifact, CalibrationDomain.ONE_X_TWO)
+            parameters = artifact.fitted_parameters
+            calibrator = TemperatureCalibrator(
+                float(parameters["temperature"]), artifact.sample_count
+            )
+            values = calibrator.apply(
+                (
+                    result.one_x_two.home,
+                    result.one_x_two.draw,
+                    result.one_x_two.away,
+                )
+            )
+            _validate_simplex(values, "calibrated.ONE_X_TWO")
+            calibrated[CalibrationDomain.ONE_X_TWO.value] = {
+                "home": values[0],
+                "draw": values[1],
+                "away": values[2],
+            }
+            artifact_ids[CalibrationDomain.ONE_X_TWO.value] = str(artifact.id)
+        for domain, artifact, probability in (
+            (CalibrationDomain.BTTS, calibrators.btts, result.btts.yes),
+            (CalibrationDomain.OVER_2_5, calibrators.over_2_5, result.over_under_2_5.yes),
+        ):
+            if artifact:
+                _require_calibrator_compatibility(artifact, model_artifact, domain)
+                parameters = artifact.fitted_parameters
+                calibrator = PlattCalibrator(
+                    float(parameters["intercept"]),
+                    float(parameters["slope"]),
+                    artifact.sample_count,
+                )
+                yes = calibrator.apply(probability)
+                _validate_binary(yes, 1 - yes, f"calibrated.{domain.value}")
+                calibrated[domain.value] = {"yes": yes, "no": 1 - yes}
+                artifact_ids[domain.value] = str(artifact.id)
+    except CompatibilityError:
+        raise
+    except (KeyError, TypeError, ValueError, OverflowError, RegistryError) as error:
+        return CalibrationApplication(
+            CalibrationState.FAILED,
+            raw,
+            None,
+            artifact_ids,
+            (f"calibration application failed: {error}",),
+        )
+    state = CalibrationState.CALIBRATED if len(calibrated) == 3 else CalibrationState.PARTIAL
+    return CalibrationApplication(state, raw, calibrated, artifact_ids, ())
+
+
+def _artifact_number_map(artifact: ModelArtifact, key: str) -> dict[str, float]:
+    values = artifact.fitted_parameters.get(key)
+    if not isinstance(values, dict) or not values:
+        raise CompatibilityError(f"model artifact has no {key} parameter map")
+    result = {str(item_key): float(item_value) for item_key, item_value in values.items()}
+    if not all(math.isfinite(value) for value in result.values()):
+        raise CompatibilityError(f"model artifact {key} parameters must be finite")
+    return result
+
+
+def infer_with_artifact(
+    artifact: ModelArtifact,
+    feature_snapshot: FeatureSnapshot,
+    *,
+    competition_id: UUID,
+    home_team_id: UUID,
+    away_team_id: UUID,
+) -> GoalModelResult:
+    if artifact.status is ArtifactStatus.RETIRED:
+        raise CompatibilityError("retired model artifact cannot run inference")
+    if feature_snapshot.feature_schema_version != artifact.feature_schema_version:
+        raise CompatibilityError("feature schema is incompatible with model artifact")
+    if feature_snapshot.data_contract_version != artifact.data_contract_version:
+        raise CompatibilityError("data contract is incompatible with model artifact")
+    if feature_snapshot.data_class is not artifact.data_class:
+        raise CompatibilityError("data class is incompatible with model artifact")
+    if feature_snapshot.prediction_stage is not artifact.prediction_stage:
+        raise CompatibilityError("prediction stage is incompatible with model artifact")
+    if artifact.model_specification_version != GOAL_MODEL_SPECIFICATION_VERSION:
+        raise CompatibilityError("model artifact specification is not supported by M5")
+    intercepts = _artifact_number_map(artifact, "competition_intercepts")
+    advantages = _artifact_number_map(artifact, "home_advantages")
+    attack = _artifact_number_map(artifact, "attack")
+    defence = _artifact_number_map(artifact, "defence")
+    keys = (str(competition_id), str(home_team_id), str(away_team_id))
+    if keys[0] not in intercepts or keys[0] not in advantages:
+        raise CompatibilityError("model artifact has no parameters for the fixture competition")
+    if any(key not in attack or key not in defence for key in keys[1:]):
+        raise CompatibilityError("model artifact has no parameters for both fixture teams")
+    rho = float(artifact.fitted_parameters.get("rho", 0.0))
+    model_input = GoalModelInput(
+        competition_scoring_intercept=intercepts[keys[0]],
+        home_advantage_log=advantages[keys[0]],
+        home_attack_log_strength=attack[keys[1]],
+        home_defence_log_strength=defence[keys[1]],
+        away_attack_log_strength=attack[keys[2]],
+        away_defence_log_strength=defence[keys[2]],
+        data_class=artifact.data_class,
+        configuration_version=artifact.fitting_configuration.get(
+            "goal_model_configuration_version", GOAL_MODEL_CONFIGURATION_VERSION
+        ),
+        model_specification_version=artifact.model_specification_version,
+        dixon_coles_rho=rho if artifact.model_variant is GoalModelVariant.DIXON_COLES else 0.0,
+    )
+    inference = infer_goal_model(model_input, variant=artifact.model_variant)
+    if inference.result is None or inference.eligibility.code is not ModelDiagnosticCode.OK:
+        raise RegistryError(f"artifact inference failed: {inference.eligibility.reason}")
+    return inference.result
+
+
+def build_prediction_snapshot(
+    *,
+    feature_snapshot_id: UUID,
+    feature_snapshot: FeatureSnapshot,
+    model_artifact: ModelArtifact,
+    result: GoalModelResult,
+    calibration: CalibrationApplication,
+    calibrators: CalibrationBundle,
+    registry_role: RegistryRole,
+    code_commit: str,
+    created_at: datetime | None = None,
+) -> PredictionSnapshot:
+    if feature_snapshot.content_hash.strip() == "":
+        raise RegistryError("feature snapshot content hash is required")
+    if result.model_specification_version != model_artifact.model_specification_version:
+        raise CompatibilityError("prediction result model specification mismatch")
+    if result.data_class is not model_artifact.data_class:
+        raise CompatibilityError("prediction result data class mismatch")
+    if feature_snapshot.feature_schema_version != model_artifact.feature_schema_version:
+        raise CompatibilityError("feature schema is incompatible with model artifact")
+    if feature_snapshot.data_contract_version != model_artifact.data_contract_version:
+        raise CompatibilityError("data contract is incompatible with model artifact")
+    if feature_snapshot.prediction_stage is not model_artifact.prediction_stage:
+        raise CompatibilityError("prediction stage is incompatible with model artifact")
+    if registry_role is RegistryRole.CHAMPION and (
+        model_artifact.status is not ArtifactStatus.PRODUCTION_ELIGIBLE
+    ):
+        raise CompatibilityError(
+            "only production-eligible artifacts may produce champion snapshots"
+        )
+    if registry_role is RegistryRole.CHALLENGER and model_artifact.status not in (
+        ArtifactStatus.SHADOW_ELIGIBLE,
+        ArtifactStatus.PRODUCTION_ELIGIBLE,
+    ):
+        raise CompatibilityError(
+            "challenger snapshots require SHADOW_ELIGIBLE or PRODUCTION_ELIGIBLE artifacts"
+        )
+    if calibration.raw_probabilities != _raw_probability_payload(result):
+        raise RegistryError("calibration boundary did not preserve raw probabilities")
+    calibrator_by_domain = {
+        CalibrationDomain.ONE_X_TWO: calibrators.one_x_two,
+        CalibrationDomain.BTTS: calibrators.btts,
+        CalibrationDomain.OVER_2_5: calibrators.over_2_5,
+    }
+    for domain, calibrator in calibrator_by_domain.items():
+        if calibrator:
+            _require_calibrator_compatibility(calibrator, model_artifact, domain)
+    content = {
+        "prediction_snapshot_schema_version": PREDICTION_SNAPSHOT_SCHEMA_VERSION,
+        "fixture_id": str(feature_snapshot.fixture_id),
+        "feature_snapshot_id": str(feature_snapshot_id),
+        "feature_snapshot_hash": feature_snapshot.content_hash,
+        "prediction_timestamp": _utc(feature_snapshot.prediction_timestamp).isoformat(),
+        "prediction_stage": feature_snapshot.prediction_stage.value,
+        "registry_role": registry_role.value,
+        "model_artifact_id": str(model_artifact.id),
+        "model_specification_version": model_artifact.model_specification_version,
+        "raw_probabilities": calibration.raw_probabilities,
+        "raw_lambdas": {"home": result.lambda_home, "away": result.lambda_away},
+        "model_diagnostics": {
+            "variant": result.variant.value,
+            "configuration_version": result.configuration_version,
+            "dixon_coles_rho": result.dixon_coles_rho,
+            "score_grid_max": result.score_grid_max,
+            "omitted_joint_tail_probability": result.omitted_joint_tail_probability,
+            "normalization_residual": result.normalization_residual,
+        },
+        "calibration_artifact_ids": {
+            domain.value: str(artifact.id)
+            for domain, artifact in calibrator_by_domain.items()
+            if artifact
+        },
+        "calibration_state": calibration.state.value,
+        "calibrated_probabilities": calibration.calibrated_probabilities,
+        "data_class": feature_snapshot.data_class.value,
+        "feq_snapshot": feature_snapshot.feq_inputs,
+        "code_commit": code_commit,
+    }
+    _validate_json_numbers(content)
+    digest = _content_hash(content)
+    return PredictionSnapshot(
+        id=_content_id("prediction", digest),
+        fixture_id=feature_snapshot.fixture_id,
+        feature_snapshot_id=feature_snapshot_id,
+        prediction_timestamp=_utc(feature_snapshot.prediction_timestamp),
+        prediction_stage=feature_snapshot.prediction_stage,
+        registry_role=registry_role,
+        model_artifact_id=model_artifact.id,
+        model_specification_version=model_artifact.model_specification_version,
+        raw_probabilities=calibration.raw_probabilities,
+        raw_lambdas=content["raw_lambdas"],
+        model_diagnostics=content["model_diagnostics"],
+        one_x_two_calibration_artifact_id=(
+            calibrators.one_x_two.id if calibrators.one_x_two else None
+        ),
+        btts_calibration_artifact_id=calibrators.btts.id if calibrators.btts else None,
+        over_2_5_calibration_artifact_id=(
+            calibrators.over_2_5.id if calibrators.over_2_5 else None
+        ),
+        calibration_state=calibration.state,
+        calibrated_probabilities=calibration.calibrated_probabilities,
+        data_class=feature_snapshot.data_class,
+        feq_snapshot=feature_snapshot.feq_inputs,
+        content_hash=digest,
+        code_commit=code_commit,
+        created_at=_utc(created_at) if created_at else None,
+    )
+
+
+def promotion_evidence_from_m6(report: dict[str, Any]) -> PromotionEvidence:
+    report_id = str(report.get("report_id", ""))
+    if not report_id:
+        raise RegistryError("M6 report ID is required for promotion evidence")
+    sufficient = (
+        report.get("status") == "OK" and report.get("sample_sufficiency_status") == "EVALUATED"
+    )
+    model_comparison = report.get("model_comparison", {})
+    dc = model_comparison.get("B3_DIXON_COLES", {})
+    scoring_ok = (
+        isinstance(dc, dict)
+        and isinstance(dc.get("delta_1x2_log_loss_vs_b0"), (int, float))
+        and dc["delta_1x2_log_loss_vs_b0"] < 0
+    )
+    subgroup = report.get("subgroup_metrics", {})
+    subgroup_warnings = tuple(
+        key
+        for key, value in sorted(subgroup.items())
+        if not isinstance(value, dict) or value.get("status") != "OK"
+    )
+    calibration = report.get("calibration_candidates", {})
+    calibration_ok = bool(calibration) and calibration.get("fit_source") == "OOF_DEVELOPMENT_ONLY"
+    cost = report.get("cost_compute_summary", {})
+    cost_ok = (
+        cost.get("external_cost_gbp") == 0.0
+        and cost.get("provider_calls") == 0
+        and cost.get("ai_calls") == 0
+    )
+    return PromotionEvidence(
+        evaluation_report_id=report_id,
+        evaluation_report_hash=report_id,
+        sample_sufficiency=(
+            EvidenceState.SUFFICIENT if sufficient else EvidenceState.INSUFFICIENT_EVIDENCE
+        ),
+        final_holdout_sample_count=int(report.get("final_holdout", {}).get("sample_count", 0)),
+        data_integrity_passed=not report.get("warnings"),
+        proper_scoring_acceptable=scoring_ok,
+        calibration_acceptable=calibration_ok,
+        subgroup_status=(
+            SubgroupStatus.CLEAR if not subgroup_warnings else SubgroupStatus.BLOCKING
+        ),
+        subgroup_warnings=subgroup_warnings,
+        cost_complexity_acceptable=cost_ok,
+        scoring_deltas=model_comparison,
+        calibration_deltas=calibration,
+        cost_complexity_effect=cost,
+    )
+
+
+def evaluate_promotion(
+    challenger: ModelArtifact,
+    incumbent: ModelArtifact | None,
+    evidence: PromotionEvidence,
+    *,
+    approved_by: str | None = None,
+    approved_at: datetime | None = None,
+) -> PromotionRecord:
+    failures: list[str] = []
+    if challenger.source_evaluation_report_id != evidence.evaluation_report_id:
+        failures.append("evaluation report does not match challenger artifact")
+    if challenger.source_evaluation_report_hash != evidence.evaluation_report_hash:
+        failures.append("evaluation report hash does not match challenger artifact")
+    if challenger.status is not ArtifactStatus.PRODUCTION_ELIGIBLE:
+        failures.append("challenger is not PRODUCTION_ELIGIBLE")
+    if evidence.sample_sufficiency is not EvidenceState.SUFFICIENT:
+        failures.append(INSUFFICIENT_HISTORY_STATE)
+    if evidence.final_holdout_sample_count <= 0:
+        failures.append("final holdout is missing")
+    if not evidence.data_integrity_passed:
+        failures.append("data integrity warnings are blocking")
+    if not evidence.proper_scoring_acceptable:
+        failures.append("proper scoring evidence is not acceptable")
+    if not evidence.calibration_acceptable:
+        failures.append("calibration evidence is not acceptable")
+    if evidence.subgroup_status is SubgroupStatus.BLOCKING:
+        failures.append("blocking subgroup regression or insufficient subgroup evidence")
+    if not evidence.cost_complexity_acceptable:
+        failures.append("cost/complexity effect is not acceptable")
+    if failures:
+        decision = PromotionDecision.REJECTED
+        reason = "; ".join(failures)
+        actor = None
+        decision_at = None
+    elif evidence.subgroup_status is SubgroupStatus.REVIEW_REQUIRED or not approved_by:
+        decision = PromotionDecision.REQUIRES_REVIEW
+        reason = "qualifying multi-metric evidence requires explicit governance approval"
+        actor = None
+        decision_at = None
+    else:
+        decision = PromotionDecision.APPROVED
+        reason = "all M6 evidence, integrity, calibration, subgroup and cost gates passed"
+        actor = approved_by
+        decision_at = _utc(approved_at or datetime.now(UTC))
+    evidence_payload = {
+        "final_holdout_sample_count": evidence.final_holdout_sample_count,
+        "data_integrity_passed": evidence.data_integrity_passed,
+        "proper_scoring_acceptable": evidence.proper_scoring_acceptable,
+        "calibration_acceptable": evidence.calibration_acceptable,
+        "subgroup_status": evidence.subgroup_status.value,
+        "cost_complexity_acceptable": evidence.cost_complexity_acceptable,
+    }
+    content = {
+        "challenger_artifact_id": str(challenger.id),
+        "incumbent_artifact_id": str(incumbent.id) if incumbent else None,
+        "evaluation_report_id": evidence.evaluation_report_id,
+        "evaluation_report_hash": evidence.evaluation_report_hash,
+        "decision": decision.value,
+        "decision_reason": reason,
+        "scoring_deltas": evidence.scoring_deltas,
+        "calibration_deltas": evidence.calibration_deltas,
+        "subgroup_warnings": list(evidence.subgroup_warnings),
+        "cost_complexity_effect": evidence.cost_complexity_effect,
+        "evidence_sufficiency": evidence.sample_sufficiency.value,
+        "evidence": evidence_payload,
+        "promotion_policy_version": PROMOTION_POLICY_VERSION,
+        "approved_by": actor,
+    }
+    digest = _content_hash(content)
+    return PromotionRecord(
+        id=_content_id("promotion", digest),
+        challenger_artifact_id=challenger.id,
+        incumbent_artifact_id=incumbent.id if incumbent else None,
+        evaluation_report_id=evidence.evaluation_report_id,
+        evaluation_report_hash=evidence.evaluation_report_hash,
+        decision=decision,
+        decision_reason=reason,
+        scoring_deltas=evidence.scoring_deltas,
+        calibration_deltas=evidence.calibration_deltas,
+        subgroup_warnings=evidence.subgroup_warnings,
+        cost_complexity_effect=evidence.cost_complexity_effect,
+        evidence_sufficiency=evidence.sample_sufficiency,
+        evidence=evidence_payload,
+        approved_by=actor,
+        approved_at=decision_at,
+        record_hash=digest,
+    )
+
+
+class RegistryService:
+    """The sole thin-psycopg service boundary for M7 registry state."""
+
+    def __init__(self, connection: psycopg.Connection[Any]) -> None:
+        self.connection = connection
+
+    def register_model_artifact(self, artifact: ModelArtifact) -> ModelArtifact:
+        self.connection.execute(
+            """
+            INSERT INTO model_artifacts (
+                id, artifact_schema_version, model_specification_version, model_variant,
+                training_cutoff, training_data_fingerprint, feature_schema_version,
+                data_contract_version, data_class, prediction_stage, fitting_configuration,
+                hyperparameters, fitted_parameters, source_evaluation_report_id,
+                source_evaluation_report_hash, code_commit, artifact_hash, status, created_at
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                COALESCE(%s, CURRENT_TIMESTAMP)
+            ) ON CONFLICT (artifact_hash) DO NOTHING
+            """,
+            (
+                artifact.id,
+                artifact.artifact_schema_version,
+                artifact.model_specification_version,
+                artifact.model_variant.value,
+                artifact.training_cutoff,
+                artifact.training_data_fingerprint,
+                artifact.feature_schema_version,
+                artifact.data_contract_version,
+                artifact.data_class.value,
+                artifact.prediction_stage.value,
+                Jsonb(artifact.fitting_configuration),
+                Jsonb(artifact.hyperparameters),
+                Jsonb(artifact.fitted_parameters),
+                artifact.source_evaluation_report_id,
+                artifact.source_evaluation_report_hash,
+                artifact.code_commit,
+                artifact.artifact_hash,
+                artifact.status.value,
+                artifact.created_at,
+            ),
+        )
+        stored = self.get_model_artifact(artifact.id)
+        if stored.artifact_hash != artifact.artifact_hash:
+            raise RegistryError("deterministic model artifact ID collision")
+        return stored
+
+    def register_challenger(self, artifact: ModelArtifact) -> ModelArtifact:
+        if artifact.status not in (
+            ArtifactStatus.RESEARCH_ONLY,
+            ArtifactStatus.SHADOW_ELIGIBLE,
+            ArtifactStatus.PRODUCTION_ELIGIBLE,
+        ):
+            raise RegistryError("retired artifacts cannot be registered as challengers")
+        return self.register_model_artifact(artifact)
+
+    def get_model_artifact(self, artifact_id: UUID) -> ModelArtifact:
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute("SELECT * FROM model_artifacts WHERE id = %s", (artifact_id,))
+            row = cursor.fetchone()
+        if row is None:
+            raise RegistryError(f"unknown model artifact {artifact_id}")
+        return _model_from_row(row)
+
+    def register_calibration_artifact(self, artifact: CalibrationArtifact) -> CalibrationArtifact:
+        model = self.get_model_artifact(artifact.compatible_model_artifact_id)
+        _require_calibrator_compatibility(artifact, model, artifact.target_domain)
+        self.connection.execute(
+            """
+            INSERT INTO calibration_artifacts (
+                id, calibration_artifact_schema_version, calibration_method, target_domain,
+                probability_semantics, compatible_model_artifact_id,
+                compatible_model_specification_version, compatible_model_variant,
+                prediction_stage, data_class, source_evaluation_report_id,
+                source_evaluation_report_hash, fitting_sample_fingerprint,
+                calibration_configuration, fitted_parameters, sample_count, evidence_state,
+                fit_source, artifact_hash, status, created_at
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, COALESCE(%s, CURRENT_TIMESTAMP)
+            ) ON CONFLICT (artifact_hash) DO NOTHING
+            """,
+            (
+                artifact.id,
+                artifact.calibration_artifact_schema_version,
+                artifact.calibration_method.value,
+                artifact.target_domain.value,
+                artifact.probability_semantics.value,
+                artifact.compatible_model_artifact_id,
+                artifact.compatible_model_specification_version,
+                artifact.compatible_model_variant.value,
+                artifact.prediction_stage.value,
+                artifact.data_class.value,
+                artifact.source_evaluation_report_id,
+                artifact.source_evaluation_report_hash,
+                artifact.fitting_sample_fingerprint,
+                Jsonb(artifact.calibration_configuration),
+                Jsonb(artifact.fitted_parameters),
+                artifact.sample_count,
+                artifact.evidence_state.value,
+                artifact.fit_source,
+                artifact.artifact_hash,
+                artifact.status.value,
+                artifact.created_at,
+            ),
+        )
+        stored = self.get_calibration_artifact(artifact.id)
+        if stored.artifact_hash != artifact.artifact_hash:
+            raise RegistryError("deterministic calibration artifact ID collision")
+        return stored
+
+    def get_calibration_artifact(self, artifact_id: UUID) -> CalibrationArtifact:
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute("SELECT * FROM calibration_artifacts WHERE id = %s", (artifact_id,))
+            row = cursor.fetchone()
+        if row is None:
+            raise RegistryError(f"unknown calibration artifact {artifact_id}")
+        return _calibration_from_row(row)
+
+    def list_compatible_calibrators(
+        self, model_artifact_id: UUID, domain: CalibrationDomain | None = None
+    ) -> tuple[CalibrationArtifact, ...]:
+        parameters: list[object] = [model_artifact_id]
+        domain_sql = ""
+        if domain:
+            domain_sql = " AND target_domain = %s"
+            parameters.append(domain.value)
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                SELECT * FROM calibration_artifacts
+                WHERE compatible_model_artifact_id = %s AND status <> 'RETIRED'
+                """
+                + domain_sql
+                + " ORDER BY target_domain, created_at, id",
+                parameters,
+            )
+            return tuple(_calibration_from_row(row) for row in cursor.fetchall())
+
+    def register_promotion_record(self, record: PromotionRecord) -> PromotionRecord:
+        self.connection.execute(
+            """
+            INSERT INTO promotion_records (
+                id, challenger_artifact_id, incumbent_artifact_id, evaluation_report_id,
+                evaluation_report_hash, decision, decision_reason, scoring_deltas,
+                calibration_deltas, subgroup_warnings, cost_complexity_effect,
+                evidence_sufficiency, evidence, promotion_policy_version, approved_by,
+                approved_at, record_hash, created_at
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                COALESCE(%s, CURRENT_TIMESTAMP)
+            ) ON CONFLICT (record_hash) DO NOTHING
+            """,
+            (
+                record.id,
+                record.challenger_artifact_id,
+                record.incumbent_artifact_id,
+                record.evaluation_report_id,
+                record.evaluation_report_hash,
+                record.decision.value,
+                record.decision_reason,
+                Jsonb(record.scoring_deltas),
+                Jsonb(record.calibration_deltas),
+                Jsonb(list(record.subgroup_warnings)),
+                Jsonb(record.cost_complexity_effect),
+                record.evidence_sufficiency.value,
+                Jsonb(record.evidence),
+                record.promotion_policy_version,
+                record.approved_by,
+                record.approved_at,
+                record.record_hash,
+                record.created_at,
+            ),
+        )
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute("SELECT * FROM promotion_records WHERE id = %s", (record.id,))
+            row = cursor.fetchone()
+        if row is None:
+            raise RegistryError("promotion record registration failed")
+        return _promotion_from_row(row)
+
+    def promote(
+        self,
+        record: PromotionRecord,
+        *,
+        data_class: DataClass,
+        prediction_stage: PredictionStage,
+        calibrators: CalibrationBundle = CalibrationBundle(),
+        competition_id: UUID | None = None,
+        effective_from: datetime | None = None,
+    ) -> ChampionAssignment:
+        if record.decision is not PromotionDecision.APPROVED or not record.approved_by:
+            raise PromotionError("only an explicitly approved promotion record may be activated")
+        challenger = self.get_model_artifact(record.challenger_artifact_id)
+        if challenger.status is not ArtifactStatus.PRODUCTION_ELIGIBLE:
+            raise PromotionError("champion must be PRODUCTION_ELIGIBLE")
+        if (
+            challenger.data_class is not data_class
+            or challenger.prediction_stage is not prediction_stage
+        ):
+            raise CompatibilityError("champion route does not match model artifact")
+        for domain, artifact in (
+            (CalibrationDomain.ONE_X_TWO, calibrators.one_x_two),
+            (CalibrationDomain.BTTS, calibrators.btts),
+            (CalibrationDomain.OVER_2_5, calibrators.over_2_5),
+        ):
+            if artifact:
+                _require_calibrator_compatibility(artifact, challenger, domain)
+                if artifact.status is not ArtifactStatus.PRODUCTION_ELIGIBLE:
+                    raise PromotionError("champion calibrators must be PRODUCTION_ELIGIBLE")
+        scope = f"{data_class.value}:{prediction_stage.value}:{competition_id or 'GLOBAL'}"
+        self.connection.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (scope,))
+        active = self.active_champion(data_class, prediction_stage, competition_id=competition_id)
+        incumbent_id = active.assignment.model_artifact_id if active.assignment else None
+        if incumbent_id != record.incumbent_artifact_id:
+            raise PromotionError("promotion incumbent no longer matches active champion")
+        timestamp = _utc(effective_from or datetime.now(UTC))
+        content = {
+            "data_class": data_class.value,
+            "prediction_stage": prediction_stage.value,
+            "competition_id": str(competition_id) if competition_id else None,
+            "model_artifact_id": str(challenger.id),
+            "calibration_artifact_ids": [str(value.id) for value in calibrators.artifacts()],
+            "promotion_record_id": str(record.id),
+            "event_type": ChampionEventType.PROMOTION.value,
+            "effective_from": timestamp.isoformat(),
+            "assigned_by": record.approved_by,
+            "registry_policy_version": REGISTRY_POLICY_VERSION,
+        }
+        digest = _content_hash(content)
+        assignment = ChampionAssignment(
+            id=_content_id("champion-event", digest),
+            data_class=data_class,
+            prediction_stage=prediction_stage,
+            competition_id=competition_id,
+            model_artifact_id=challenger.id,
+            one_x_two_calibration_artifact_id=(
+                calibrators.one_x_two.id if calibrators.one_x_two else None
+            ),
+            btts_calibration_artifact_id=calibrators.btts.id if calibrators.btts else None,
+            over_2_5_calibration_artifact_id=(
+                calibrators.over_2_5.id if calibrators.over_2_5 else None
+            ),
+            promotion_record_id=record.id,
+            event_type=ChampionEventType.PROMOTION,
+            reason=record.decision_reason,
+            effective_from=timestamp,
+            assigned_by=record.approved_by,
+            event_hash=digest,
+        )
+        return self._insert_assignment(assignment)
+
+    def active_champion(
+        self,
+        data_class: DataClass,
+        prediction_stage: PredictionStage,
+        *,
+        competition_id: UUID | None = None,
+        as_of: datetime | None = None,
+    ) -> ProductionRegistryStatus:
+        cutoff = _utc(as_of or datetime.now(UTC))
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                SELECT * FROM champion_assignments
+                WHERE data_class = %s AND prediction_stage = %s
+                  AND competition_id IS NOT DISTINCT FROM %s
+                  AND effective_from <= %s
+                ORDER BY effective_from DESC, created_at DESC, id DESC LIMIT 1
+                """,
+                (data_class.value, prediction_stage.value, competition_id, cutoff),
+            )
+            row = cursor.fetchone()
+        if row is None or row["model_artifact_id"] is None:
+            return ProductionRegistryStatus(
+                RegistryAvailability.NO_CHAMPION,
+                "INSUFFICIENT_EVIDENCE: no production-eligible artifact has been promoted",
+                _assignment_from_row(row) if row else None,
+            )
+        return ProductionRegistryStatus(
+            RegistryAvailability.ACTIVE_CHAMPION,
+            "active governed champion",
+            _assignment_from_row(row),
+        )
+
+    def champion_history(
+        self,
+        data_class: DataClass,
+        prediction_stage: PredictionStage,
+        *,
+        competition_id: UUID | None = None,
+    ) -> tuple[ChampionAssignment, ...]:
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                SELECT * FROM champion_assignments
+                WHERE data_class = %s AND prediction_stage = %s
+                  AND competition_id IS NOT DISTINCT FROM %s
+                ORDER BY effective_from, created_at, id
+                """,
+                (data_class.value, prediction_stage.value, competition_id),
+            )
+            return tuple(_assignment_from_row(row) for row in cursor.fetchall())
+
+    def rollback_champion(
+        self,
+        data_class: DataClass,
+        prediction_stage: PredictionStage,
+        *,
+        assigned_by: str,
+        reason: str,
+        competition_id: UUID | None = None,
+        effective_from: datetime | None = None,
+    ) -> ChampionAssignment:
+        history = list(
+            reversed(
+                self.champion_history(data_class, prediction_stage, competition_id=competition_id)
+            )
+        )
+        current = next((value for value in history if value.model_artifact_id), None)
+        previous = next(
+            (
+                value
+                for value in history
+                if value.model_artifact_id
+                and current
+                and value.id != current.id
+                and value.model_artifact_id != current.model_artifact_id
+            ),
+            None,
+        )
+        if current is None or previous is None:
+            raise PromotionError("no prior distinct champion is available for rollback")
+        timestamp = _utc(effective_from or datetime.now(UTC))
+        content = {
+            "data_class": data_class.value,
+            "prediction_stage": prediction_stage.value,
+            "competition_id": str(competition_id) if competition_id else None,
+            "model_artifact_id": str(previous.model_artifact_id),
+            "source_assignment_id": str(previous.id),
+            "event_type": ChampionEventType.ROLLBACK.value,
+            "effective_from": timestamp.isoformat(),
+            "assigned_by": assigned_by,
+            "reason": reason,
+            "registry_policy_version": REGISTRY_POLICY_VERSION,
+        }
+        digest = _content_hash(content)
+        return self._insert_assignment(
+            ChampionAssignment(
+                id=_content_id("champion-event", digest),
+                data_class=data_class,
+                prediction_stage=prediction_stage,
+                competition_id=competition_id,
+                model_artifact_id=previous.model_artifact_id,
+                one_x_two_calibration_artifact_id=(previous.one_x_two_calibration_artifact_id),
+                btts_calibration_artifact_id=previous.btts_calibration_artifact_id,
+                over_2_5_calibration_artifact_id=(previous.over_2_5_calibration_artifact_id),
+                promotion_record_id=None,
+                event_type=ChampionEventType.ROLLBACK,
+                reason=reason,
+                effective_from=timestamp,
+                assigned_by=assigned_by,
+                event_hash=digest,
+            )
+        )
+
+    def clear_champion(
+        self,
+        data_class: DataClass,
+        prediction_stage: PredictionStage,
+        *,
+        assigned_by: str,
+        reason: str,
+        competition_id: UUID | None = None,
+        effective_from: datetime | None = None,
+    ) -> ChampionAssignment:
+        timestamp = _utc(effective_from or datetime.now(UTC))
+        content = {
+            "data_class": data_class.value,
+            "prediction_stage": prediction_stage.value,
+            "competition_id": str(competition_id) if competition_id else None,
+            "event_type": ChampionEventType.CLEAR.value,
+            "effective_from": timestamp.isoformat(),
+            "assigned_by": assigned_by,
+            "reason": reason,
+            "registry_policy_version": REGISTRY_POLICY_VERSION,
+        }
+        digest = _content_hash(content)
+        return self._insert_assignment(
+            ChampionAssignment(
+                id=_content_id("champion-event", digest),
+                data_class=data_class,
+                prediction_stage=prediction_stage,
+                competition_id=competition_id,
+                model_artifact_id=None,
+                one_x_two_calibration_artifact_id=None,
+                btts_calibration_artifact_id=None,
+                over_2_5_calibration_artifact_id=None,
+                promotion_record_id=None,
+                event_type=ChampionEventType.CLEAR,
+                reason=reason,
+                effective_from=timestamp,
+                assigned_by=assigned_by,
+                event_hash=digest,
+            )
+        )
+
+    def _insert_assignment(self, assignment: ChampionAssignment) -> ChampionAssignment:
+        self.connection.execute(
+            """
+            INSERT INTO champion_assignments (
+                id, data_class, prediction_stage, competition_id, model_artifact_id,
+                one_x_two_calibration_artifact_id, btts_calibration_artifact_id,
+                over_2_5_calibration_artifact_id, promotion_record_id, event_type, reason,
+                effective_from, assigned_by, registry_policy_version, event_hash, created_at
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                COALESCE(%s, CURRENT_TIMESTAMP)
+            ) ON CONFLICT (event_hash) DO NOTHING
+            """,
+            (
+                assignment.id,
+                assignment.data_class.value,
+                assignment.prediction_stage.value,
+                assignment.competition_id,
+                assignment.model_artifact_id,
+                assignment.one_x_two_calibration_artifact_id,
+                assignment.btts_calibration_artifact_id,
+                assignment.over_2_5_calibration_artifact_id,
+                assignment.promotion_record_id,
+                assignment.event_type.value,
+                assignment.reason,
+                assignment.effective_from,
+                assignment.assigned_by,
+                assignment.registry_policy_version,
+                assignment.event_hash,
+                assignment.created_at,
+            ),
+        )
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute("SELECT * FROM champion_assignments WHERE id = %s", (assignment.id,))
+            row = cursor.fetchone()
+        if row is None:
+            raise RegistryError("champion event registration failed")
+        return _assignment_from_row(row)
+
+    def persist_prediction_snapshot(self, snapshot: PredictionSnapshot) -> PredictionSnapshot:
+        if snapshot.registry_role is RegistryRole.CHAMPION:
+            active = self.active_champion(
+                snapshot.data_class,
+                snapshot.prediction_stage,
+                as_of=snapshot.prediction_timestamp,
+            )
+            if (
+                active.assignment is None
+                or active.assignment.model_artifact_id != snapshot.model_artifact_id
+            ):
+                raise CompatibilityError(
+                    "champion snapshot model does not match the active governed pointer"
+                )
+        self.connection.execute(
+            """
+            INSERT INTO prediction_snapshots (
+                id, prediction_snapshot_schema_version, fixture_id, feature_snapshot_id,
+                prediction_timestamp, prediction_stage, registry_role, model_artifact_id,
+                model_specification_version, raw_probabilities, raw_lambdas, model_diagnostics,
+                one_x_two_calibration_artifact_id, btts_calibration_artifact_id,
+                over_2_5_calibration_artifact_id, calibration_state,
+                calibrated_probabilities, data_class, feq_snapshot, content_hash, code_commit,
+                created_at
+            ) VALUES (
+                %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s, %s, %s, COALESCE(%s, CURRENT_TIMESTAMP)
+            ) ON CONFLICT (content_hash) DO NOTHING
+            """,
+            (
+                snapshot.id,
+                snapshot.prediction_snapshot_schema_version,
+                snapshot.fixture_id,
+                snapshot.feature_snapshot_id,
+                snapshot.prediction_timestamp,
+                snapshot.prediction_stage.value,
+                snapshot.registry_role.value,
+                snapshot.model_artifact_id,
+                snapshot.model_specification_version,
+                Jsonb(snapshot.raw_probabilities),
+                Jsonb(snapshot.raw_lambdas),
+                Jsonb(snapshot.model_diagnostics),
+                snapshot.one_x_two_calibration_artifact_id,
+                snapshot.btts_calibration_artifact_id,
+                snapshot.over_2_5_calibration_artifact_id,
+                snapshot.calibration_state.value,
+                Jsonb(snapshot.calibrated_probabilities)
+                if snapshot.calibrated_probabilities is not None
+                else None,
+                snapshot.data_class.value,
+                Jsonb(snapshot.feq_snapshot),
+                snapshot.content_hash,
+                snapshot.code_commit,
+                snapshot.created_at,
+            ),
+        )
+        return self.get_prediction_snapshot(snapshot.id)
+
+    def get_prediction_snapshot(self, snapshot_id: UUID) -> PredictionSnapshot:
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute("SELECT * FROM prediction_snapshots WHERE id = %s", (snapshot_id,))
+            row = cursor.fetchone()
+        if row is None:
+            raise RegistryError(f"unknown prediction snapshot {snapshot_id}")
+        return _prediction_from_row(row)
+
+
+def run_local_registry_smoke(database_url: str) -> dict[str, Any]:
+    """Exercise M7 with synthetic rows and roll the entire smoke transaction back."""
+
+    with psycopg.connect(database_url) as connection:
+        try:
+            suffix = str(uuid4())
+            competition_id = connection.execute(
+                """
+                INSERT INTO competitions (canonical_name, association_code, competition_type)
+                VALUES (%s, 'GB', 'DOMESTIC_LEAGUE') RETURNING id
+                """,
+                (f"M7 Local Smoke {suffix}",),
+            ).fetchone()[0]
+            season_id = connection.execute(
+                """
+                INSERT INTO competition_seasons (competition_id, season_label)
+                VALUES (%s, 'SYNTHETIC') RETURNING id
+                """,
+                (competition_id,),
+            ).fetchone()[0]
+            home_team_id = connection.execute(
+                """
+                INSERT INTO teams (canonical_name, team_class)
+                VALUES (%s, 'SENIOR_MEN') RETURNING id
+                """,
+                (f"M7 Smoke Home {suffix}",),
+            ).fetchone()[0]
+            away_team_id = connection.execute(
+                """
+                INSERT INTO teams (canonical_name, team_class)
+                VALUES (%s, 'SENIOR_MEN') RETURNING id
+                """,
+                (f"M7 Smoke Away {suffix}",),
+            ).fetchone()[0]
+            prediction_time = datetime.now(UTC)
+            fixture_id = connection.execute(
+                """
+                INSERT INTO fixtures (
+                    competition_season_id, home_team_id, away_team_id, kickoff_at
+                ) VALUES (%s, %s, %s, %s) RETURNING id
+                """,
+                (season_id, home_team_id, away_team_id, prediction_time + timedelta(hours=2)),
+            ).fetchone()[0]
+            feature_hash = f"m7-smoke-feature-{suffix}"
+            feature_snapshot_id = connection.execute(
+                """
+                INSERT INTO feature_snapshots (
+                    fixture_id, prediction_timestamp, prediction_stage, feature_schema_version,
+                    data_contract_version, feature_configuration_version, data_class,
+                    feature_payload, missingness_metadata, provenance_summary, feq_inputs,
+                    content_hash
+                ) VALUES (
+                    %s, %s, 'EARLY', %s, %s, 'feature-config-v1.0.0', 'MODEL_BASIC',
+                    %s, %s, %s, %s, %s
+                ) RETURNING id
+                """,
+                (
+                    fixture_id,
+                    prediction_time,
+                    "features-v1.0.0",
+                    "data-v1.0.0",
+                    Jsonb({}),
+                    Jsonb({}),
+                    Jsonb({"provider_calls": 0, "network_calls": 0}),
+                    Jsonb({"history": {"status": "SYNTHETIC"}}),
+                    feature_hash,
+                ),
+            ).fetchone()[0]
+            feature = FeatureSnapshot(
+                fixture_id=fixture_id,
+                prediction_timestamp=prediction_time,
+                prediction_stage=PredictionStage.EARLY,
+                feature_schema_version="features-v1.0.0",
+                data_contract_version="data-v1.0.0",
+                feature_configuration_version="feature-config-v1.0.0",
+                data_class=DataClass.MODEL_BASIC,
+                features={},
+                missingness_metadata={},
+                provenance_summary={"provider_calls": 0, "network_calls": 0},
+                feq_inputs={"history": {"status": "SYNTHETIC"}},
+                content_hash=feature_hash,
+            )
+            code_commit = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            model = ModelArtifact.create(
+                model_variant=GoalModelVariant.DIXON_COLES,
+                training_cutoff=prediction_time - timedelta(days=1),
+                training_data_fingerprint="synthetic-insufficient-history",
+                feature_schema_version=feature.feature_schema_version,
+                data_contract_version=feature.data_contract_version,
+                data_class=feature.data_class,
+                prediction_stage=feature.prediction_stage,
+                fitting_configuration={
+                    "goal_model_configuration_version": GOAL_MODEL_CONFIGURATION_VERSION
+                },
+                hyperparameters={"half_life_days": 90.0, "l2_penalty": 0.1},
+                fitted_parameters={
+                    "competition_intercepts": {str(competition_id): 0.1},
+                    "home_advantages": {str(competition_id): 0.2},
+                    "attack": {str(home_team_id): 0.1, str(away_team_id): -0.1},
+                    "defence": {str(home_team_id): -0.05, str(away_team_id): 0.05},
+                    "rho": -0.04,
+                },
+                source_evaluation_report_id="synthetic-insufficient-report",
+                source_evaluation_report_hash="synthetic-insufficient-report",
+                code_commit=code_commit,
+                status=ArtifactStatus.RESEARCH_ONLY,
+            )
+            service = RegistryService(connection)
+            model = service.register_challenger(model)
+            calibrator = service.register_calibration_artifact(
+                CalibrationArtifact.create(
+                    model_artifact=model,
+                    calibration_method=CalibrationMethod.PLATT,
+                    target_domain=CalibrationDomain.BTTS,
+                    fitting_sample_fingerprint="synthetic-oof-five-samples",
+                    calibration_configuration={"fit_source": "OOF_DEVELOPMENT_ONLY"},
+                    fitted_parameters={"intercept": 0.0, "slope": 1.0},
+                    sample_count=5,
+                    evidence_state=EvidenceState.INSUFFICIENT_EVIDENCE,
+                    status=ArtifactStatus.RESEARCH_ONLY,
+                )
+            )
+            bundle = CalibrationBundle(btts=calibrator)
+            raw = infer_with_artifact(
+                model,
+                feature,
+                competition_id=competition_id,
+                home_team_id=home_team_id,
+                away_team_id=away_team_id,
+            )
+            application = apply_calibrators(raw, model, bundle)
+            snapshot = service.persist_prediction_snapshot(
+                build_prediction_snapshot(
+                    feature_snapshot_id=feature_snapshot_id,
+                    feature_snapshot=feature,
+                    model_artifact=model,
+                    result=raw,
+                    calibration=application,
+                    calibrators=bundle,
+                    registry_role=RegistryRole.RESEARCH,
+                    code_commit=code_commit,
+                )
+            )
+            evidence = PromotionEvidence(
+                evaluation_report_id=model.source_evaluation_report_id,
+                evaluation_report_hash=model.source_evaluation_report_hash,
+                sample_sufficiency=EvidenceState.INSUFFICIENT_EVIDENCE,
+                final_holdout_sample_count=0,
+                data_integrity_passed=True,
+                proper_scoring_acceptable=False,
+                calibration_acceptable=False,
+                subgroup_status=SubgroupStatus.BLOCKING,
+                subgroup_warnings=("insufficient synthetic subgroup evidence",),
+                cost_complexity_acceptable=True,
+                scoring_deltas={},
+                calibration_deltas={},
+                cost_complexity_effect={"external_cost_gbp": 0.0},
+            )
+            promotion = service.register_promotion_record(
+                evaluate_promotion(model, None, evidence, approved_by="local-smoke")
+            )
+            try:
+                service.promote(
+                    promotion,
+                    data_class=model.data_class,
+                    prediction_stage=model.prediction_stage,
+                )
+            except PromotionError as error:
+                promotion_block = str(error)
+            else:  # pragma: no cover - a safety tripwire
+                raise AssertionError("insufficient synthetic evidence was promoted")
+            registry_status = service.active_champion(
+                model.data_class,
+                model.prediction_stage,
+                competition_id=competition_id,
+            )
+            return {
+                "model_artifact_status": model.status.value,
+                "calibration_evidence_state": calibrator.evidence_state.value,
+                "prediction_snapshot_id": str(snapshot.id),
+                "calibration_state": snapshot.calibration_state.value,
+                "raw_probabilities_preserved": bool(snapshot.raw_probabilities),
+                "promotion_decision": promotion.decision.value,
+                "promotion_block": promotion_block,
+                "production_registry_status": registry_status.availability.value,
+                "production_registry_reason": registry_status.reason,
+                "provider_calls": 0,
+                "network_calls": 0,
+                "ai_calls": 0,
+                "external_cost_gbp": 0.0,
+                "transaction": "ROLLED_BACK",
+            }
+        finally:
+            connection.rollback()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="ElevenVector local M7 registry smoke")
+    parser.add_argument("--database-url", required=True)
+    args = parser.parse_args(argv)
+    print(json.dumps(run_local_registry_smoke(args.database_url), indent=2, sort_keys=True))
+    return 0
+
+
+def _model_from_row(row: dict[str, Any]) -> ModelArtifact:
+    return ModelArtifact(
+        id=row["id"],
+        artifact_schema_version=row["artifact_schema_version"],
+        model_specification_version=row["model_specification_version"],
+        model_variant=GoalModelVariant(row["model_variant"]),
+        training_cutoff=row["training_cutoff"],
+        training_data_fingerprint=row["training_data_fingerprint"],
+        feature_schema_version=row["feature_schema_version"],
+        data_contract_version=row["data_contract_version"],
+        data_class=DataClass(row["data_class"]),
+        prediction_stage=PredictionStage(row["prediction_stage"]),
+        fitting_configuration=row["fitting_configuration"],
+        hyperparameters=row["hyperparameters"],
+        fitted_parameters=row["fitted_parameters"],
+        source_evaluation_report_id=row["source_evaluation_report_id"],
+        source_evaluation_report_hash=row["source_evaluation_report_hash"],
+        code_commit=row["code_commit"],
+        artifact_hash=row["artifact_hash"],
+        status=ArtifactStatus(row["status"]),
+        created_at=row["created_at"],
+    )
+
+
+def _calibration_from_row(row: dict[str, Any]) -> CalibrationArtifact:
+    return CalibrationArtifact(
+        id=row["id"],
+        calibration_artifact_schema_version=row["calibration_artifact_schema_version"],
+        calibration_method=CalibrationMethod(row["calibration_method"]),
+        target_domain=CalibrationDomain(row["target_domain"]),
+        probability_semantics=ProbabilitySemantics(row["probability_semantics"]),
+        compatible_model_artifact_id=row["compatible_model_artifact_id"],
+        compatible_model_specification_version=row["compatible_model_specification_version"],
+        compatible_model_variant=GoalModelVariant(row["compatible_model_variant"]),
+        prediction_stage=PredictionStage(row["prediction_stage"]),
+        data_class=DataClass(row["data_class"]),
+        source_evaluation_report_id=row["source_evaluation_report_id"],
+        source_evaluation_report_hash=row["source_evaluation_report_hash"],
+        fitting_sample_fingerprint=row["fitting_sample_fingerprint"],
+        calibration_configuration=row["calibration_configuration"],
+        fitted_parameters=row["fitted_parameters"],
+        sample_count=row["sample_count"],
+        evidence_state=EvidenceState(row["evidence_state"]),
+        fit_source=row["fit_source"],
+        artifact_hash=row["artifact_hash"],
+        status=ArtifactStatus(row["status"]),
+        created_at=row["created_at"],
+    )
+
+
+def _promotion_from_row(row: dict[str, Any]) -> PromotionRecord:
+    return PromotionRecord(
+        id=row["id"],
+        challenger_artifact_id=row["challenger_artifact_id"],
+        incumbent_artifact_id=row["incumbent_artifact_id"],
+        evaluation_report_id=row["evaluation_report_id"],
+        evaluation_report_hash=row["evaluation_report_hash"],
+        decision=PromotionDecision(row["decision"]),
+        decision_reason=row["decision_reason"],
+        scoring_deltas=row["scoring_deltas"],
+        calibration_deltas=row["calibration_deltas"],
+        subgroup_warnings=tuple(row["subgroup_warnings"]),
+        cost_complexity_effect=row["cost_complexity_effect"],
+        evidence_sufficiency=EvidenceState(row["evidence_sufficiency"]),
+        evidence=row["evidence"],
+        promotion_policy_version=row["promotion_policy_version"],
+        approved_by=row["approved_by"],
+        approved_at=row["approved_at"],
+        record_hash=row["record_hash"],
+        created_at=row["created_at"],
+    )
+
+
+def _assignment_from_row(row: dict[str, Any]) -> ChampionAssignment:
+    return ChampionAssignment(
+        id=row["id"],
+        data_class=DataClass(row["data_class"]),
+        prediction_stage=PredictionStage(row["prediction_stage"]),
+        competition_id=row["competition_id"],
+        model_artifact_id=row["model_artifact_id"],
+        one_x_two_calibration_artifact_id=row["one_x_two_calibration_artifact_id"],
+        btts_calibration_artifact_id=row["btts_calibration_artifact_id"],
+        over_2_5_calibration_artifact_id=row["over_2_5_calibration_artifact_id"],
+        promotion_record_id=row["promotion_record_id"],
+        event_type=ChampionEventType(row["event_type"]),
+        reason=row["reason"],
+        effective_from=row["effective_from"],
+        assigned_by=row["assigned_by"],
+        registry_policy_version=row["registry_policy_version"],
+        event_hash=row["event_hash"],
+        created_at=row["created_at"],
+    )
+
+
+def _prediction_from_row(row: dict[str, Any]) -> PredictionSnapshot:
+    return PredictionSnapshot(
+        id=row["id"],
+        prediction_snapshot_schema_version=row["prediction_snapshot_schema_version"],
+        fixture_id=row["fixture_id"],
+        feature_snapshot_id=row["feature_snapshot_id"],
+        prediction_timestamp=row["prediction_timestamp"],
+        prediction_stage=PredictionStage(row["prediction_stage"]),
+        registry_role=RegistryRole(row["registry_role"]),
+        model_artifact_id=row["model_artifact_id"],
+        model_specification_version=row["model_specification_version"],
+        raw_probabilities=row["raw_probabilities"],
+        raw_lambdas={key: float(value) for key, value in row["raw_lambdas"].items()},
+        model_diagnostics=row["model_diagnostics"],
+        one_x_two_calibration_artifact_id=row["one_x_two_calibration_artifact_id"],
+        btts_calibration_artifact_id=row["btts_calibration_artifact_id"],
+        over_2_5_calibration_artifact_id=row["over_2_5_calibration_artifact_id"],
+        calibration_state=CalibrationState(row["calibration_state"]),
+        calibrated_probabilities=row["calibrated_probabilities"],
+        data_class=DataClass(row["data_class"]),
+        feq_snapshot=row["feq_snapshot"],
+        content_hash=row["content_hash"],
+        code_commit=row["code_commit"],
+        created_at=row["created_at"],
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

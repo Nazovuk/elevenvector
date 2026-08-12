@@ -18,6 +18,11 @@
   "walk_forward_fold_policy_version": "walk-forward-v1.0.0",
   "evaluation_schema_version": "evaluation-v1.0.0",
   "calibration_research_schema_version": "calibration-research-v1.0.0",
+  "model_artifact_schema_version": "model-artifact-v1.0.0",
+  "calibration_artifact_schema_version": "calibration-artifact-v1.0.0",
+  "model_registry_policy_version": "registry-policy-v1.0.0",
+  "promotion_policy_version": "promotion-policy-v1.0.0",
+  "prediction_snapshot_schema_version": "prediction-snapshot-v1.0.0",
   "provider_mapping_version": "provider-mapping-v1.0.0",
   "ai_extraction_schema_version": "UNASSIGNED"
 }
