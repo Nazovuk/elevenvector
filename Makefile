@@ -3,7 +3,7 @@ PYTHON_EXEC := $(if $(findstring /,$(PYTHON)),$(abspath $(PYTHON)),$(PYTHON))
 COMPOSE ?= docker compose
 DB_URL ?= postgresql://postgres@127.0.0.1:54329/elevenvector
 
-.PHONY: verify repository-sanity secret-guard python-test acquisition-test ingestion-test feature-test model-test python-lint python-format-check typecheck \
+.PHONY: verify repository-sanity secret-guard python-test acquisition-test ingestion-test feature-test model-test research-test python-lint python-format-check typecheck \
 	db-up db-wait db-migrate db-reset db-test db-down
 
 verify: repository-sanity secret-guard python-lint python-format-check python-test typecheck
@@ -28,6 +28,9 @@ feature-test:
 
 model-test:
 	cd python && $(PYTHON_EXEC) -m pytest tests/test_goal_model.py
+
+research-test:
+	cd python && $(PYTHON_EXEC) -m pytest tests/test_research.py
 
 python-lint:
 	cd python && $(PYTHON_EXEC) -m ruff check src tests

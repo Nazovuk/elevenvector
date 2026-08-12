@@ -13,6 +13,11 @@
   "acquisition_contract_version": "acquisition-v1.0.0",
   "historical_ingestion_contract_version": "historical-ingestion-v1.0.0",
   "feature_configuration_version": "feature-config-v1.0.0",
+  "research_protocol_version": "research-v1.0.0",
+  "research_cutoff_policy_version": "research-cutoff-v1.0.0",
+  "walk_forward_fold_policy_version": "walk-forward-v1.0.0",
+  "evaluation_schema_version": "evaluation-v1.0.0",
+  "calibration_research_schema_version": "calibration-research-v1.0.0",
   "provider_mapping_version": "provider-mapping-v1.0.0",
   "ai_extraction_schema_version": "UNASSIGNED"
 }
