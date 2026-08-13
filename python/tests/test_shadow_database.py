@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import psycopg
 import pytest
+from psycopg import errors
 from psycopg.types.json import Jsonb
 
 from elevenvector_quantitative.features import (
@@ -16,6 +17,22 @@ from elevenvector_quantitative.features import (
     PredictionStage,
 )
 from elevenvector_quantitative.goal_model import GoalModelVariant
+from elevenvector_quantitative.market import (
+    CanonicalFixtureIdentity,
+    EvidenceQualityState,
+    EvidenceScope,
+    Market,
+    MarketQuoteObservation,
+    MarketService,
+    MarketSnapshot,
+    Outcome,
+    ProviderEventIdentity,
+    SourceProvider,
+    VerifiedFixtureMapping,
+    WilliamHillEvidenceObservation,
+    WilliamHillEvidenceState,
+    reconcile_provider_event,
+)
 from elevenvector_quantitative.outcome_collection import ProspectiveOutcomeCollector
 from elevenvector_quantitative.registry import ArtifactStatus, ModelArtifact, RegistryService
 from elevenvector_quantitative.shadow import (
@@ -64,9 +81,119 @@ def seed_shadow_fixture(connection: psycopg.Connection) -> tuple[object, object,
     return fixture, (home, away), kickoff
 
 
+def persist_market_snapshot(
+    connection: psycopg.Connection,
+    *,
+    fixture_id: object,
+    observed_at: datetime,
+    quality: EvidenceQualityState = EvidenceQualityState.SINGLE_SOURCE,
+    prices: dict[Outcome, float] | None = None,
+) -> MarketSnapshot:
+    row = connection.execute(
+        """SELECT season.competition_id, fixture.home_team_id, fixture.away_team_id,
+                  fixture.kickoff_at, home.canonical_name, away.canonical_name
+           FROM fixtures fixture
+           JOIN competition_seasons season ON season.id = fixture.competition_season_id
+           JOIN teams home ON home.id = fixture.home_team_id
+           JOIN teams away ON away.id = fixture.away_team_id
+           WHERE fixture.id = %s""",
+        (fixture_id,),
+    ).fetchone()
+    provider_event_id = f"m13-market-{uuid4()}"
+    mapping_id = connection.execute(
+        """INSERT INTO provider_entity_mappings
+           (provider, entity_type, provider_entity_id, fixture_id, mapping_state,
+            confidence, mapping_version, evidence)
+           VALUES ('the_odds_api','FIXTURE',%s,%s,'VERIFIED',1,
+                   'm13-market-test-v1','{}') RETURNING id""",
+        (provider_event_id, fixture_id),
+    ).fetchone()[0]
+    fixture = CanonicalFixtureIdentity(
+        fixture_id=fixture_id,
+        competition_id=row[0],
+        home_team_id=row[1],
+        away_team_id=row[2],
+        kickoff_at=row[3],
+        home_team_name=row[4],
+        away_team_name=row[5],
+    )
+    mapping = VerifiedFixtureMapping(
+        mapping_id,
+        SourceProvider.THE_ODDS_API,
+        provider_event_id,
+        fixture_id,
+    )
+    context = reconcile_provider_event(
+        fixture,
+        mapping,
+        ProviderEventIdentity(
+            provider=SourceProvider.THE_ODDS_API,
+            provider_event_id=provider_event_id,
+            competition_id=row[0],
+            home_team_id=row[1],
+            away_team_id=row[2],
+            home_team_name=row[4],
+            away_team_name=row[5],
+            kickoff_at=row[3],
+        ),
+    )
+    evidence = WilliamHillEvidenceObservation.create(
+        fixture_id=fixture_id,
+        scope=EvidenceScope.MARKET,
+        market=Market.MATCH_RESULT_1X2,
+        state=WilliamHillEvidenceState.CONFIRMED,
+        reason_code="M13_PROSPECTIVE_MARKET_FREEZE_TEST",
+        source_provider=SourceProvider.THE_ODDS_API,
+        provider_event_id=provider_event_id,
+        provider_fixture_mapping_id=mapping_id,
+        provider_updated_at=observed_at,
+        observed_at=observed_at,
+        retrieved_at=observed_at,
+    )
+    service = MarketService(connection)
+    service.persist_evidence(evidence)
+    quote_prices = prices or {Outcome.HOME: 2.1, Outcome.DRAW: 3.2, Outcome.AWAY: 3.7}
+    quotes = tuple(
+        MarketQuoteObservation.create(
+            context=context,
+            market=Market.MATCH_RESULT_1X2,
+            outcome=outcome,
+            decimal_odds=price,
+            provider_bookmaker_id="williamhill",
+            provider_market_key="h2h",
+            evidence_observation_id=evidence.id,
+            provider_updated_at=observed_at,
+            observed_at=observed_at,
+            retrieved_at=observed_at,
+        )
+        for outcome, price in quote_prices.items()
+    )
+    for quote in quotes:
+        service.persist_quote(quote)
+    snapshot = service.persist_market_snapshot(
+        MarketSnapshot.create(
+            fixture=fixture,
+            market=Market.MATCH_RESULT_1X2,
+            quotes=quotes,
+            as_of=observed_at,
+            quality=quality,
+        )
+    )
+    connection.commit()
+    return snapshot
+
+
 def test_m13_selects_shadow_eligible_artifact_and_persists_raw_challenger(
     connection: psycopg.Connection,
 ) -> None:
+    assert ("0013_m13_9_1_market_freeze.sql",) in connection.execute(
+        "SELECT version FROM schema_migrations"
+    ).fetchall()
+    assert connection.execute(
+        """SELECT 1 FROM information_schema.columns
+           WHERE table_name = 'prospective_observations'
+             AND column_name = 'market_freeze_diagnostics'"""
+    ).fetchone()
     fixture, teams, kickoff = seed_shadow_fixture(connection)
     competition = connection.execute(
         """SELECT season.competition_id FROM fixtures AS fixture
@@ -251,6 +378,196 @@ def test_m13_7_matched_team_specific_cohort_is_append_only_and_production_isolat
     )
 
 
+def test_m13_market_freeze_is_temporal_matched_explicit_and_model_independent(
+    connection: psycopg.Connection,
+) -> None:
+    fixture, teams, kickoff = seed_shadow_fixture(connection)
+    other_fixture, _other_teams, other_kickoff = seed_shadow_fixture(connection)
+    competition = connection.execute(
+        """SELECT season.competition_id FROM fixtures fixture
+           JOIN competition_seasons season ON season.id = fixture.competition_season_id
+           WHERE fixture.id = %s""",
+        (fixture,),
+    ).fetchone()[0]
+    registry = RegistryService(connection)
+
+    def artifact(variant: GoalModelVariant, suffix: str) -> ModelArtifact:
+        return registry.register_challenger(
+            ModelArtifact.create(
+                model_variant=variant,
+                training_cutoff=kickoff - timedelta(days=2),
+                training_data_fingerprint=f"m13-9-1-{suffix}-{fixture}",
+                feature_schema_version=FEATURE_SCHEMA_VERSION,
+                data_contract_version=DATA_CONTRACT_VERSION,
+                data_class=DataClass.MODEL_DEGRADED,
+                prediction_stage=PredictionStage.EARLY,
+                fitting_configuration={
+                    "permission": "SHADOW_ONLY",
+                    "evidence_classification": "INSUFFICIENT_EVIDENCE_FOR_PRODUCTION",
+                },
+                hyperparameters={"half_life_days": 30.0, "l2_penalty": 1.0},
+                fitted_parameters={
+                    "competition_intercepts": {str(competition): 0.0},
+                    "home_advantages": {str(competition): 0.1},
+                    "attack": {str(teams[0]): 0.2, str(teams[1]): -0.2},
+                    "defence": {str(teams[0]): 0.1, str(teams[1]): -0.1},
+                    "rho": -0.04 if variant is GoalModelVariant.DIXON_COLES else 0.0,
+                },
+                source_evaluation_report_id=f"m13-9-1-{suffix}-{fixture}",
+                source_evaluation_report_hash=f"m13-9-1-{suffix}-{fixture}",
+                code_commit="m13-9-1-test",
+                status=ArtifactStatus.SHADOW_ELIGIBLE,
+            )
+        )
+
+    pooled = artifact(GoalModelVariant.INDEPENDENT_POISSON, "pooled")
+    team_specific = artifact(GoalModelVariant.DIXON_COLES, "team-specific")
+    connection.commit()
+    service = ShadowService(connection)
+    provider_requests_before = connection.execute(
+        "SELECT count(*) FROM provider_requests"
+    ).fetchone()[0]
+    first_cutoff = kickoff - timedelta(hours=47)
+    first = service.capture_matched_artifact_cohort(
+        fixture_ids=(fixture,),
+        artifact_ids=(pooled.id, team_specific.id),
+        now=first_cutoff,
+        code_commit="m13-9-1-test",
+    )[0]
+    assert first.status is ShadowStatus.CAPTURED
+    first_rows = connection.execute(
+        """SELECT market_snapshot_ids, market_freeze_diagnostics
+           FROM prospective_observations WHERE prediction_snapshot_id = ANY(%s)""",
+        (list(first.snapshot_ids),),
+    ).fetchall()
+    assert all(row[0] == [] for row in first_rows)
+    assert {row[1]["reason"] for row in first_rows} == {"MARKET_NOT_AVAILABLE"}
+
+    market_at = first_cutoff + timedelta(seconds=30)
+    market = persist_market_snapshot(
+        connection,
+        fixture_id=fixture,
+        observed_at=market_at,
+    )
+    before_cutoff = service.select_market_freeze(
+        fixture_id=fixture,
+        cutoff=first_cutoff,
+        kickoff=kickoff,
+    )
+    assert before_cutoff.snapshot_ids == ()
+    assert before_cutoff.diagnostics["reason"] == "MARKET_AFTER_CUTOFF"
+
+    second_cutoff = first_cutoff + timedelta(minutes=1)
+    second = service.capture_matched_artifact_cohort(
+        fixture_ids=(fixture,),
+        artifact_ids=(pooled.id, team_specific.id),
+        now=second_cutoff,
+        code_commit="m13-9-1-test",
+    )[0]
+    assert second.status is ShadowStatus.CAPTURED
+    second_rows = connection.execute(
+        """SELECT market_snapshot_ids, market_freeze_diagnostics
+           FROM prospective_observations WHERE prediction_snapshot_id = ANY(%s)""",
+        (list(second.snapshot_ids),),
+    ).fetchall()
+    assert {tuple(row[0]) for row in second_rows} == {(str(market.id),)}
+    assert {row[1]["state"] for row in second_rows} == {"PARTIAL"}
+    assert second.diagnostics["market_reference_parity"] is True
+
+    first_probabilities = {
+        str(row[0]): row[1]
+        for row in connection.execute(
+            """SELECT model_artifact_id, raw_probabilities FROM prediction_snapshots
+               WHERE id = ANY(%s)""",
+            (list(first.snapshot_ids),),
+        ).fetchall()
+    }
+    second_probabilities = {
+        str(row[0]): row[1]
+        for row in connection.execute(
+            """SELECT model_artifact_id, raw_probabilities FROM prediction_snapshots
+               WHERE id = ANY(%s)""",
+            (list(second.snapshot_ids),),
+        ).fetchall()
+    }
+    assert second_probabilities == first_probabilities
+    assert connection.execute(
+        """SELECT bool_and(market_snapshot_ids = '[]'::jsonb)
+           FROM prospective_observations WHERE prediction_snapshot_id = ANY(%s)""",
+        (list(first.snapshot_ids),),
+    ).fetchone()[0]
+    with pytest.raises(errors.RaiseException, match="immutable"):
+        with connection.transaction():
+            connection.execute(
+                """UPDATE prospective_observations
+                   SET market_snapshot_ids = %s WHERE prediction_snapshot_id = %s""",
+                (Jsonb([str(market.id)]), first.snapshot_ids[0]),
+            )
+
+    foreign = persist_market_snapshot(
+        connection,
+        fixture_id=other_fixture,
+        observed_at=market_at,
+    )
+    with pytest.raises(errors.RaiseException, match="another fixture"):
+        with connection.transaction():
+            connection.execute(
+                """INSERT INTO prospective_observations
+                   (fixture_id, stage, prediction_snapshot_id, model_artifact_id,
+                    registry_role, data_class, created_at, prediction_cutoff, kickoff_at,
+                    eligibility_state, prospective_valid, invalidation_reason,
+                    evidence_cutoff_valid, market_snapshot_ids,
+                    market_freeze_diagnostics, content_hash)
+                   SELECT fixture_id, stage, prediction_snapshot_id, model_artifact_id,
+                    registry_role, data_class, created_at, prediction_cutoff, kickoff_at,
+                    eligibility_state, prospective_valid, invalidation_reason,
+                    evidence_cutoff_valid, %s, %s, %s
+                   FROM prospective_observations WHERE prediction_snapshot_id = %s""",
+                (
+                    Jsonb([str(foreign.id)]),
+                    Jsonb({"state": "PARTIAL", "reason": "PARTIAL_MARKET_COVERAGE"}),
+                    f"foreign-market-{uuid4()}",
+                    second.snapshot_ids[0],
+                ),
+            )
+
+    conflicted = persist_market_snapshot(
+        connection,
+        fixture_id=fixture,
+        observed_at=second_cutoff + timedelta(minutes=1),
+        quality=EvidenceQualityState.CONFLICTED,
+        prices={Outcome.HOME: 2.2, Outcome.DRAW: 3.1, Outcome.AWAY: 3.6},
+    )
+    conflict_selection = service.select_market_freeze(
+        fixture_id=fixture,
+        cutoff=second_cutoff + timedelta(minutes=2),
+        kickoff=kickoff,
+    )
+    assert (
+        str(conflicted.id)
+        == conflict_selection.diagnostics["markets"]["MATCH_RESULT_1X2"]["candidate_snapshot_id"]
+    )
+    assert conflict_selection.diagnostics["reason"] == "MARKET_CONFLICTED"
+    stale_selection = service.select_market_freeze(
+        fixture_id=other_fixture,
+        cutoff=market_at + timedelta(hours=8),
+        kickoff=other_kickoff,
+    )
+    assert stale_selection.snapshot_ids == ()
+    assert stale_selection.diagnostics["reason"] == "MARKET_STALE_POLICY_REJECTED"
+    assert connection.execute("SELECT count(*) FROM provider_requests").fetchone()[0] == (
+        provider_requests_before
+    )
+    assert (
+        connection.execute(
+            """SELECT count(*) FROM champion_assignments
+           WHERE model_artifact_id = ANY(%s)""",
+            ([pooled.id, team_specific.id],),
+        ).fetchone()[0]
+        == 0
+    )
+
+
 def test_m13_run_persistence_and_outcome_join_are_append_only(
     connection: psycopg.Connection,
 ) -> None:
@@ -300,7 +617,7 @@ def test_m13_run_persistence_and_outcome_join_are_append_only(
     model_id = uuid4()
     feature_id = uuid4()
     prediction_id = uuid4()
-    prediction_at = now - timedelta(days=1)
+    prediction_at = now + timedelta(minutes=2)
     connection.execute(
         """INSERT INTO model_artifacts
         (id, artifact_schema_version, model_specification_version, model_variant,
@@ -347,12 +664,19 @@ def test_m13_run_persistence_and_outcome_join_are_append_only(
             f"prediction-{prediction_id}",
         ),
     )
+    frozen_market = persist_market_snapshot(
+        connection,
+        fixture_id=fixture,
+        observed_at=now + timedelta(seconds=30),
+    )
     connection.execute(
         """INSERT INTO prospective_observations
         (fixture_id, stage, prediction_snapshot_id, model_artifact_id, registry_role,
          data_class, created_at, prediction_cutoff, kickoff_at, eligibility_state,
-         prospective_valid, evidence_cutoff_valid, content_hash)
-        VALUES (%s,'EARLY',%s,%s,'RESEARCH','MODEL_BASIC',%s,%s,%s,'ELIGIBLE',TRUE,TRUE,%s)""",
+         prospective_valid, evidence_cutoff_valid, market_snapshot_ids,
+         market_freeze_diagnostics, content_hash)
+        VALUES (%s,'EARLY',%s,%s,'RESEARCH','MODEL_BASIC',%s,%s,%s,'ELIGIBLE',TRUE,TRUE,
+                %s,%s,%s)""",
         (
             fixture,
             prediction_id,
@@ -360,12 +684,27 @@ def test_m13_run_persistence_and_outcome_join_are_append_only(
             prediction_at,
             prediction_at,
             kickoff,
+            Jsonb([str(frozen_market.id)]),
+            Jsonb(
+                {
+                    "state": "PARTIAL",
+                    "reason": "PARTIAL_MARKET_COVERAGE",
+                    "policy_version": "prospective-market-freeze-v1.0.0",
+                }
+            ),
             f"observation-{prediction_id}",
         ),
     )
+    latest_market = persist_market_snapshot(
+        connection,
+        fixture_id=fixture,
+        observed_at=prediction_at + timedelta(seconds=30),
+        prices={Outcome.HOME: 2.4, Outcome.DRAW: 3.0, Outcome.AWAY: 3.4},
+    )
+    evaluation_at = now + timedelta(minutes=3)
     result = connection.execute(
         "INSERT INTO fixture_results (fixture_id, home_score, away_score, result_finality, provider, provider_fixture_id, observed_at, normalizer_version, content_hash) VALUES (%s, 2, 1, 'FINAL', 'm13-test', %s, %s, 'm13-test-v1', %s) RETURNING id",
-        (fixture, f"fixture-{fixture}", now, f"result-{fixture}"),
+        (fixture, f"fixture-{fixture}", evaluation_at, f"result-{fixture}"),
     ).fetchone()[0]
     connection.commit()
     assert result
@@ -378,7 +717,7 @@ def test_m13_run_persistence_and_outcome_join_are_append_only(
     assert service.join_outcomes(as_of=now) == 0
     connection.execute("UPDATE fixtures SET fixture_status = 'COMPLETED' WHERE id = %s", (fixture,))
     connection.commit()
-    first = ProspectiveOutcomeCollector(connection).run(api_key=None, as_of=now)
+    first = ProspectiveOutcomeCollector(connection).run(api_key=None, as_of=evaluation_at)
     assert first["provider_calls"] == 0
     assert first["outcomes_joined"] == 1
     assert first["evaluations_created"] == 1
@@ -390,7 +729,20 @@ def test_m13_run_persistence_and_outcome_join_are_append_only(
         "SELECT final_home_goals, target_1x2 FROM prospective_outcomes WHERE fixture_id = %s",
         (fixture,),
     ).fetchone() == (2, "HOME")
-    correction_at = now + timedelta(minutes=1)
+    market_diagnostics = connection.execute(
+        """SELECT market_diagnostics FROM prospective_evaluations
+           WHERE prospective_observation_id = (
+             SELECT id FROM prospective_observations WHERE prediction_snapshot_id = %s
+           ) ORDER BY evaluation_version DESC LIMIT 1""",
+        (prediction_id,),
+    ).fetchone()[0]
+    assert {item["market_snapshot_id"] for item in market_diagnostics["comparisons"]} == {
+        str(frozen_market.id)
+    }
+    assert str(latest_market.id) not in {
+        item["market_snapshot_id"] for item in market_diagnostics["comparisons"]
+    }
+    correction_at = evaluation_at + timedelta(minutes=1)
     connection.execute(
         """INSERT INTO fixture_results
            (fixture_id, home_score, away_score, result_finality, provider,

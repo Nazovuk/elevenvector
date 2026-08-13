@@ -5,6 +5,7 @@
 - Evaluation schema: `prospective-evaluation-v1.0.0`
 - Outcome join: `outcome-join-v1.0.0`
 - Shadow comparison: `shadow-comparison-v1.0.0`
+- Market freeze: `prospective-market-freeze-v1.0.0`
 
 ## Purpose
 
@@ -81,6 +82,14 @@ Migration `0010_m13_prospective_shadow_mode.sql` adds compact append-only tables
 
 Large feature, model, market, and decision payloads remain in their existing
 immutable tables and are referenced by ID.
+
+M13.9.1 freezes only same-fixture M8 William Hill snapshots whose observed,
+retrieved, and persistence timestamps are no later than the real prediction
+cutoff. Complete reconciled fresh/aging snapshots are referenced once per
+market; unavailable, future, stale, conflicted, or incompatible evidence is
+recorded explicitly. Selection happens once per matched cutoff so pooled and
+B3 observations share identical frozen market evidence. Capture never calls an
+odds provider.
 
 ## Validity and outcome join
 

@@ -39,6 +39,9 @@ from .goal_model import GoalModelVariant, reconstruct_scoreline_probability
 from .market import (
     ComparisonScope,
     ComparisonState,
+    FreshnessPolicy,
+    FreshnessState,
+    Market,
     MarketService,
     build_market_intelligence,
     expected_outcomes,
@@ -70,6 +73,7 @@ STAGE_SCHEDULER_POLICY_VERSION = "stage-scheduler-v1.0.0"
 EVALUATION_SCHEMA_VERSION = "prospective-evaluation-v1.0.0"
 OUTCOME_JOIN_POLICY_VERSION = "outcome-join-v1.0.0"
 SHADOW_COMPARISON_POLICY_VERSION = "shadow-comparison-v1.0.0"
+MARKET_FREEZE_POLICY_VERSION = "prospective-market-freeze-v1.0.0"
 METRIC_EPSILON = 1e-15
 
 
@@ -171,6 +175,12 @@ class CaptureOutcome:
     funnel_step: str
     snapshot_ids: tuple[UUID, ...] = ()
     diagnostics: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class MarketFreezeSelection:
+    snapshot_ids: tuple[UUID, ...]
+    diagnostics: dict[str, Any]
 
 
 def _aware(value: datetime) -> datetime:
@@ -706,6 +716,136 @@ class ShadowService:
                     result.append(plan)
         return tuple(result)
 
+    def select_market_freeze(
+        self,
+        *,
+        fixture_id: UUID,
+        cutoff: datetime,
+        kickoff: datetime,
+    ) -> MarketFreezeSelection:
+        """Select immutable, reconciled WH snapshots known at the exact cutoff.
+
+        This is deliberately persistence-only. It never invokes an adapter,
+        cache acquisition, or provider request.
+        """
+
+        frozen_at = _aware(cutoff)
+        kickoff_at = _aware(kickoff)
+        markets = (
+            Market.MATCH_RESULT_1X2,
+            Market.BTTS,
+            Market.TOTAL_GOALS_2_5,
+        )
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """SELECT * FROM market_snapshots
+                   WHERE fixture_id = %s AND bookmaker = 'WILLIAM_HILL'
+                     AND market = ANY(%s)
+                   ORDER BY market, observed_at DESC, retrieved_at DESC,
+                            created_at DESC, id DESC""",
+                (fixture_id, [market.value for market in markets]),
+            )
+            rows = cursor.fetchall()
+        by_market: dict[str, list[dict[str, Any]]] = {market.value: [] for market in markets}
+        for row in rows:
+            by_market[row["market"]].append(row)
+
+        selected: list[UUID] = []
+        details: dict[str, dict[str, Any]] = {}
+        reasons: list[str] = []
+        freshness_policy = FreshnessPolicy()
+        for market in markets:
+            candidates = by_market[market.value]
+            temporal = [
+                row
+                for row in candidates
+                if row["observed_at"] <= frozen_at
+                and row["retrieved_at"] <= frozen_at
+                and row["created_at"] <= frozen_at
+            ]
+            if not temporal:
+                reason = "MARKET_AFTER_CUTOFF" if candidates else "MARKET_NOT_AVAILABLE"
+                reasons.append(reason)
+                details[market.value] = {
+                    "state": "UNAVAILABLE",
+                    "reason": reason,
+                    "candidate_snapshot_id": str(candidates[0]["id"]) if candidates else None,
+                }
+                continue
+            candidate = temporal[0]
+            freshness = freshness_policy.classify(
+                as_of=frozen_at,
+                kickoff_at=kickoff_at,
+                provider_updated_at=candidate["provider_updated_at"],
+                retrieved_at=candidate["retrieved_at"],
+            )
+            reason = None
+            if (
+                candidate["completion_state"] != "COMPLETE"
+                or candidate["evidence_state"] != "WH_CONFIRMED"
+                or candidate["evidence_quality_state"] == "INCOMPLETE"
+                or candidate["overround_state"] != "NORMAL"
+            ):
+                reason = "MARKET_SCOPE_INCOMPATIBLE"
+            elif candidate["evidence_quality_state"] == "CONFLICTED":
+                reason = "MARKET_CONFLICTED"
+            elif candidate["evidence_quality_state"] not in {
+                "SINGLE_SOURCE",
+                "CONSISTENT",
+            }:
+                reason = "MARKET_SCOPE_INCOMPATIBLE"
+            elif freshness not in {FreshnessState.FRESH, FreshnessState.AGING}:
+                reason = "MARKET_STALE_POLICY_REJECTED"
+            if reason:
+                reasons.append(reason)
+                details[market.value] = {
+                    "state": "UNAVAILABLE",
+                    "reason": reason,
+                    "candidate_snapshot_id": str(candidate["id"]),
+                    "observed_at": candidate["observed_at"].isoformat(),
+                    "retrieved_at": candidate["retrieved_at"].isoformat(),
+                    "freshness_at_cutoff": freshness.value,
+                }
+                continue
+            selected.append(candidate["id"])
+            details[market.value] = {
+                "state": "FROZEN",
+                "snapshot_id": str(candidate["id"]),
+                "provider": candidate["source_provider"],
+                "observed_at": candidate["observed_at"].isoformat(),
+                "retrieved_at": candidate["retrieved_at"].isoformat(),
+                "freshness_at_cutoff": freshness.value,
+            }
+
+        if len(selected) == len(markets):
+            state = "FROZEN"
+            overall_reason = None
+        elif selected:
+            state = "PARTIAL"
+            overall_reason = "PARTIAL_MARKET_COVERAGE"
+        else:
+            state = "UNAVAILABLE"
+            priority = (
+                "MARKET_CONFLICTED",
+                "MARKET_AFTER_CUTOFF",
+                "MARKET_STALE_POLICY_REJECTED",
+                "MARKET_SCOPE_INCOMPATIBLE",
+                "MARKET_NOT_AVAILABLE",
+            )
+            overall_reason = next(reason for reason in priority if reason in reasons)
+        diagnostics: dict[str, Any] = {
+            "state": state,
+            "policy_version": MARKET_FREEZE_POLICY_VERSION,
+            "fixture_id": str(fixture_id),
+            "cutoff": frozen_at.isoformat(),
+            "snapshot_ids": [str(value) for value in selected],
+            "markets": details,
+            "provider_calls": 0,
+        }
+        if overall_reason:
+            diagnostics["reason"] = overall_reason
+        return MarketFreezeSelection(tuple(selected), diagnostics)
+
     def capture_plan(
         self,
         plan: StagePlan,
@@ -754,13 +894,28 @@ class ShadowService:
                 diagnostics={"detail": message, **scope_detail},
             )
         if snapshots:
+            freeze_rows = self.connection.execute(
+                """SELECT market_snapshot_ids, market_freeze_diagnostics
+                   FROM prospective_observations
+                   WHERE prediction_snapshot_id = ANY(%s)
+                   ORDER BY prediction_snapshot_id""",
+                (list(snapshots),),
+            ).fetchall()
             return CaptureOutcome(
                 plan,
                 ShadowStatus.CAPTURED,
                 "PROSPECTIVE_OBSERVATION_CAPTURED",
                 "PROSPECTIVE_OBSERVATION",
                 snapshots,
-                {"prediction_count": len(snapshots)},
+                {
+                    "prediction_count": len(snapshots),
+                    "market_snapshot_ids": freeze_rows[0][0] if freeze_rows else [],
+                    "market_freeze": freeze_rows[0][1] if freeze_rows else {},
+                    "market_reference_parity": len(
+                        {json.dumps(row[0], sort_keys=True) for row in freeze_rows}
+                    )
+                    <= 1,
+                },
             )
         row = self.connection.execute(
             """SELECT data_class, missingness_metadata, feq_inputs
@@ -902,6 +1057,11 @@ class ShadowService:
             raise ValueError("unknown canonical fixture")
         if not selected_artifact_ids:
             return ()
+        market_freeze = self.select_market_freeze(
+            fixture_id=plan.fixture_id,
+            cutoff=now,
+            kickoff=plan.kickoff,
+        )
         registry = RegistryService(self.connection)
         commit = (
             code_commit
@@ -965,6 +1125,8 @@ class ShadowService:
                 "prediction_cutoff": snapshot.prediction_timestamp.isoformat(),
                 "kickoff": plan.kickoff.isoformat(),
                 "prospective_valid": prospective_valid is ProspectiveValidity.VALID,
+                "market_snapshot_ids": [str(value) for value in market_freeze.snapshot_ids],
+                "market_freeze_diagnostics": market_freeze.diagnostics,
             }
             with self.connection.transaction():
                 self.connection.execute(
@@ -972,8 +1134,9 @@ class ShadowService:
                     (fixture_id, stage, prediction_snapshot_id, model_artifact_id,
                      registry_role, data_class, created_at, prediction_cutoff, kickoff_at,
                      eligibility_state, prospective_valid, invalidation_reason,
-                     evidence_cutoff_valid, content_hash)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                     evidence_cutoff_valid, market_snapshot_ids,
+                     market_freeze_diagnostics, content_hash)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                     ON CONFLICT (content_hash) DO NOTHING""",
                     (
                         plan.fixture_id,
@@ -991,6 +1154,8 @@ class ShadowService:
                         prospective_valid is ProspectiveValidity.VALID,
                         invalidation,
                         prospective_valid is ProspectiveValidity.VALID,
+                        Jsonb([str(value) for value in market_freeze.snapshot_ids]),
+                        Jsonb(market_freeze.diagnostics),
                         _hash(content),
                     ),
                 )
@@ -1078,9 +1243,19 @@ class ShadowService:
                     ).fetchone()
                 )
             }
+            freeze_rows = self.connection.execute(
+                """SELECT market_snapshot_ids, market_freeze_diagnostics
+                   FROM prospective_observations
+                   WHERE prediction_snapshot_id = ANY(%s)
+                   ORDER BY prediction_snapshot_id""",
+                (list(snapshot_ids),),
+            ).fetchall()
+            market_reference_parity = (
+                len({json.dumps(row[0], sort_keys=True) for row in freeze_rows}) <= 1
+            )
             status = (
                 ShadowStatus.CAPTURED
-                if snapshot_artifacts == set(selected_artifacts)
+                if snapshot_artifacts == set(selected_artifacts) and market_reference_parity
                 else ShadowStatus.FAILED
             )
             outcomes.append(
@@ -1104,6 +1279,9 @@ class ShadowService:
                             "data_class",
                             "cutoff",
                         ],
+                        "market_snapshot_ids": freeze_rows[0][0] if freeze_rows else [],
+                        "market_freeze": freeze_rows[0][1] if freeze_rows else {},
+                        "market_reference_parity": market_reference_parity,
                     },
                 )
             )
@@ -1480,9 +1658,21 @@ class ShadowService:
                      ON under_quote.id = snapshot.under_quote_id
                    WHERE snapshot.id::text = ANY(%s)
                      AND snapshot.observed_at <= %s
+                     AND snapshot.retrieved_at <= %s
+                     AND snapshot.created_at <= %s
                      AND snapshot.observed_at < %s
+                     AND snapshot.completion_state = 'COMPLETE'
+                     AND snapshot.evidence_state = 'WH_CONFIRMED'
+                     AND snapshot.evidence_quality_state IN ('SINGLE_SOURCE','CONSISTENT')
+                     AND snapshot.overround_state = 'NORMAL'
                    ORDER BY snapshot.observed_at, snapshot.id""",
-                (identifiers, row["prediction_cutoff"], row["kickoff_at"]),
+                (
+                    identifiers,
+                    row["prediction_cutoff"],
+                    row["prediction_cutoff"],
+                    row["prediction_cutoff"],
+                    row["kickoff_at"],
+                ),
             )
             snapshots = cursor.fetchall()
         if not snapshots:
@@ -1507,9 +1697,21 @@ class ShadowService:
             "UNDER": "under_odds",
         }
         comparisons: list[dict[str, Any]] = []
+        freshness_policy = FreshnessPolicy()
         for snapshot in snapshots:
             market = snapshot["market"]
             model = probabilities.get(domains[market]) or {}
+            freshness_at_cutoff = freshness_policy.classify(
+                as_of=row["prediction_cutoff"],
+                kickoff_at=row["kickoff_at"],
+                provider_updated_at=snapshot["provider_updated_at"],
+                retrieved_at=snapshot["retrieved_at"],
+            ).value
+            if freshness_at_cutoff not in {
+                FreshnessState.FRESH.value,
+                FreshnessState.AGING.value,
+            }:
+                continue
             for label, fair_probability in (snapshot["fair_probabilities"] or {}).items():
                 upper = str(label).upper()
                 model_probability = model.get(upper.lower(), model.get(upper))
@@ -1536,7 +1738,10 @@ class ShadowService:
                         "offered_odds": float(offered_odds),
                         "shadow_edge": edge,
                         "shadow_ev": float(model_probability) * float(offered_odds) - 1,
-                        "market_freshness": snapshot["freshness_state"],
+                        "market_freshness": freshness_at_cutoff,
+                        "market_snapshot_id": str(snapshot["id"]),
+                        "market_observed_at": snapshot["observed_at"].isoformat(),
+                        "market_retrieved_at": snapshot["retrieved_at"].isoformat(),
                         "realized": upper == actual[market],
                         "absolute_edge_bin": edge_bin,
                     }

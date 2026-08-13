@@ -56,11 +56,14 @@ superiority claim. The existing 200-observation floor remains a calibration
 assessment floor, not an automatic promotion gate.
 
 Persisted market snapshots are diagnostic only when their IDs were frozen on
-the observation and their `observed_at` is no later than the prediction cutoff
-and strictly before kickoff. Model probability, William Hill fair probability,
-offered odds, Shadow edge/EV, freshness, realized outcome, and absolute-edge
-bin are retained. CLV remains unavailable because canonical closing-price
-semantics are not defined.
+the observation and their `observed_at`, `retrieved_at`, and persistence time
+are no later than the prediction cutoff and strictly before kickoff. M8
+freshness is recomputed at that cutoff; stale or conflicted references are not
+evaluated. Model probability, William Hill fair probability, offered odds,
+Shadow edge/EV, freshness, realized outcome, and absolute-edge bin are retained.
+The latest market table is never consulted as a replacement for a frozen ID.
+CLV remains unavailable because canonical closing-price semantics are not
+defined.
 
 ## Scheduler and idempotency
 
