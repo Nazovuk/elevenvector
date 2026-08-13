@@ -43,6 +43,59 @@ export function formatPercent(value: number | null, digits = 1): string {
   return value === null ? "—" : `${(value * 100).toFixed(digits)}%`;
 }
 
+export function formatEdgePp(value: number | null, digits = 1): string {
+  if (value === null) return "—";
+  return `${value >= 0 ? "+" : ""}${value.toFixed(digits)} pp`;
+}
+
+export function formatEv(value: number | null, digits = 1): string {
+  if (value === null) return "—";
+  return `${value >= 0 ? "+" : ""}${(value * 100).toFixed(digits)}%`;
+}
+
+export function formatDecimal(value: number | null, digits = 2): string {
+  return value === null ? "—" : value.toFixed(digits);
+}
+
+export function formatQuota(value: number | null): string {
+  return value === null ? "Unknown" : String(value);
+}
+
+const REASON_LABELS: Record<string, string> = {
+  NO_PRODUCTION_CHAMPION: "Production model not promoted",
+  LINEUP_EVIDENCE_REQUIRED: "Lineup evidence required",
+  LINEUP_UNCERTAINTY_HIGH: "Lineup uncertainty is high",
+  CONTEXT_EVIDENCE_REQUIRED: "Objective context evidence required",
+  CONTEXT_INTEGRITY_FAILURE: "Context integrity check failed",
+  CONTEXT_UNCERTAINTY_HIGH: "Context uncertainty is high",
+  WH_NOT_CONFIRMED: "William Hill market not confirmed",
+  MARKET_STALE: "William Hill quote is stale",
+  MARKET_INCOMPLETE: "Market evidence is incomplete",
+  MARKET_CONFLICTED: "Market evidence is conflicted",
+  MARKET_MAPPING_UNRESOLVED: "Market identity is unresolved",
+  MARKET_QUALITY_LOW: "Bookmaker evidence quality is too low",
+  FEATURE_QUALITY_LOW: "Football evidence quality is too low",
+  NO_POSITIVE_EDGE: "No positive model edge",
+  EDGE_BELOW_POLICY: "Edge is below policy threshold",
+  EV_BELOW_POLICY: "Expected value is below policy threshold",
+  INSUFFICIENT_UNCERTAINTY_EVIDENCE: "Forecast uncertainty is not yet validated",
+  ENRICHMENT_REQUIRED: "Further persisted evidence is required",
+  PAID_OPERATION_BLOCKED: "Paid operation blocked",
+  QUOTA_BLOCKED: "Provider reserve protects this request",
+  FIXTURE_EXPIRED: "Fixture has expired",
+  NO_DECISION_SNAPSHOT: "No decision snapshot",
+};
+
+export function reasonLabel(value: string | null): string {
+  if (!value) return "No decision snapshot";
+  return REASON_LABELS[value] ?? humanize(value);
+}
+
+export function resultLabel(goalsFor: number | null, goalsAgainst: number | null): string {
+  if (goalsFor === null || goalsAgainst === null) return "—";
+  return goalsFor > goalsAgainst ? "W" : goalsFor < goalsAgainst ? "L" : "D";
+}
+
 export function formatQuality(value: number | null, kind: "FEQ" | "BAQ"): string {
   if (value === null) return `${kind} unavailable`;
   const band =

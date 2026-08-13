@@ -24,6 +24,18 @@ export interface DailyFixture {
   reasonCodes: string[];
   feq: number | null;
   baq: number | null;
+  probabilitySource: "CALIBRATED" | "RAW" | null;
+  probabilities: Record<string, Record<string, number>> | null;
+  lambdas: Record<string, number> | null;
+  marketAvailable: boolean;
+  bestOpportunity: {
+    market: string;
+    outcome: string;
+    edgePp: number | null;
+    expectedValue: number | null;
+  } | null;
+  xiState: string;
+  contextState: string;
 }
 
 export interface PredictionView {
@@ -45,6 +57,7 @@ export interface MarketView {
   fixtureId: string;
   fixtureLabel: string;
   kickoffAt: string;
+  competition: string;
   market: string;
   completionState: string;
   evidenceState: string;
@@ -53,6 +66,7 @@ export interface MarketView {
   sourceProvider: string;
   overround: number | null;
   fairProbabilities: Record<string, number> | null;
+  rawImpliedProbabilities: Record<string, number> | null;
   odds: Record<string, number>;
   observedAt: string;
 }
@@ -78,6 +92,7 @@ export interface DecisionView {
   fixtureId: string;
   fixtureLabel: string;
   kickoffAt: string;
+  competition: string;
   market: string;
   outcome: string;
   mode: string;
@@ -91,6 +106,14 @@ export interface DecisionView {
   policyVersion: string;
   decidedAt: string;
   previousDecisionId: string | null;
+  modelProbability: number | null;
+  marketProbability: number | null;
+  offeredOdds: number | null;
+  edge: number | null;
+  expectedValue: number | null;
+  correlationGroup: string;
+  rankTier: string | null;
+  nearTie: boolean;
 }
 
 export interface HistoryFixture {
@@ -101,6 +124,31 @@ export interface HistoryFixture {
   venue: "HOME" | "AWAY";
   goalsFor: number | null;
   goalsAgainst: number | null;
+}
+
+export interface H2HFixture {
+  id: string;
+  kickoffAt: string;
+  competition: string;
+  homeTeam: string;
+  awayTeam: string;
+  homeScore: number;
+  awayScore: number;
+}
+
+export interface ScheduleTeamView {
+  restDays: number | null;
+  nextMatchDays: number | null;
+  fixtureCount14d: number | null;
+  restAsymmetry: number | null;
+}
+
+export interface ScheduleView {
+  featureSnapshotId: string;
+  observedAt: string;
+  featureSchemaVersion: string;
+  home: ScheduleTeamView;
+  away: ScheduleTeamView;
 }
 
 export interface XiPlayerView {
@@ -169,6 +217,8 @@ export interface FixtureDetail {
   awayHistory: HistoryFixture[];
   homeNext: HistoryFixture[];
   awayNext: HistoryFixture[];
+  h2h: H2HFixture[];
+  schedule: ScheduleView | null;
   xi: { home: XiTeamView | null; away: XiTeamView | null };
   context: ContextView | null;
 }
@@ -191,12 +241,25 @@ export interface ChampionStatus {
   reason: string;
 }
 
+export interface DecisionRunSummary {
+  reportDate: string;
+  asOf: string;
+  mode: string;
+  productionStatus: string;
+  universeCount: number;
+  candidateCount: number;
+  actionableCount: number;
+  primaryCount: number;
+}
+
 export interface SystemStatus {
   databaseState: DatabaseState;
   latestMigration: string | null;
   latestFixtureAt: string | null;
   latestHistoricalEvidenceAt: string | null;
   latestQuoteAt: string | null;
+  providerRequestCount: number;
+  providerUsageUnits: number;
   storage: {
     bytes: number;
     budgetBytes: number;

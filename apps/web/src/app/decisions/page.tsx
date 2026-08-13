@@ -2,20 +2,33 @@ import type { Metadata } from "next";
 import Link from "next/link";
 
 import { Badge } from "@/components/badge";
+import { FilterBar } from "@/components/filters";
 import { EmptyState, PageHeader, Section } from "@/components/ui";
-import { displayTimestamp, humanize } from "@/lib/format";
 import { getChampionStatus, getDecisions } from "@/lib/db";
+import { displayTimestamp, formatEdgePp, formatEv, formatQuality, humanize, reasonLabel } from "@/lib/format";
+import { filterDecisions, one, productMode, unique } from "@/lib/filters";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Decisions" };
 
 const groups = ["ACTIONABLE", "CANDIDATE", "WATCH", "PASS", "WITHDRAWN", "EXPIRED"] as const;
 
-export default async function DecisionsPage() {
+export default async function DecisionsPage({ searchParams }: { searchParams: Promise<Record<string,string|string[]|undefined>> }) {
+  const params = await searchParams;
+  const mode = productMode(one(params.mode));
+  const filters = {mode,state:one(params.state),date:one(params.date),market:one(params.market),competition:one(params.competition)};
   const [result, champion] = await Promise.all([getDecisions(), getChampionStatus()]);
-  const production = result.data.filter((item) => item.mode === "PRODUCTION");
-  const nonProduction = result.data.filter((item) => item.mode !== "PRODUCTION");
-  const actionable = production.filter((item) => item.state === "ACTIONABLE").length;
-  const noChampion = champion.data.availability === "NO_CHAMPION";
-  return <><PageHeader eyebrow="Decision ledger" title="Decisions" description="Immutable M9 decisions grouped by policy state. Production and research evidence remain visibly separated." /><div className="cost-banner"><div><strong>{actionable ? `${actionable} production actionable selection${actionable === 1 ? "" : "s"}` : "No production actionable selections"}</strong><br/><span>{noChampion ? "No production champion is currently promoted." : "No persisted decision currently satisfies the production actionability policy."}</span></div><Badge value={champion.data.availability} /></div>{result.data.length ? <div className="stack">{groups.map((group) => { const items = production.filter((item) => group === "PASS" ? item.state.startsWith("PASS") : item.state === group); return <div key={group}><div className="group-heading"><h2>{humanize(group)}</h2><span>{items.length}</span></div>{items.length ? <Section title={`${group} · Production`}><table className="data-table"><thead><tr><th>Fixture</th><th>Market</th><th>State</th><th>Evidence</th><th>Reason</th><th>Time</th></tr></thead><tbody>{items.map((item) => <tr key={item.id}><td><Link href={`/matches/${item.fixtureId}`}><strong>{item.fixtureLabel}</strong></Link></td><td>{humanize(item.market)} · {humanize(item.outcome)}</td><td><Badge value={item.state} /></td><td>{item.robustnessTier} · FEQ {item.feq === null ? "—" : Math.round(item.feq)} · BAQ {Math.round(item.baq)}</td><td>{humanize(item.reasonCodes[0] ?? "UNSPECIFIED")}</td><td className="numeric">{displayTimestamp(item.decidedAt)}</td></tr>)}</tbody></table></Section> : <div className="panel panel-body"><span className="scope-label">No {humanize(group).toLowerCase()} production records</span></div>}</div>})}{nonProduction.length ? <><div className="group-heading"><h2>Research / shadow</h2><span>{nonProduction.length}</span></div><Section title="Explicitly non-production"><table className="data-table"><tbody>{nonProduction.map((item) => <tr key={item.id}><td><Link href={`/matches/${item.fixtureId}`}><strong>{item.fixtureLabel}</strong></Link></td><td><Badge value={item.mode} /></td><td><Badge value={item.state} /></td><td>{humanize(item.reasonCodes[0] ?? "UNSPECIFIED")}</td></tr>)}</tbody></table></Section></> : null}</div> : <EmptyState title="No decision snapshots are persisted yet." body={result.databaseState === "CONNECTED" ? "The M9 ledger is available and empty. Production remains intentionally abstaining until a champion and compatible evidence exist." : result.message ?? "Decision data is unavailable."} databaseState={result.databaseState} />}</>;
+  const visible = filterDecisions(result.data, filters);
+  const actionable = visible.filter((item) => item.state === "ACTIONABLE" && item.primary).length;
+  const noChampion = mode === "PRODUCTION" && champion.data.availability === "NO_CHAMPION";
+  return <>
+    <PageHeader eyebrow="Decision audit" title="Decisions" description="Immutable M9 lifecycle evidence. PASS records remain visible; production, research and shadow state never share an unlabeled view." />
+    <FilterBar filters={[
+      {name:"mode",label:"Mode",value:mode,options:[["PRODUCTION","Production"],["SHADOW","Shadow"],["RESEARCH","Research"]]},
+      {name:"state",label:"State",value:filters.state,options:[["ACTIONABLE","Actionable"],["CANDIDATE","Candidate"],["WATCH","Watch"],["PASS","Pass"],["WITHDRAWN","Withdrawn"],["EXPIRED","Expired"]]},
+      {name:"competition",label:"Competition",value:filters.competition,options:unique(result.data.map(i=>i.competition)).map(v=>[v,v])},
+      {name:"market",label:"Market",value:filters.market,options:unique(result.data.map(i=>i.market)).map(v=>[v,humanize(v)])},
+    ]}/>
+    <div className="cost-banner"><div><strong>{actionable ? `${actionable} ${mode.toLowerCase()} primary selection${actionable === 1 ? "" : "s"}` : `No ${mode.toLowerCase()} actionable selections`}</strong><br/><span>{noChampion ? "No production champion is currently promoted." : "The ledger shows only decisions that satisfy the selected persisted mode and filters."}</span></div><Badge value={mode}/></div>
+    {visible.length ? <div className="stack">{groups.map((group) => { const items = visible.filter((item) => group === "PASS" ? item.state.startsWith("PASS") : item.state === group); return <div key={group}><div className="group-heading"><h2>{humanize(group)}</h2><span>{items.length}</span></div>{items.length ? <Section title={`${humanize(group)} · ${humanize(mode)}`}><div className="table-scroll"><table className="data-table"><thead><tr><th>Fixture</th><th>Market</th><th>State</th><th>Quality</th><th>Value</th><th>Reason</th><th>Time</th></tr></thead><tbody>{items.map((item) => <tr key={item.id}><td><Link href={`/matches/${item.fixtureId}?mode=${mode}`}><strong>{item.fixtureLabel}</strong><br/><span>{item.competition}</span></Link></td><td>{humanize(item.market)} · {humanize(item.outcome)}<br/><span>{item.primary ? `Primary #${item.rank}` : "Secondary"}</span></td><td><Badge value={item.state}/><br/><span>{item.robustnessTier}{item.nearTie ? " · near tie" : ""}</span></td><td>{formatQuality(item.feq,"FEQ")}<br/>{formatQuality(item.baq,"BAQ")}</td><td className="numeric">{formatEdgePp(item.edge === null ? null : item.edge*100)}<br/>EV {formatEv(item.expectedValue)}</td><td>{reasonLabel(item.reasonCodes[0] ?? null)}<br/><span>{item.policyVersion}</span></td><td className="numeric">{displayTimestamp(item.decidedAt)}</td></tr>)}</tbody></table></div></Section> : <div className="panel panel-body"><span className="scope-label">No {humanize(group).toLowerCase()} records in this view</span></div>}</div>})}</div> : <EmptyState title="No decision snapshots match this view." body={result.databaseState === "CONNECTED" ? noChampion ? "The production ledger is abstaining because no champion is promoted. No fake selections are generated." : "Adjust the mode or filters. Persisted decision history is not deleted or hidden." : result.message ?? "Decision data is unavailable."} databaseState={result.databaseState}/>}</>;
 }

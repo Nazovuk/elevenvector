@@ -7,6 +7,7 @@ import type { SystemStatus } from "@/lib/types";
 
 const navigation = [
   ["Today", "/"],
+  ["Top", "/top"],
   ["Decisions", "/decisions"],
   ["Markets", "/markets"],
   ["Cost / Quota", "/cost"],

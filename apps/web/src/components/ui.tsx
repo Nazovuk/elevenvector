@@ -2,7 +2,7 @@ import Link from "next/link";
 import type { ReactNode } from "react";
 
 import { Badge } from "@/components/badge";
-import { displayTime, formatQuality, humanize } from "@/lib/format";
+import { displayTime, formatEdgePp, formatEv, formatPercent, formatQuality, humanize, reasonLabel } from "@/lib/format";
 import type { DailyFixture, DatabaseState } from "@/lib/types";
 
 export function PageHeader({ eyebrow, title, description, actions }: { eyebrow: string; title: string; description: string; actions?: ReactNode }) {
@@ -27,7 +27,9 @@ export function Metric({ label, value, detail, tone = "default" }: { label: stri
 
 export function FixtureRow({ fixture }: { fixture: DailyFixture }) {
   const reason = fixture.reasonCodes[0] ?? (fixture.decisionState === "WATCH" ? "NO_PRODUCTION_CHAMPION" : "NO_DECISION_SNAPSHOT");
-  return <Link className="fixture-row" href={`/matches/${fixture.id}`}><time dateTime={fixture.kickoffAt}>{displayTime(fixture.kickoffAt)}</time><div className="fixture-identity"><span className="competition-label">{fixture.competition}</span><strong>{fixture.homeTeam}<i>vs</i>{fixture.awayTeam}</strong></div><div className="fixture-stage"><span>{fixture.predictionStage ? humanize(fixture.predictionStage) : "No prediction"}</span><small>{fixture.dataClass ? humanize(fixture.dataClass) : "Data class pending"}</small></div><div className="fixture-quality"><span>{formatQuality(fixture.feq, "FEQ")}</span><small>{formatQuality(fixture.baq, "BAQ")}</small></div><div className="fixture-states"><Badge value={fixture.whState} /><Badge value={fixture.decisionState} /></div><div className="fixture-reason"><span>{humanize(reason)}</span><b aria-hidden="true">↗</b></div></Link>;
+  const oneXTwo = fixture.probabilities?.ONE_X_TWO;
+  const opportunity = fixture.bestOpportunity;
+  return <Link className="fixture-row" href={`/matches/${fixture.id}`}><time dateTime={fixture.kickoffAt}>{displayTime(fixture.kickoffAt)}</time><div className="fixture-identity"><span className="competition-label">{fixture.competition}</span><strong>{fixture.homeTeam}<i>vs</i>{fixture.awayTeam}</strong></div><div className="fixture-stage"><span>{fixture.predictionStage ? `${humanize(fixture.predictionStage)} · ${humanize(fixture.probabilitySource)}` : "No production prediction"}</span><small>{oneXTwo ? `H ${formatPercent(oneXTwo.home,0)} · D ${formatPercent(oneXTwo.draw,0)} · A ${formatPercent(oneXTwo.away,0)}` : fixture.dataClass ? humanize(fixture.dataClass) : "No production champion"}</small></div><div className="fixture-quality"><span>{formatQuality(fixture.feq, "FEQ")}</span><small>{formatQuality(fixture.baq, "BAQ")}</small></div><div className="fixture-states"><Badge value={fixture.whState} /><Badge value={fixture.decisionState} /><Badge value={fixture.xiState} /><Badge value={fixture.contextState} /></div><div className="fixture-reason"><span>{opportunity ? `${formatEdgePp(opportunity.edgePp)} · EV ${formatEv(opportunity.expectedValue)}` : reasonLabel(reason)}</span><b aria-hidden="true">↗</b></div></Link>;
 }
 
 export function QualityBar({ label, value, kind }: { label: string; value: number | null; kind: "FEQ" | "BAQ" }) {
