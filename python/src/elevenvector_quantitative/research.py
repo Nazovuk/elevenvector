@@ -578,10 +578,12 @@ class ResearchDatasetBuilder:
         cutoff_policy: ResearchCutoffPolicy = ResearchCutoffPolicy(),
         *,
         persist_feature_snapshots: bool = True,
+        reuse_cached_snapshots: bool = True,
     ) -> None:
         self.connection = connection
         self.cutoff_policy = cutoff_policy
         self.persist_feature_snapshots = persist_feature_snapshots
+        self.reuse_cached_snapshots = reuse_cached_snapshots
         self.feature_engine = FeatureEngine(connection)
 
     def build(
@@ -694,7 +696,11 @@ class ResearchDatasetBuilder:
     def _build_sample(self, row: dict[str, Any]) -> ResearchSample:
         kickoff = row["kickoff_at"].astimezone(UTC)
         prediction_cutoff = self.cutoff_policy.cutoff(kickoff)
-        snapshot = self._cached_snapshot(row["fixture_id"], prediction_cutoff)
+        snapshot = (
+            self._cached_snapshot(row["fixture_id"], prediction_cutoff)
+            if self.reuse_cached_snapshots
+            else None
+        )
         if snapshot is None:
             snapshot = self.feature_engine.build_snapshot(
                 fixture_id=row["fixture_id"],

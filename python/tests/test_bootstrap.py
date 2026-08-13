@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
@@ -12,6 +12,13 @@ from elevenvector_quantitative.bootstrap import (
     build_bootstrap_plan,
     parse_args,
     persist_highlightly_fixture,
+)
+from elevenvector_quantitative.targeted_history import (
+    CandidateFixture,
+    SimulationFixture,
+    minimum_additional_prior_matches,
+    select_targeted_candidates,
+    simulate_basic_eligibility,
 )
 
 
@@ -146,3 +153,100 @@ def test_odds_api_io_aliases_are_exact_and_competition_scoped() -> None:
         provider_name="Reims FC",
         provider_league_name="France - Ligue 2",
     )
+
+
+def test_targeted_history_minimum_team_history_is_explicit() -> None:
+    cutoff = datetime(2026, 8, 14, tzinfo=UTC)
+    assert minimum_additional_prior_matches([], cutoff) == 3
+    assert minimum_additional_prior_matches([cutoff - timedelta(days=7)], cutoff) == 2
+    assert (
+        minimum_additional_prior_matches(
+            [cutoff - timedelta(days=21), cutoff - timedelta(days=14), cutoff - timedelta(days=7)],
+            cutoff,
+        )
+        == 0
+    )
+
+
+def _candidate(index: int, home: str, away: str) -> CandidateFixture:
+    kickoff = datetime(2025, 1, index + 1, 15, tzinfo=UTC)
+    return CandidateFixture(
+        str(index),
+        "Ligue 2",
+        home,
+        away,
+        kickoff,
+        kickoff + timedelta(hours=8),
+        {"id": str(index)},
+        datetime(2026, 8, 13, tzinfo=UTC),
+    )
+
+
+def test_targeted_selection_deduplicates_and_is_incremental() -> None:
+    candidates = (
+        _candidate(1, "A", "B"),
+        _candidate(2, "A", "B"),
+        _candidate(3, "A", "B"),
+        _candidate(4, "A", "B"),
+        _candidate(4, "A", "B"),
+    )
+    selected = select_targeted_candidates(
+        existing=(),
+        candidates=candidates,
+        upcoming_team_keys=frozenset({"A", "B"}),
+        threshold=1,
+    )
+    assert len({item.provider_fixture_id for item in selected}) == len(selected)
+    result = simulate_basic_eligibility(
+        [
+            SimulationFixture(
+                item.provider_fixture_id,
+                item.competition,
+                item.home_team_key,
+                item.away_team_key,
+                item.kickoff,
+                item.model_available_at,
+            )
+            for item in selected
+        ],
+        frozenset({"A", "B"}),
+    )
+    assert result.eligible_count == 1
+    assert result.covered_upcoming_team_keys == frozenset({"A", "B"})
+    assert (
+        select_targeted_candidates(
+            existing=tuple(
+                SimulationFixture(
+                    item.provider_fixture_id,
+                    item.competition,
+                    item.home_team_key,
+                    item.away_team_key,
+                    item.kickoff,
+                    item.model_available_at,
+                )
+                for item in selected
+            ),
+            candidates=(_candidate(5, "A", "B"),),
+            upcoming_team_keys=frozenset({"A", "B"}),
+            threshold=1,
+        )
+        == ()
+    )
+
+
+def test_targeted_simulation_blocks_target_future_and_simultaneous_leakage() -> None:
+    kickoff = datetime(2025, 2, 1, 15, tzinfo=UTC)
+    fixtures = [
+        SimulationFixture(
+            str(index),
+            "Ligue 2",
+            "A",
+            "B",
+            kickoff,
+            kickoff + timedelta(hours=8),
+        )
+        for index in range(4)
+    ]
+    result = simulate_basic_eligibility(fixtures, frozenset({"A", "B"}))
+    assert result.eligible_count == 0
+    assert result.covered_upcoming_team_keys == frozenset()
