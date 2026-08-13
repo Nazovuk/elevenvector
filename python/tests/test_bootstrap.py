@@ -6,7 +6,9 @@ import pytest
 
 from elevenvector_quantitative.bootstrap import (
     BOOTSTRAP_POLICY_VERSION,
+    TARGETS,
     BootstrapMode,
+    _exact_odds_api_io_alias,
     build_bootstrap_plan,
     parse_args,
     persist_highlightly_fixture,
@@ -35,7 +37,8 @@ def test_bootstrap_plan_reports_provider_units_reserve_and_cache_reuse() -> None
             ("highlightly", "current_fixture_dates"): 2,
             ("odds_api_io", "william_hill_event_discovery"): 1,
         },
-        completed_history_skips=4,
+        canonical_completed_before=116,
+        rich_history_before=18,
     )
     operations = {(item.provider, item.operation): item for item in plan.operations}
     current = operations[("highlightly", "current_fixture_dates")]
@@ -44,12 +47,13 @@ def test_bootstrap_plan_reports_provider_units_reserve_and_cache_reuse() -> None
     assert current.estimated_units == 8
     assert current.cached_units == 2
     assert current.planned_live_units == 6
-    assert history.estimated_units == 30
-    assert history.cumulative_planned_live_units == 38
-    assert history.projected_allowance_after == 62
-    assert history.reserve_after == 22
+    assert history.estimated_units == 6
+    assert history.cumulative_planned_live_units == 17
+    assert history.projected_allowance_after == 83
+    assert history.reserve_after == 43
     assert odds_discovery.planned_live_units == 0
-    assert plan.completed_history_skips == 4
+    assert plan.canonical_completed_before == 116
+    assert plan.rich_history_before == 18
     assert all(item.monetary_cost_gbp == "0.00" for item in plan.operations)
 
 
@@ -81,7 +85,7 @@ def test_unobservable_provider_quota_is_honest_but_hard_allowance_is_enforced() 
     final_highlightly = [item for item in plan.operations if item.provider == "highlightly"][-1]
     assert final_highlightly.known_remaining is None
     assert final_highlightly.reserve_after is None
-    assert final_highlightly.projected_allowance_after == 60
+    assert final_highlightly.projected_allowance_after == 27
     assert final_highlightly.allowed is True
 
 
@@ -105,4 +109,40 @@ def test_bootstrap_rejects_unapproved_or_identity_mismatched_competitions() -> N
             {"id": 2, "league": {"id": "68013", "name": "Wrong name", "season": 2026}},
         )
         is None
+    )
+
+
+def test_bootstrap_competition_universe_is_exactly_governed() -> None:
+    assert [
+        (target.canonical_name, target.association_code, target.tier, target.highlightly_league_id)
+        for target in TARGETS
+    ] == [
+        ("Championship", "GB-ENG", 2, "34824"),
+        ("2. Bundesliga", "DE", 2, "68013"),
+        ("Ligue 2", "FR", 2, "53546"),
+        ("K League 1", "KR", 1, "249276"),
+        ("Eliteserien", "NO", 1, "88437"),
+    ]
+
+
+def test_odds_api_io_aliases_are_exact_and_competition_scoped() -> None:
+    assert _exact_odds_api_io_alias(
+        canonical_name="Reims",
+        provider_name="Stade Reims",
+        provider_league_name="France - Ligue 2",
+    )
+    assert _exact_odds_api_io_alias(
+        canonical_name="Pau FC",
+        provider_name="Pau FC",
+        provider_league_name="France - Ligue 2",
+    )
+    assert not _exact_odds_api_io_alias(
+        canonical_name="Reims",
+        provider_name="Stade Reims",
+        provider_league_name="England - Championship",
+    )
+    assert not _exact_odds_api_io_alias(
+        canonical_name="Reims",
+        provider_name="Reims FC",
+        provider_league_name="France - Ligue 2",
     )

@@ -30,6 +30,7 @@ from .acquisition import (
 )
 from .adapters import HighlightlyAdapter, OddsApiIoAdapter
 from .config import load_local_environment
+from .context import ContextEngine
 from .db_safety import DatabaseEnvironment, require_safe_migration
 from .decision import (
     CostStatus,
@@ -40,11 +41,12 @@ from .decision import (
     ProviderCostSummary,
     RunMode,
 )
+from .features import FeatureEngine, PredictionStage
 from .identity import IdentityResolutionState, ProviderEntityType
 from .ingestion import (
-    HistoricalIngestionCoordinator,
     HistoricalIngestionService,
-    HistoricalProviderPayload,
+    IngestionDomain,
+    completed_fixture_acquisition_domains,
 )
 from .market import (
     CanonicalFixtureIdentity,
@@ -64,12 +66,17 @@ from .market import (
 from .persistence import PostgresAcquisitionStore, ProviderMappingWrite, write_provider_mapping
 from .research import ResearchDatasetBuilder, ResearchStatus
 
-BOOTSTRAP_POLICY_VERSION = "hosted-bootstrap-v1.0.0-free-only"
-IDENTITY_MAPPING_VERSION = "hosted-bootstrap-identity-v1.0.0"
+BOOTSTRAP_POLICY_VERSION = "hosted-bootstrap-v1.1.0-free-only"
+IDENTITY_MAPPING_VERSION = "hosted-bootstrap-identity-v1.1.0"
 NEON_STORAGE_BUDGET_BYTES = 500_000_000
 HISTORY_SAMPLE_THRESHOLD = 120
-MAX_HISTORY_FIXTURES = 10
+HISTORY_RESULT_TARGET = 140
+RICH_HISTORY_TARGET = 20
 MAX_ODDS_BATCHES = 3
+SCHEDULE_REFRESH_HOURS = 6
+ESTIMATED_RESULT_BYTES = 12_000
+ESTIMATED_RICH_FIXTURE_BYTES = 180_000
+ESTIMATED_UPCOMING_FIXTURE_BYTES = 8_000
 
 
 @dataclass(frozen=True)
@@ -82,13 +89,45 @@ class CompetitionTarget:
 
 
 TARGETS = (
-    CompetitionTarget("Championship", "GB-ENG", 2, "34824"),
+    CompetitionTarget("Championship", "GB-ENG", 2, "34824", 0),
     CompetitionTarget("2. Bundesliga", "DE", 2, "68013", 100),
     CompetitionTarget("Ligue 2", "FR", 2, "53546", 100),
-    CompetitionTarget("K League 1", "KR", 1, "249276"),
+    CompetitionTarget("K League 1", "KR", 1, "249276", 0),
+    CompetitionTarget("Eliteserien", "NO", 1, "88437", 100),
 )
 TARGET_BY_LEAGUE = {target.highlightly_league_id: target for target in TARGETS}
 HISTORY_TARGETS = tuple(target for target in TARGETS if target.history_offset is not None)
+
+# Exact, empirically observed provider aliases. These are deliberately scoped by
+# provider competition; anything not enumerated remains unresolved.
+ODDS_API_IO_COMPETITION_ALIASES = {
+    "Championship": "England - Championship",
+    "2. Bundesliga": "Germany - 2. Bundesliga",
+    "Ligue 2": "France - Ligue 2",
+}
+ODDS_API_IO_TEAM_ALIASES = {
+    ("England - Championship", "Wolverhampton Wanderers"): "Wolves",
+    ("England - Championship", "Blackburn Rovers"): "Blackburn",
+    ("England - Championship", "Cardiff City"): "Cardiff",
+    ("England - Championship", "Wrexham AFC"): "Wrexham",
+    ("Germany - 2. Bundesliga", "1 FC Kaiserslautern"): "FC Kaiserslautern",
+    ("France - Ligue 2", "AS Saint-Etienne"): "Saint-Étienne",
+    ("France - Ligue 2", "Clermont Foot 63"): "Clermont Foot",
+    ("France - Ligue 2", "Dijon FCO"): "Dijon",
+    ("France - Ligue 2", "Grenoble Foot"): "Grenoble",
+    ("France - Ligue 2", "FC Metz"): "Metz",
+    ("France - Ligue 2", "EA Guingamp"): "Guingamp",
+    ("France - Ligue 2", "US Boulogne"): "Boulogne",
+    ("France - Ligue 2", "Stade Lavallois MFC"): "Laval",
+    ("France - Ligue 2", "FC Nantes"): "Nantes",
+    ("France - Ligue 2", "Nancy-Lorraine"): "Nancy",
+    ("France - Ligue 2", "Red Star FC"): "RED Star FC 93",
+    ("France - Ligue 2", "Sochaux-Montbeliard"): "Sochaux",
+    ("France - Ligue 2", "Stade Reims"): "Reims",
+    ("France - Ligue 2", "USL Dunkerque"): "Dunkerque",
+    ("France - Ligue 2", "FC Annecy"): "Annecy",
+    ("France - Ligue 2", "Rodez Aveyron Football"): "Rodez",
+}
 
 
 class BootstrapMode(StrEnum):
@@ -105,6 +144,7 @@ class PlannedOperation:
     allowance_units: int
     reserve: int
     known_remaining: int | None
+    used_units_before: int
     cumulative_planned_live_units: int
     monetary_cost_gbp: str = "0.00"
 
@@ -120,7 +160,7 @@ class PlannedOperation:
 
     @property
     def projected_allowance_after(self) -> int:
-        return self.allowance_units - self.cumulative_planned_live_units
+        return self.allowance_units - self.used_units_before - self.cumulative_planned_live_units
 
     @property
     def allowed(self) -> bool:
@@ -141,7 +181,10 @@ class BootstrapPlan:
     target_competitions: tuple[str, ...]
     operations: tuple[PlannedOperation, ...]
     expected_canonical_records: dict[str, int]
-    completed_history_skips: int
+    canonical_completed_before: int
+    rich_history_before: int
+    schedule_fresh_skips: int
+    expected_db_growth_bytes: int
     expected_monetary_cost_gbp: str = "0.00"
     automatic_paid_operations: str = "BLOCKED"
 
@@ -172,7 +215,10 @@ class BootstrapPlan:
             "target_competitions": list(self.target_competitions),
             "operations": operations,
             "expected_canonical_records": self.expected_canonical_records,
-            "completed_history_skips": self.completed_history_skips,
+            "canonical_completed_before": self.canonical_completed_before,
+            "rich_history_before": self.rich_history_before,
+            "schedule_fresh_skips": self.schedule_fresh_skips,
+            "expected_db_growth_bytes": self.expected_db_growth_bytes,
             "expected_monetary_cost_gbp": self.expected_monetary_cost_gbp,
             "automatic_paid_operations": self.automatic_paid_operations,
             "allowed": self.allowed,
@@ -185,7 +231,10 @@ def build_bootstrap_plan(
     window_days: int,
     known_remaining: dict[str, int | None] | None = None,
     cached_units: dict[tuple[str, str], int] | None = None,
-    completed_history_skips: int = 0,
+    canonical_completed_before: int = 0,
+    rich_history_before: int = 0,
+    schedule_fresh_skips: int = 0,
+    used_units: dict[str, int] | None = None,
     mode: BootstrapMode = BootstrapMode.DRY_RUN,
 ) -> BootstrapPlan:
     if not 1 <= window_days <= 7:
@@ -197,11 +246,20 @@ def build_bootstrap_plan(
         **(known_remaining or {}),
     }
     cached = cached_units or {}
-    historical = max(0, MAX_HISTORY_FIXTURES - completed_history_skips)
+    used = {"highlightly": 0, "odds_api_io": 0, "the_odds_api": 0, **(used_units or {})}
+    historical = max(0, HISTORY_RESULT_TARGET - canonical_completed_before)
+    rich = max(0, RICH_HISTORY_TARGET - rich_history_before)
+    schedule_requests = max(0, window_days + 1 - schedule_fresh_skips)
     specs = (
-        ("highlightly", "current_fixture_dates", window_days + 1, 100, 20),
-        ("highlightly", "historical_fixture_discovery", len(HISTORY_TARGETS), 100, 20),
-        ("highlightly", "historical_domains", MAX_HISTORY_FIXTURES * 3, 100, 20),
+        ("highlightly", "current_fixture_dates", schedule_requests, 100, 20),
+        (
+            "highlightly",
+            "historical_fixture_discovery",
+            len(HISTORY_TARGETS) if historical or rich else 0,
+            100,
+            20,
+        ),
+        ("highlightly", "historical_domains", rich * 3, 100, 20),
         ("odds_api_io", "william_hill_event_discovery", 1, 500, 100),
         ("odds_api_io", "william_hill_moneyline_batches", MAX_ODDS_BATCHES, 500, 100),
         ("the_odds_api", "selective_binary_markets", 0, 500, 250),
@@ -220,6 +278,7 @@ def build_bootstrap_plan(
                 allowance,
                 reserve,
                 remaining.get(provider),
+                used[provider],
                 cumulative[provider],
             )
         )
@@ -234,10 +293,16 @@ def build_bootstrap_plan(
         {
             "upcoming_fixtures_estimate": 40,
             "completed_history_max_new": historical,
-            "historical_domain_rows_estimate": historical * 4,
+            "rich_history_max_new": rich,
+            "historical_domain_rows_estimate": rich * 4,
             "william_hill_1x2_max_fixtures": MAX_ODDS_BATCHES * 10,
         },
-        completed_history_skips,
+        canonical_completed_before,
+        rich_history_before,
+        schedule_fresh_skips,
+        historical * ESTIMATED_RESULT_BYTES
+        + rich * ESTIMATED_RICH_FIXTURE_BYTES
+        + 40 * ESTIMATED_UPCOMING_FIXTURE_BYTES,
     )
 
 
@@ -448,6 +513,16 @@ def persist_highlightly_fixture(
             "AUTO_PROVISIONAL",
         }:
             return None
+        kickoff = _aware_datetime(match.get("date"))
+        status = _fixture_status(match)
+        connection.execute(
+            """UPDATE fixtures SET
+                   kickoff_at = CASE WHEN fixture_status = 'COMPLETED' THEN kickoff_at ELSE %s END,
+                   fixture_status = CASE WHEN fixture_status = 'COMPLETED' THEN fixture_status ELSE %s END,
+                   round_label = COALESCE(%s, round_label), updated_at = CURRENT_TIMESTAMP
+               WHERE id = %s""",
+            (kickoff, status, match.get("round"), existing[0]),
+        )
         return existing[0]
     _, season_id = _ensure_competition(connection, target, str(league.get("season")))
     home, away = match.get("homeTeam"), match.get("awayTeam")
@@ -499,6 +574,23 @@ def _name_from_event(event: dict[str, Any], side: str) -> str | None:
     return None
 
 
+def _league_name_from_event(event: dict[str, Any]) -> str | None:
+    league = event.get("league")
+    if isinstance(league, dict) and isinstance(league.get("name"), str):
+        return league["name"].strip() or None
+    return None
+
+
+def _exact_odds_api_io_alias(
+    *, canonical_name: str, provider_name: str | None, provider_league_name: str
+) -> bool:
+    if provider_name == canonical_name:
+        return True
+    if provider_name is None:
+        return False
+    return ODDS_API_IO_TEAM_ALIASES.get((provider_league_name, provider_name)) == canonical_name
+
+
 class BootstrapExecutor:
     def __init__(self, connection: psycopg.Connection[Any], environment: dict[str, str]) -> None:
         self.connection = connection
@@ -538,6 +630,7 @@ class BootstrapExecutor:
             raise RuntimeError("bootstrap plan failed the free-only preflight")
         current = self._current_fixtures(plan.report_date, plan.window_days)
         historical = self._historical_fixtures()
+        local = self._generate_local_snapshots(plan.report_date, plan.window_days)
         markets = self._markets(current, plan.report_date, plan.window_days)
         self.connection.execute(
             "DELETE FROM provider_response_cache WHERE retention_state = 'LOCAL_EPHEMERAL' "
@@ -549,7 +642,8 @@ class BootstrapExecutor:
             "mode": BootstrapMode.LIVE.value,
             "policy_version": BOOTSTRAP_POLICY_VERSION,
             "current_fixtures_persisted": len(current),
-            "historical_fixtures_ingested": historical,
+            "historical": historical,
+            "local_snapshots": local,
             "market_snapshots_persisted": markets,
             "research_progress": research,
             "provider_usage": self._safe_usage_report(),
@@ -559,8 +653,12 @@ class BootstrapExecutor:
 
     def _current_fixtures(self, start: date, window_days: int) -> set[UUID]:
         fixtures: set[UUID] = set()
+        history_service = HistoricalIngestionService(self.connection)
+        fresh_dates = self._fresh_schedule_dates()
         for offset in range(window_days + 1):
             day = start + timedelta(days=offset)
+            if day.isoformat() in fresh_dates:
+                continue
             result = self.highlightly.matches(
                 limit=100, date=day.isoformat(), mode=AcquisitionMode.FREE_ONLY
             )
@@ -568,13 +666,52 @@ class BootstrapExecutor:
                 continue
             for match in _rows(result.payload):
                 fixture_id = persist_highlightly_fixture(self.connection, match)
-                if fixture_id is not None:
+                if fixture_id is not None and _fixture_status(match) == "COMPLETED":
+                    history_service.ingest_completed_result(
+                        fixture_id=fixture_id,
+                        provider="highlightly",
+                        match=match,
+                        observed_at=result.observed_at,
+                    )
+                elif fixture_id is not None:
                     fixtures.add(fixture_id)
+        rows = self.connection.execute(
+            """SELECT fixture.id FROM fixtures AS fixture
+               JOIN competition_seasons AS season ON season.id = fixture.competition_season_id
+               JOIN competitions AS competition ON competition.id = season.competition_id
+               WHERE competition.canonical_name = ANY(%s)
+                 AND fixture.kickoff_at >= %s::date
+                 AND fixture.kickoff_at < (%s::date + %s * INTERVAL '1 day')
+                 AND fixture.fixture_status IN ('SCHEDULED', 'POSTPONED')""",
+            (list(target.canonical_name for target in TARGETS), start, start, window_days + 1),
+        ).fetchall()
+        fixtures.update(row[0] for row in rows)
         return fixtures
 
-    def _historical_fixtures(self) -> int:
+    def _fresh_schedule_dates(self) -> set[str]:
+        rows = self.connection.execute(
+            """SELECT request_metadata->'query'->>'date'
+               FROM provider_requests
+               WHERE provider = 'highlightly' AND operation = 'matches'
+                 AND result_state = 'SUCCEEDED'
+                 AND requested_at >= CURRENT_TIMESTAMP - %s * INTERVAL '1 hour'
+                 AND request_metadata->'query' ? 'date'""",
+            (SCHEDULE_REFRESH_HOURS,),
+        ).fetchall()
+        return {str(row[0]) for row in rows if row[0]}
+
+    def _historical_fixtures(self) -> dict[str, int]:
+        result_before, rich_before = _history_counts(self.connection)
+        result_gap = max(0, HISTORY_RESULT_TARGET - result_before)
+        rich_gap = max(0, RICH_HISTORY_TARGET - rich_before)
+        if not result_gap and not rich_gap:
+            return {
+                "result_fixtures_added": 0,
+                "rich_fixtures_added": 0,
+                "discovery_requests_needed": 0,
+                "complete_skips": result_before,
+            }
         candidates: list[tuple[UUID, dict[str, Any]]] = []
-        per_target = MAX_HISTORY_FIXTURES // len(HISTORY_TARGETS)
         for target in HISTORY_TARGETS:
             result = self.highlightly.matches(
                 limit=100,
@@ -589,53 +726,147 @@ class BootstrapExecutor:
                 (match for match in _rows(result.payload) if _fixture_status(match) == "COMPLETED"),
                 key=lambda item: _aware_datetime(item.get("date")),
                 reverse=True,
-            )[:per_target]
+            )
             for match in matches:
                 fixture_id = persist_highlightly_fixture(self.connection, match)
                 if fixture_id is not None:
                     candidates.append((fixture_id, match))
 
+        upcoming_teams = {
+            row[0]
+            for row in self.connection.execute(
+                """SELECT DISTINCT unnest(ARRAY[home_team_id, away_team_id])
+                   FROM fixtures WHERE fixture_status IN ('SCHEDULED','POSTPONED')
+                     AND kickoff_at >= CURRENT_TIMESTAMP"""
+            ).fetchall()
+        }
+        team_rows = self.connection.execute(
+            """SELECT provider_entity_id, team_id FROM provider_entity_mappings
+               WHERE provider = 'highlightly' AND entity_type = 'TEAM' AND valid_to IS NULL"""
+        ).fetchall()
+        upcoming_provider_teams = {
+            str(provider_id) for provider_id, team_id in team_rows if team_id in upcoming_teams
+        }
+
+        def priority(candidate: tuple[UUID, dict[str, Any]]) -> tuple[int, datetime]:
+            match = candidate[1]
+            teams = {_provider_id(match.get("homeTeam")), _provider_id(match.get("awayTeam"))}
+            return (int(bool(teams & upcoming_provider_teams)), _aware_datetime(match.get("date")))
+
+        candidates.sort(key=priority, reverse=True)
         service = HistoricalIngestionService(self.connection)
-        coordinator = HistoricalIngestionCoordinator(service)
-        ingested = 0
-        for fixture_id, match in candidates[:MAX_HISTORY_FIXTURES]:
-            provider_fixture_id = _provider_id(match)
-
-            def acquire(domains: tuple[object, ...]) -> HistoricalProviderPayload:
-                del domains
-                stats = self.highlightly.statistics(
-                    provider_fixture_id, mode=AcquisitionMode.FREE_ONLY
-                )
-                lineups = self.highlightly.lineups(
-                    provider_fixture_id, mode=AcquisitionMode.FREE_ONLY
-                )
-                box = self.highlightly.box_score(
-                    provider_fixture_id, mode=AcquisitionMode.FREE_ONLY
-                )
-                if not all(_success(item) for item in (stats, lineups, box)):
-                    raise RuntimeError("historical provider domains did not complete safely")
-                return HistoricalProviderPayload(
-                    match=match,
-                    statistics=stats.payload,
-                    lineups=lineups.payload if isinstance(lineups.payload, dict) else {},
-                    box_score=box.payload,
-                )
-
-            if coordinator.acquire_and_ingest_if_needed(
+        result_added = 0
+        observed_at = datetime.now(UTC)
+        for fixture_id, match in candidates:
+            if result_added >= result_gap:
+                break
+            if service.ingest_completed_result(
                 fixture_id=fixture_id,
                 provider="highlightly",
-                observed_at=datetime.now(UTC),
-                acquire=acquire,
+                match=match,
+                observed_at=observed_at,
             ):
-                ingested += 1
-        return ingested
+                result_added += 1
+
+        rich_added = 0
+        for fixture_id, match in candidates:
+            if rich_added >= rich_gap:
+                break
+            missing = set(
+                completed_fixture_acquisition_domains(
+                    self.connection, fixture_id=fixture_id, provider="highlightly"
+                )
+            )
+            required = {
+                IngestionDomain.TEAM_STATS,
+                IngestionDomain.LINEUP,
+                IngestionDomain.PLAYER_BOX,
+            }
+            if not required <= missing:
+                continue
+            provider_fixture_id = _provider_id(match)
+            stats = self.highlightly.statistics(provider_fixture_id, mode=AcquisitionMode.FREE_ONLY)
+            lineups = self.highlightly.lineups(provider_fixture_id, mode=AcquisitionMode.FREE_ONLY)
+            box = self.highlightly.box_score(provider_fixture_id, mode=AcquisitionMode.FREE_ONLY)
+            if not all(_success(item) for item in (stats, lineups, box)):
+                continue
+            service.ingest_completed_fixture(
+                fixture_id=fixture_id,
+                provider="highlightly",
+                match=match,
+                statistics_payload=stats.payload,
+                lineups_payload=lineups.payload if isinstance(lineups.payload, dict) else {},
+                box_score_payload=box.payload,
+                observed_at=observed_at,
+            )
+            rich_added += 1
+        return {
+            "result_fixtures_added": result_added,
+            "rich_fixtures_added": rich_added,
+            "discovery_requests_needed": len(HISTORY_TARGETS),
+            "complete_skips": max(0, len(candidates) - result_added),
+        }
+
+    def _generate_local_snapshots(self, start: date, window_days: int) -> dict[str, object]:
+        now = datetime.now(UTC)
+        rows = self.connection.execute(
+            """SELECT id FROM fixtures
+               WHERE fixture_status IN ('SCHEDULED','POSTPONED')
+                 AND kickoff_at > %s AND kickoff_at < (%s::date + %s * INTERVAL '1 day')
+               ORDER BY kickoff_at, id""",
+            (now, start, window_days + 1),
+        ).fetchall()
+        feature_engine = FeatureEngine(self.connection)
+        context_engine = ContextEngine(self.connection)
+        data_classes: dict[str, int] = {}
+        failures: dict[str, int] = {}
+        features = contexts = 0
+        for (fixture_id,) in rows:
+            try:
+                snapshot = feature_engine.persist(
+                    feature_engine.build_snapshot(
+                        fixture_id=fixture_id,
+                        prediction_timestamp=now,
+                        prediction_stage=PredictionStage.EARLY,
+                    )
+                )
+                features += 1
+                data_classes[snapshot.data_class.value] = (
+                    data_classes.get(snapshot.data_class.value, 0) + 1
+                )
+                context_engine.persist(
+                    context_engine.build_snapshot(
+                        fixture_id=fixture_id,
+                        prediction_timestamp=now,
+                        prediction_stage=PredictionStage.EARLY,
+                        m4_snapshot=snapshot,
+                    )
+                )
+                contexts += 1
+            except (ValueError, psycopg.Error) as error:
+                reason = type(error).__name__
+                failures[reason] = failures.get(reason, 0) + 1
+        return {
+            "fixtures_considered": len(rows),
+            "feature_snapshots_generated": features,
+            "context_snapshots_generated": contexts,
+            "data_classes": data_classes,
+            "failures": failures,
+            "provider_calls": 0,
+        }
 
     def _markets(self, fixture_ids: set[UUID], start: date, window_days: int) -> int:
         if not fixture_ids:
             return 0
         discovery = self.odds_api_io.william_hill_events(
-            from_date=start.isoformat(),
-            to_date=(start + timedelta(days=window_days)).isoformat(),
+            from_date=datetime.combine(start, datetime.min.time(), tzinfo=UTC)
+            .isoformat()
+            .replace("+00:00", "Z"),
+            to_date=datetime.combine(
+                start + timedelta(days=window_days), datetime.max.time(), tzinfo=UTC
+            )
+            .isoformat()
+            .replace("+00:00", "Z"),
             mode=AcquisitionMode.FREE_ONLY,
         )
         if not _success(discovery):
@@ -643,7 +874,8 @@ class BootstrapExecutor:
         events = _rows(discovery.payload)
         fixtures = self.connection.execute(
             """SELECT fixture.id, competition.id, fixture.home_team_id, fixture.away_team_id,
-                      home.canonical_name, away.canonical_name, fixture.kickoff_at
+                      home.canonical_name, away.canonical_name, fixture.kickoff_at,
+                      competition.canonical_name
                FROM fixtures AS fixture
                JOIN competition_seasons season ON season.id = fixture.competition_season_id
                JOIN competitions competition ON competition.id = season.competition_id
@@ -654,12 +886,23 @@ class BootstrapExecutor:
         ).fetchall()
         contexts: list[ReconciledMarketContext] = []
         for fixture in fixtures:
-            fixture_identity = CanonicalFixtureIdentity(*fixture)
+            fixture_identity = CanonicalFixtureIdentity(*fixture[:7])
+            expected_league = ODDS_API_IO_COMPETITION_ALIASES.get(fixture[7])
+            if expected_league is None:
+                continue
             for event in events:
                 home, away = _name_from_event(event, "home"), _name_from_event(event, "away")
-                if (
-                    home != fixture_identity.home_team_name
-                    or away != fixture_identity.away_team_name
+                provider_league = _league_name_from_event(event)
+                if provider_league != expected_league:
+                    continue
+                if not _exact_odds_api_io_alias(
+                    canonical_name=fixture_identity.home_team_name,
+                    provider_name=home,
+                    provider_league_name=provider_league,
+                ) or not _exact_odds_api_io_alias(
+                    canonical_name=fixture_identity.away_team_name,
+                    provider_name=away,
+                    provider_league_name=provider_league,
                 ):
                     continue
                 try:
@@ -680,7 +923,10 @@ class BootstrapExecutor:
                     state=IdentityResolutionState.VERIFIED,
                     evidence={
                         "source": BOOTSTRAP_POLICY_VERSION,
-                        "identity": "EXACT_NAMES_ORIENTATION_KICKOFF",
+                        "identity": "EXACT_VERSIONED_ALIASES_ORIENTATION_KICKOFF",
+                        "provider_competition_name": provider_league,
+                        "provider_home_team_name": home,
+                        "provider_away_team_name": away,
                     },
                 )
                 mapping = VerifiedFixtureMapping(
@@ -695,8 +941,8 @@ class BootstrapExecutor:
                     fixture_identity.competition_id,
                     fixture_identity.home_team_id,
                     fixture_identity.away_team_id,
-                    home,
-                    away,
+                    fixture_identity.home_team_name,
+                    fixture_identity.away_team_name,
                     event_kickoff,
                 )
                 contexts.append(reconcile_provider_event(fixture_identity, mapping, event_identity))
@@ -999,22 +1245,70 @@ def hosted_database_status(connection: psycopg.Connection[Any]) -> dict[str, obj
     }
 
 
-def _completed_history_skips(connection: psycopg.Connection[Any]) -> int:
-    return int(
+def _history_counts(connection: psycopg.Connection[Any]) -> tuple[int, int]:
+    completed = int(
         connection.execute(
-            """SELECT count(*) FROM (
-                   SELECT state.fixture_id
-                   FROM fixture_ingestion_states AS state
-                   JOIN provider_entity_mappings mapping ON mapping.fixture_id = state.fixture_id
-                   WHERE state.provider = 'highlightly'
-                     AND state.state IN ('COMPLETE', 'PARTIAL', 'UNAVAILABLE', 'NOT_REQUIRED')
-                     AND mapping.provider = 'highlightly' AND mapping.entity_type = 'FIXTURE'
-                     AND mapping.valid_to IS NULL
-                   GROUP BY state.fixture_id
-                   HAVING count(DISTINCT state.domain) = 4
-               ) AS terminal_fixtures"""
+            "SELECT count(DISTINCT fixture_id) FROM fixture_current_results "
+            "WHERE result_finality = 'FINAL'"
         ).fetchone()[0]
     )
+    rich = int(
+        connection.execute(
+            """SELECT count(*) FROM (
+                   SELECT fixture_id FROM fixture_ingestion_states
+                   WHERE provider = 'highlightly'
+                     AND domain IN ('TEAM_STATS','LINEUP','PLAYER_BOX')
+                     AND state IN ('COMPLETE','PARTIAL','UNAVAILABLE','NOT_REQUIRED')
+                   GROUP BY fixture_id HAVING count(DISTINCT domain) = 3
+               ) AS terminal_rich"""
+        ).fetchone()[0]
+    )
+    return completed, rich
+
+
+def _usage_today(connection: psycopg.Connection[Any]) -> dict[str, int]:
+    rows = connection.execute(
+        """SELECT provider, COALESCE(sum(actual_units), 0)::int FROM usage_ledger
+           WHERE occurred_at >= date_trunc('day', CURRENT_TIMESTAMP)
+           GROUP BY provider"""
+    ).fetchall()
+    usage = {"highlightly": 0, "odds_api_io": 0, "the_odds_api": 0}
+    usage.update({str(provider).lower(): int(units) for provider, units in rows})
+    return usage
+
+
+def _fresh_schedule_count(
+    connection: psycopg.Connection[Any], *, report_date: date, window_days: int
+) -> int:
+    dates = {
+        str(row[0])
+        for row in connection.execute(
+            """SELECT DISTINCT request_metadata->'query'->>'date'
+               FROM provider_requests
+               WHERE provider = 'highlightly' AND operation = 'matches'
+                 AND result_state = 'SUCCEEDED'
+                 AND requested_at >= CURRENT_TIMESTAMP - %s * INTERVAL '1 hour'
+                 AND request_metadata->'query' ? 'date'""",
+            (SCHEDULE_REFRESH_HOURS,),
+        ).fetchall()
+        if row[0]
+    }
+    expected = {
+        (report_date + timedelta(days=offset)).isoformat() for offset in range(window_days + 1)
+    }
+    return len(dates & expected)
+
+
+def _valid_cache_units(connection: psycopg.Connection[Any]) -> dict[tuple[str, str], int]:
+    rows = connection.execute(
+        """SELECT provider, operation, count(*)::int FROM provider_response_cache
+           WHERE expires_at > CURRENT_TIMESTAMP GROUP BY provider, operation"""
+    ).fetchall()
+    translated: dict[tuple[str, str], int] = {}
+    for provider, operation, count in rows:
+        key = (str(provider), str(operation))
+        translated[key] = int(count)
+    return translated
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1035,7 +1329,9 @@ def main(argv: list[str] | None = None) -> int:
     environment = load_local_environment()
     database_url = environment.get(args.database_url_env) or environment.get("DATABASE_URL")
     connection: psycopg.Connection[Any] | None = None
-    skips = 0
+    completed = rich = fresh_schedule = 0
+    used_units: dict[str, int] = {}
+    cached_units: dict[tuple[str, str], int] = {}
     if database_url:
         try:
             require_safe_migration(
@@ -1044,7 +1340,12 @@ def main(argv: list[str] | None = None) -> int:
                 allow_production_migration=args.environment == DatabaseEnvironment.PRODUCTION,
             )
             connection = psycopg.connect(database_url, autocommit=True)
-            skips = _completed_history_skips(connection)
+            completed, rich = _history_counts(connection)
+            fresh_schedule = _fresh_schedule_count(
+                connection, report_date=args.date, window_days=args.window_days
+            )
+            used_units = _usage_today(connection)
+            cached_units = _valid_cache_units(connection)
         except (psycopg.Error, ValueError):
             print(
                 json.dumps(
@@ -1065,7 +1366,18 @@ def main(argv: list[str] | None = None) -> int:
     plan = build_bootstrap_plan(
         report_date=args.date,
         window_days=args.window_days,
-        completed_history_skips=min(skips, MAX_HISTORY_FIXTURES),
+        canonical_completed_before=completed,
+        rich_history_before=rich,
+        schedule_fresh_skips=fresh_schedule,
+        used_units=used_units,
+        cached_units={
+            ("odds_api_io", "william_hill_event_discovery"): cached_units.get(
+                ("odds_api_io", "william_hill_event_discovery"), 0
+            ),
+            ("odds_api_io", "william_hill_moneyline_batches"): cached_units.get(
+                ("odds_api_io", "william_hill_moneyline"), 0
+            ),
+        },
         mode=BootstrapMode.LIVE if args.live else BootstrapMode.DRY_RUN,
     )
     preflight = plan.safe_dict()

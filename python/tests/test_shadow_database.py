@@ -17,7 +17,13 @@ from elevenvector_quantitative.features import (
 )
 from elevenvector_quantitative.goal_model import GoalModelVariant
 from elevenvector_quantitative.registry import ArtifactStatus, ModelArtifact, RegistryService
-from elevenvector_quantitative.shadow import ShadowService, StageSchedulePolicy, plan_fixture
+from elevenvector_quantitative.shadow import (
+    CaptureOutcome,
+    ShadowService,
+    ShadowStatus,
+    StageSchedulePolicy,
+    plan_fixture,
+)
 
 pytestmark = pytest.mark.database
 
@@ -106,6 +112,10 @@ def test_m13_selects_shadow_eligible_artifact_and_persists_raw_challenger(
     created = ShadowService(connection).capture_plan(plan, now=now, code_commit="m13-1-test")
     connection.commit()
     assert len(created) == 1
+    assert all(
+        item.fixture_id != fixture or item.stage is not PredictionStage.EARLY
+        for item in ShadowService(connection).due_fixtures(now)
+    )
     assert connection.execute(
         """SELECT observation.registry_role, prediction.calibration_state,
                   observation.prospective_valid, prediction.prediction_timestamp
@@ -158,11 +168,29 @@ def test_m13_run_persistence_and_outcome_join_are_append_only(
         cache_hits=0,
         failures=0,
         monetary_cost_gbp=0,
-        items=plans,
+        outcomes=(
+            CaptureOutcome(
+                plans[0],
+                ShadowStatus.SKIPPED,
+                "ARTIFACT_DATA_CLASS_INCOMPATIBLE",
+                "HISTORICAL_EVIDENCE",
+                diagnostics={"feature_data_class": "MODEL_DEGRADED"},
+            ),
+        ),
     )
     assert connection.execute(
         "SELECT id FROM prospective_scheduler_runs WHERE id = %s", (run_id,)
     ).fetchone()
+    assert connection.execute(
+        """SELECT state, reason, funnel_step, diagnostics->>'feature_data_class'
+           FROM prospective_scheduler_run_items WHERE run_id = %s""",
+        (run_id,),
+    ).fetchone() == (
+        "SKIPPED",
+        "ARTIFACT_DATA_CLASS_INCOMPATIBLE",
+        "HISTORICAL_EVIDENCE",
+        "MODEL_DEGRADED",
+    )
     model_id = uuid4()
     feature_id = uuid4()
     prediction_id = uuid4()

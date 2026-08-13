@@ -159,6 +159,18 @@ def test_m3_historical_ingestion_is_idempotent_and_corrections_keep_lineage(
     coordinator = HistoricalIngestionCoordinator(service)
     acquisition_calls: list[object] = []
 
+    assert service.ingest_completed_result(
+        fixture_id=fixture_id,
+        provider=provider,
+        match=payload["match"],
+        observed_at=observed_at,
+    )
+    connection.commit()
+    assert connection.execute(
+        "SELECT domain, state FROM fixture_ingestion_states WHERE fixture_id = %s",
+        (fixture_id,),
+    ).fetchall() == [("RESULT", "COMPLETE")]
+
     def acquire(_domains: object) -> HistoricalProviderPayload:
         acquisition_calls.append(_domains)
         return HistoricalProviderPayload(

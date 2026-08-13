@@ -457,6 +457,52 @@ class HistoricalIngestionService:
     def __init__(self, connection: psycopg.Connection[Any]) -> None:
         self.connection = connection
 
+    def ingest_completed_result(
+        self,
+        *,
+        fixture_id: UUID,
+        provider: str,
+        match: dict[str, Any],
+        observed_at: datetime,
+    ) -> bool:
+        """Persist the highest-value completed-fixture domain without faking rich absence.
+
+        Result discovery payloads already contain the official final score.  Persisting
+        that evidence must not mark statistics, lineup or player-box domains unavailable;
+        those domains remain absent and therefore explicitly eligible for later selective
+        enrichment.
+        """
+
+        observed_at = _require_aware(observed_at)
+        result = normalize_highlightly_result(match)
+        if result.state is not FixtureState.COMPLETED:
+            raise ValueError("historical ingestion requires a completed provider fixture")
+        if result.home_score is None or result.away_score is None:
+            raise ValueError("completed provider fixture has no final score")
+        with self.connection.transaction():
+            self._require_fixture_mapping(fixture_id, provider, result.provider_fixture_id)
+            existed = self.connection.execute(
+                "SELECT 1 FROM fixture_results WHERE fixture_id = %s AND provider = %s "
+                "AND result_finality = 'FINAL' LIMIT 1",
+                (fixture_id, provider),
+            ).fetchone()
+            self.connection.execute(
+                "UPDATE fixtures SET fixture_status = 'COMPLETED', updated_at = CURRENT_TIMESTAMP "
+                "WHERE id = %s",
+                (fixture_id,),
+            )
+            self._persist_result(fixture_id, provider, result, observed_at)
+            self._write_state(
+                fixture_id,
+                provider,
+                result.provider_fixture_id,
+                IngestionDomain.RESULT,
+                IngestionState.COMPLETE,
+                {"finality": "FINAL", "acquisition_scope": "RESULT_ONLY"},
+                observed_at,
+            )
+        return existed is None
+
     def ingest_completed_fixture(
         self,
         *,

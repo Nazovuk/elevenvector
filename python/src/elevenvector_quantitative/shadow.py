@@ -143,6 +143,16 @@ class StagePlan:
     reason: str
 
 
+@dataclass(frozen=True)
+class CaptureOutcome:
+    plan: StagePlan
+    status: ShadowStatus
+    reason: str
+    funnel_step: str
+    snapshot_ids: tuple[UUID, ...] = ()
+    diagnostics: dict[str, Any] | None = None
+
+
 def _aware(value: datetime) -> datetime:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("timestamp must be timezone-aware")
@@ -479,7 +489,13 @@ class ShadowService:
                            WHERE xi.fixture_id = fixture.id
                              AND xi.confirmation_state = 'CONFIRMED'
                              AND xi.evidence_observed_at <= %s
-                       ) AS confirmed_xi_evidence
+                       ) AS confirmed_xi_evidence,
+                       ARRAY(
+                           SELECT observation.stage
+                           FROM prospective_observations AS observation
+                           WHERE observation.fixture_id = fixture.id
+                             AND observation.prospective_valid
+                       ) AS captured_stages
                 FROM fixtures AS fixture
                 WHERE fixture_status IN ('SCHEDULED', 'POSTPONED') AND kickoff_at > %s
                 ORDER BY kickoff_at, id
@@ -496,11 +512,152 @@ class ShadowService:
                 policy=policy,
                 confirmed_xi_evidence=bool(row["confirmed_xi_evidence"]),
             ):
-                if plan.status is ShadowStatus.DUE:
+                if (
+                    plan.status is ShadowStatus.DUE
+                    and plan.stage.value not in row["captured_stages"]
+                ):
                     result.append(plan)
         return tuple(result)
 
     def capture_plan(
+        self,
+        plan: StagePlan,
+        *,
+        now: datetime | None = None,
+        code_commit: str | None = None,
+    ) -> tuple[UUID, ...]:
+        outcome = self.capture_plan_with_diagnostics(plan, now=now, code_commit=code_commit)
+        if outcome.status is ShadowStatus.FAILED or outcome.reason == "STAGE_WINDOW_CLOSED":
+            raise ValueError(outcome.reason)
+        return outcome.snapshot_ids
+
+    def capture_plan_with_diagnostics(
+        self,
+        plan: StagePlan,
+        *,
+        now: datetime | None = None,
+        code_commit: str | None = None,
+    ) -> CaptureOutcome:
+        """Capture or return the exact terminal funnel reason without hiding evidence gaps."""
+
+        capture_at = _aware(now or datetime.now(UTC))
+        if plan.status is not ShadowStatus.DUE:
+            return CaptureOutcome(
+                plan, ShadowStatus.SKIPPED, plan.reason, "SCHEDULER_WINDOW", diagnostics={}
+            )
+        if capture_at >= plan.safety_cutoff or capture_at >= plan.kickoff:
+            return CaptureOutcome(
+                plan,
+                ShadowStatus.SKIPPED,
+                "STAGE_WINDOW_CLOSED",
+                "PROSPECTIVE_SAFETY",
+                diagnostics={"capture_at": capture_at.isoformat()},
+            )
+        try:
+            snapshots = self._capture_plan_snapshots(plan, now=capture_at, code_commit=code_commit)
+        except (ValueError, psycopg.Error) as error:
+            message = str(error)
+            scope_reason, scope_detail = self._artifact_scope_diagnostic(plan, capture_at)
+            reason = scope_reason or "PREDICTION_CAPTURE_FAILED"
+            return CaptureOutcome(
+                plan,
+                (ShadowStatus.SKIPPED if scope_reason is not None else ShadowStatus.FAILED),
+                reason,
+                ("ARTIFACT_COMPATIBILITY" if scope_reason is not None else "PREDICTION"),
+                diagnostics={"detail": message, **scope_detail},
+            )
+        if snapshots:
+            return CaptureOutcome(
+                plan,
+                ShadowStatus.CAPTURED,
+                "PROSPECTIVE_OBSERVATION_CAPTURED",
+                "PROSPECTIVE_OBSERVATION",
+                snapshots,
+                {"prediction_count": len(snapshots)},
+            )
+        row = self.connection.execute(
+            """SELECT data_class, missingness_metadata, feq_inputs
+               FROM feature_snapshots
+               WHERE fixture_id = %s AND prediction_timestamp = %s AND prediction_stage = %s
+               ORDER BY created_at DESC LIMIT 1""",
+            (plan.fixture_id, capture_at, plan.stage.value),
+        ).fetchone()
+        data_class = str(row[0]) if row else None
+        artifact_classes = [
+            str(item[0])
+            for item in self.connection.execute(
+                """SELECT DISTINCT data_class FROM model_artifacts
+                   WHERE prediction_stage = %s
+                     AND status IN ('SHADOW_ELIGIBLE','PRODUCTION_ELIGIBLE')
+                   ORDER BY data_class""",
+                (plan.stage.value,),
+            ).fetchall()
+        ]
+        diagnostics = {
+            "feature_data_class": data_class,
+            "artifact_data_classes": artifact_classes,
+            "missingness": row[1] if row else {},
+            "feq": row[2] if row else {},
+        }
+        reason = (
+            "ARTIFACT_DATA_CLASS_INCOMPATIBLE"
+            if artifact_classes and data_class not in artifact_classes
+            else "NO_COMPATIBLE_SHADOW_ARTIFACT"
+        )
+        funnel = (
+            "HISTORICAL_EVIDENCE" if data_class == "MODEL_DEGRADED" else "ARTIFACT_COMPATIBILITY"
+        )
+        return CaptureOutcome(plan, ShadowStatus.SKIPPED, reason, funnel, diagnostics=diagnostics)
+
+    def _artifact_scope_diagnostic(
+        self, plan: StagePlan, capture_at: datetime
+    ) -> tuple[str | None, dict[str, Any]]:
+        row = self.connection.execute(
+            """SELECT season.competition_id, fixture.home_team_id, fixture.away_team_id,
+                      feature.data_class
+               FROM fixtures AS fixture
+               JOIN competition_seasons AS season ON season.id = fixture.competition_season_id
+               LEFT JOIN feature_snapshots AS feature
+                 ON feature.fixture_id = fixture.id
+                AND feature.prediction_timestamp = %s AND feature.prediction_stage = %s
+               WHERE fixture.id = %s
+               ORDER BY feature.created_at DESC LIMIT 1""",
+            (capture_at, plan.stage.value, plan.fixture_id),
+        ).fetchone()
+        if row is None or row[3] is None:
+            return None, {}
+        artifacts = self.connection.execute(
+            """SELECT id, fitted_parameters FROM model_artifacts
+               WHERE prediction_stage = %s AND data_class = %s
+                 AND status IN ('SHADOW_ELIGIBLE','PRODUCTION_ELIGIBLE')
+               ORDER BY created_at, id""",
+            (plan.stage.value, row[3]),
+        ).fetchall()
+        for artifact_id, fitted in artifacts:
+            intercepts = set((fitted or {}).get("competition_intercepts", {}))
+            advantages = set((fitted or {}).get("home_advantages", {}))
+            attacks = set((fitted or {}).get("attack", {}))
+            defences = set((fitted or {}).get("defence", {}))
+            competition_ok = str(row[0]) in intercepts & advantages
+            home_ok = str(row[1]) in attacks & defences
+            away_ok = str(row[2]) in attacks & defences
+            detail = {
+                "artifact_id": str(artifact_id),
+                "competition_in_scope": competition_ok,
+                "home_team_in_scope": home_ok,
+                "away_team_in_scope": away_ok,
+            }
+            if not competition_ok:
+                return "ARTIFACT_COMPETITION_UNSEEN", detail
+            if not home_ok and not away_ok:
+                return "ARTIFACT_BOTH_TEAMS_UNSEEN", detail
+            if not home_ok:
+                return "ARTIFACT_HOME_TEAM_UNSEEN", detail
+            if not away_ok:
+                return "ARTIFACT_AWAY_TEAM_UNSEEN", detail
+        return None, {}
+
+    def _capture_plan_snapshots(
         self,
         plan: StagePlan,
         *,
@@ -657,6 +814,7 @@ class ShadowService:
         warnings: Sequence[str] = (),
         error_detail: str | None = None,
         items: Sequence[StagePlan] = (),
+        outcomes: Sequence[CaptureOutcome] = (),
     ) -> UUID:
         started_at, ended_at, scheduled_at = map(_aware, (started_at, ended_at, scheduled_at))
         content = {
@@ -710,11 +868,27 @@ class ShadowService:
                     _hash(content),
                 ),
             )
-            for item in items:
+            persisted_items = (
+                tuple(outcomes)
+                if outcomes
+                else tuple(
+                    CaptureOutcome(
+                        item,
+                        item.status,
+                        item.reason,
+                        "SCHEDULER_WINDOW",
+                        diagnostics={},
+                    )
+                    for item in items
+                )
+            )
+            for outcome in persisted_items:
+                item = outcome.plan
                 self.connection.execute(
                     """INSERT INTO prospective_scheduler_run_items
-                    (run_id, fixture_id, stage, kickoff_at, due_at, safety_cutoff, state, reason)
-                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    (run_id, fixture_id, stage, kickoff_at, due_at, safety_cutoff, state, reason,
+                     funnel_step, diagnostics, prediction_count)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
                     (
                         run_id,
                         item.fixture_id,
@@ -722,8 +896,11 @@ class ShadowService:
                         item.kickoff,
                         item.due_at,
                         item.safety_cutoff,
-                        item.status.value,
-                        item.reason,
+                        outcome.status.value,
+                        outcome.reason,
+                        outcome.funnel_step,
+                        Jsonb(outcome.diagnostics or {}),
+                        len(outcome.snapshot_ids),
                     ),
                 )
         return run_id
@@ -993,11 +1170,15 @@ def main(argv: list[str] | None = None) -> int:
         started = datetime.now(UTC)
         created = 0
         warnings: list[str] = []
+        outcomes: list[CaptureOutcome] = []
         for item in due:
             try:
-                captured = service.capture_plan(item, now=started)
+                outcome = service.capture_plan_with_diagnostics(item, now=started)
                 connection.commit()
-                created += len(captured)
+                outcomes.append(outcome)
+                created += len(outcome.snapshot_ids)
+                if outcome.status in {ShadowStatus.FAILED, ShadowStatus.BLOCKED}:
+                    warnings.append(f"{item.fixture_id}:{item.stage.value}:{outcome.reason}")
             except (ValueError, psycopg.Error) as error:
                 connection.rollback()
                 warnings.append(f"{item.fixture_id}:{item.stage.value}:{error}")
@@ -1010,15 +1191,17 @@ def main(argv: list[str] | None = None) -> int:
             status="COMPLETED" if due else "NO_STAGE_DUE",
             policy=policy,
             fixtures_considered=len(due),
-            fixtures_eligible=len(due),
+            fixtures_eligible=sum(outcome.status is ShadowStatus.CAPTURED for outcome in outcomes),
             snapshots_created=created,
-            snapshots_skipped=max(0, len(due) - created),
+            snapshots_skipped=sum(
+                outcome.status is not ShadowStatus.CAPTURED for outcome in outcomes
+            ),
             acquisition_requests=0,
             cache_hits=0,
             failures=len(warnings),
             monetary_cost_gbp=0.0,
             warnings=warnings,
-            items=due,
+            outcomes=outcomes,
         )
         print(
             json.dumps(

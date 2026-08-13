@@ -22,6 +22,7 @@ from .acquisition import (
 )
 
 WILLIAM_HILL_KEY = "williamhill"
+ODDS_API_IO_WILLIAM_HILL_NAME = "William Hill"
 
 
 class ProviderConfigurationError(RuntimeError):
@@ -48,7 +49,10 @@ class OddsApiIoAdapter:
         to_date: str | None = None,
         mode: AcquisitionMode = AcquisitionMode.OFFLINE,
     ) -> AcquisitionResult:
-        query: dict[str, str] = {"sport": "football", "bookmaker": "William Hill"}
+        query: dict[str, str] = {
+            "sport": "football",
+            "bookmaker": ODDS_API_IO_WILLIAM_HILL_NAME,
+        }
         if league_id:
             query["leagueId"] = league_id
         if from_date:
@@ -73,8 +77,7 @@ class OddsApiIoAdapter:
                 "/odds/multi",
                 {
                     "eventIds": ",".join(event_ids),
-                    "bookmakers": WILLIAM_HILL_KEY,
-                    "markets": "ML",
+                    "bookmakers": ODDS_API_IO_WILLIAM_HILL_NAME,
                 },
                 mode,
             )

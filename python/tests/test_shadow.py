@@ -10,6 +10,7 @@ from elevenvector_quantitative.shadow import (
     ProspectiveOutcome,
     ProspectivePrediction,
     ProspectiveValidity,
+    ShadowService,
     ShadowStatus,
     calibration_summary,
     cost_preflight,
@@ -64,6 +65,19 @@ def test_confirmed_xi_requires_real_evidence() -> None:
         for item in plan_fixture(FIXTURE, kickoff, NOW, confirmed_xi_evidence=True)
     )
     assert present[PredictionStage.CONFIRMED_XI].status is ShadowStatus.DUE
+
+
+def test_non_due_capture_exposes_structured_scheduler_reason_without_database_use() -> None:
+    plan = next(
+        item
+        for item in plan_fixture(FIXTURE, NOW + timedelta(days=5), NOW)
+        if item.stage is PredictionStage.EARLY
+    )
+    outcome = ShadowService(object()).capture_plan_with_diagnostics(plan, now=NOW)
+    assert outcome.status is ShadowStatus.SKIPPED
+    assert outcome.reason == "STAGE_WINDOW_NOT_OPEN"
+    assert outcome.funnel_step == "SCHEDULER_WINDOW"
+    assert outcome.snapshot_ids == ()
 
 
 def test_post_kickoff_and_future_evidence_are_retained_as_invalid_reasons() -> None:

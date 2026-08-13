@@ -186,6 +186,18 @@ def _validate_odds(value: object) -> float:
     return result
 
 
+def _provider_decimal_odds(value: object) -> float | None:
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError:
+            return None
+    try:
+        return _validate_odds(value)
+    except MarketError:
+        return None
+
+
 def _market_line(market: Market) -> float | None:
     return 2.5 if market is Market.TOTAL_GOALS_2_5 else None
 
@@ -823,6 +835,20 @@ def normalize_odds_api_io_moneyline(
                 outcomes_payload = wh_payload["ML"]
                 if isinstance(outcomes_payload, dict):
                     updated_at = _parse_timestamp(outcomes_payload.get("updatedAt")) or updated_at
+            elif isinstance(wh_payload, list):
+                market_payload = next(
+                    (
+                        item
+                        for item in wh_payload
+                        if isinstance(item, dict)
+                        and str(item.get("name") or item.get("market") or item.get("key")) == "ML"
+                    ),
+                    None,
+                )
+                if market_payload is not None:
+                    market_key = "ML"
+                    outcomes_payload = market_payload.get("odds", market_payload.get("outcomes"))
+                    updated_at = _parse_timestamp(market_payload.get("updatedAt")) or updated_at
     if bookmaker_id is None:
         evidence = _market_evidence(
             context,
@@ -843,6 +869,13 @@ def normalize_odds_api_io_moneyline(
         )
         return NormalizationResult((evidence,), ())
     prices: dict[Outcome, object] = {}
+    if (
+        isinstance(outcomes_payload, list)
+        and len(outcomes_payload) == 1
+        and isinstance(outcomes_payload[0], dict)
+        and any(key in outcomes_payload[0] for key in ("home", "draw", "away"))
+    ):
+        outcomes_payload = outcomes_payload[0]
     if isinstance(outcomes_payload, list):
         name_map = {
             context.fixture.home_team_name: Outcome.HOME,
@@ -851,7 +884,9 @@ def normalize_odds_api_io_moneyline(
         }
         for item in outcomes_payload:
             if isinstance(item, dict) and item.get("name") in name_map:
-                prices[name_map[str(item["name"])]] = item.get("price")
+                price = _provider_decimal_odds(item.get("price"))
+                if price is not None:
+                    prices[name_map[str(item["name"])]] = price
     elif isinstance(outcomes_payload, dict):
         for key, outcome in (
             ("home", Outcome.HOME),
@@ -861,8 +896,9 @@ def normalize_odds_api_io_moneyline(
             value = outcomes_payload.get(key)
             if isinstance(value, dict):
                 value = value.get("price") or value.get("odds")
-            if value is not None:
-                prices[outcome] = value
+            price = _provider_decimal_odds(value)
+            if price is not None:
+                prices[outcome] = price
     evidence = _market_evidence(
         context,
         Market.MATCH_RESULT_1X2,

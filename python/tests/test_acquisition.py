@@ -228,6 +228,18 @@ def test_quota_parsing_and_reserve_guard_preserve_unknown_honestly() -> None:
     assert transport.calls == []
 
 
+def test_local_hard_allowance_decrements_when_provider_quota_headers_are_unknown() -> None:
+    transport = FakeTransport([success_response({"ok": True})])
+    client = service(
+        transport,
+        quota_states={"the_odds_api": QuotaState(remaining=2)},
+        quota_policies={"the_odds_api": QuotaPolicy("the_odds_api", reserve_units=1)},
+    )
+    assert client.acquire(request(market="h2h")).status is AcquisitionStatus.SUCCESS_DATA
+    assert client.acquire(request(market="btts")).status is AcquisitionStatus.QUOTA_BLOCKED
+    assert len(transport.calls) == 1
+
+
 def test_request_records_and_usage_reconcile_without_secrets() -> None:
     transport = FakeTransport(
         [success_response({"ok": True}, {"x-requests-used": "1", "x-requests-remaining": "499"})]
@@ -251,6 +263,8 @@ def test_adapters_preserve_frozen_provider_payloads_and_william_hill_identity() 
     assert response.payload == fixture("odds_api_io_moneyline.json")
     assert "/odds/multi" in oio_transport.calls[0].url
     assert "apiKey=safe-oio-key" in oio_transport.calls[0].url
+    assert "bookmakers=William+Hill" in oio_transport.calls[0].url
+    assert "markets=" not in oio_transport.calls[0].url
     assert "x-api-key" not in {key.casefold() for key in oio_transport.calls[0].headers}
     highlighted = HighlightlyAdapter(
         service(FakeTransport([success_response(fixture("highlightly_matches.json"))])),
@@ -268,6 +282,16 @@ def test_adapters_preserve_frozen_provider_payloads_and_william_hill_identity() 
         for outcome in market["outcomes"]
     )
     assert william_hill_markets([{"id": "no-wh", "bookmakers": []}]) == []
+
+    discovery_transport = FakeTransport([success_response([])])
+    OddsApiIoAdapter(service(discovery_transport), "safe-oio-key").william_hill_events(
+        from_date="2026-08-13T00:00:00Z",
+        to_date="2026-08-20T23:59:59Z",
+        mode=AcquisitionMode.FREE_ONLY,
+    )
+    discovery_url = discovery_transport.calls[0].url
+    assert "bookmaker=William+Hill" in discovery_url
+    assert "from=2026-08-13T00%3A00%3A00Z" in discovery_url
 
 
 def test_adapters_do_not_network_in_offline_mode_and_credentials_stay_out_of_url_logs() -> None:

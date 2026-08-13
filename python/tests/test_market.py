@@ -217,6 +217,36 @@ def test_odds_api_io_frozen_william_hill_ml_normalizes_exact_1x2() -> None:
     assert math.fsum(snapshot.fair_probabilities.values()) == pytest.approx(1.0)  # type: ignore[union-attr]
 
 
+def test_odds_api_io_current_multi_event_shape_normalizes_exact_1x2() -> None:
+    ctx = context(SourceProvider.ODDS_API_IO)
+    payload = {
+        "data": [
+            {
+                "id": ctx.mapping.provider_event_id,
+                "bookmakers": {
+                    "William Hill": [
+                        {
+                            "name": "ML",
+                            "updatedAt": "2026-08-11T10:00:00Z",
+                            "odds": [{"home": "2.10", "draw": "3.20", "away": "3.70"}],
+                        }
+                    ]
+                },
+            }
+        ]
+    }
+    result = normalize_odds_api_io_moneyline(
+        acquisition_result(SourceProvider.ODDS_API_IO, payload), ctx
+    )
+    assert {quote.outcome: quote.decimal_odds for quote in result.quotes} == {
+        Outcome.HOME: 2.1,
+        Outcome.DRAW: 3.2,
+        Outcome.AWAY: 3.7,
+    }
+    assert {quote.provider_bookmaker_id for quote in result.quotes} == {"William Hill"}
+    assert result.evidence[0].state is WilliamHillEvidenceState.CONFIRMED
+
+
 def test_normalizer_rejects_acquisition_payload_from_wrong_provider() -> None:
     ctx = context(SourceProvider.ODDS_API_IO)
     wrong = acquisition_result(

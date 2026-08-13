@@ -260,6 +260,19 @@ export interface SystemStatus {
   latestQuoteAt: string | null;
   providerRequestCount: number;
   providerUsageUnits: number;
+  coverage: {
+    competitions: number;
+    teams: number;
+    fixtures: number;
+    upcomingFixtures: number;
+    completedFixtures: number;
+    featureSnapshots: number;
+    featureFixtures: number;
+    shadowPredictions: number;
+    williamHillEvidence: number;
+    schedulerRuns: number;
+    latestAcquisitionAt: string | null;
+  };
   storage: {
     bytes: number;
     budgetBytes: number;
@@ -328,6 +341,11 @@ export interface ProspectivePerformance {
     overBrier: number | null;
   };
   stages: ProspectiveStageCoverage[];
+  skipReasons: {
+    funnelStep: string;
+    reason: string;
+    count: number;
+  }[];
   models: {
     artifact: string;
     role: string;

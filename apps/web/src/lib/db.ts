@@ -484,7 +484,7 @@ interface ProspectiveAggregateRow extends QueryResultRow {
 }
 
 export const getProspectivePerformance = cache(async function getProspectivePerformance(): Promise<DataEnvelope<ProspectivePerformance>> {
-  const [aggregate, stages, models, recent, cost] = await Promise.all([
+  const [aggregate, stages, skipReasons, models, recent, cost] = await Promise.all([
     query<ProspectiveAggregateRow>(
       `WITH latest_eval AS (
          SELECT DISTINCT ON (prospective_observation_id) *
@@ -518,9 +518,18 @@ export const getProspectivePerformance = cache(async function getProspectivePerf
          (SELECT count(*) FROM prospective_observations o WHERE o.stage = stages.stage AND o.prospective_valid)::text AS valid,
          (SELECT count(*) FROM prospective_evaluations e JOIN prospective_observations o ON o.id = e.prospective_observation_id WHERE o.stage = stages.stage)::text AS evaluated,
          (SELECT count(*) FROM prospective_scheduler_run_items i WHERE i.stage = stages.stage AND i.state = 'SKIPPED')::text AS skipped,
-         (SELECT count(*) FROM prospective_scheduler_run_items i WHERE i.stage = stages.stage AND i.reason LIKE '%EVIDENCE%')::text AS missing_evidence,
+         (SELECT count(*) FROM prospective_scheduler_run_items i WHERE i.stage = stages.stage AND i.funnel_step = 'HISTORICAL_EVIDENCE')::text AS missing_evidence,
          (SELECT count(*) FROM prospective_scheduler_run_items i WHERE i.stage = stages.stage AND i.state = 'BLOCKED')::text AS quota_blocked
        FROM stages ORDER BY array_position(ARRAY['EARLY','PRE_XI','CONFIRMED_XI','FINAL_PRE_KICKOFF'], stages.stage)`,
+    ),
+    query<{ funnel_step: string; reason: string; count: string }>(
+      `WITH latest_run AS (
+         SELECT id FROM prospective_scheduler_runs ORDER BY started_at DESC, id DESC LIMIT 1
+       )
+       SELECT i.funnel_step, i.reason, count(*)::text AS count
+       FROM prospective_scheduler_run_items i JOIN latest_run r ON r.id = i.run_id
+       WHERE i.state IN ('SKIPPED','BLOCKED','FAILED')
+       GROUP BY i.funnel_step, i.reason ORDER BY count(*) DESC, i.funnel_step, i.reason`,
     ),
     query<{ artifact: string; role: string; matched_samples: string; log_loss: number | null; brier: number | null; rps: number | null; data_class: string; status: string }>(
       `WITH latest_eval AS (
@@ -575,6 +584,7 @@ export const getProspectivePerformance = cache(async function getProspectivePerf
       bttsLogLoss: numberOrNull(row?.btts_log_loss), bttsBrier: numberOrNull(row?.btts_brier), overLogLoss: numberOrNull(row?.over_log_loss), overBrier: numberOrNull(row?.over_brier),
     },
     stages: stages.data.map((item) => ({ stage: item.stage, observations: Number(item.observations), valid: Number(item.valid), evaluated: Number(item.evaluated), skipped: Number(item.skipped), missingEvidence: Number(item.missing_evidence), quotaBlocked: Number(item.quota_blocked) })),
+    skipReasons: skipReasons.data.map((item) => ({ funnelStep: item.funnel_step, reason: item.reason, count: Number(item.count) })),
     models: models.data.map((item) => ({ artifact: item.artifact, role: item.role, matchedSamples: Number(item.matched_samples), logLoss: numberOrNull(item.log_loss), brier: numberOrNull(item.brier), rps: numberOrNull(item.rps), dataClass: item.data_class, status: item.status })),
     recent: recent.data.map((item) => ({ fixtureId: item.fixture_id, fixtureLabel: item.fixture_label, stage: item.stage, artifact: item.artifact, evaluatedAt: iso(item.evaluated_at), valid: item.valid })),
     cost: cost.data.map((item) => ({ provider: item.provider, stage: item.stage, requests: Number(item.requests), units: Number(item.units), cacheHits: Number(item.cache_hits), blocked: Number(item.blocked), monetaryCostGbp: Number(item.monetary_cost_gbp ?? 0) })),
@@ -1059,7 +1069,7 @@ export const getChampionStatus = cache(async function getChampionStatus(): Promi
 });
 
 export const getSystemStatus = cache(async function getSystemStatus(): Promise<SystemStatus> {
-  const [migration, fixture, historical, quote, providerUsage, storage, largestTables, champion, m10, m11, prospective, shadowRegistry] = await Promise.all([
+  const [migration, fixture, historical, quote, providerUsage, coverage, scheduler, storage, largestTables, champion, m10, m11, prospective, shadowRegistry] = await Promise.all([
     query<{ version: string }>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"),
     query<{ latest: Date | null }>("SELECT max(updated_at) AS latest FROM fixtures"),
     query<{ latest: Date | null }>(
@@ -1072,6 +1082,31 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
     query<{ request_count: string; usage_units: string }>(
       `SELECT (SELECT count(*)::text FROM provider_requests) AS request_count,
               (SELECT COALESCE(sum(actual_units), 0)::text FROM usage_ledger) AS usage_units`,
+    ),
+    query<{
+      competitions: string; teams: string; fixtures: string; upcoming: string;
+      completed: string; feature_snapshots: string; feature_fixtures: string;
+      shadow_predictions: string; wh_evidence: string; scheduler_runs: string;
+      latest_acquisition_at: Date | null;
+    }>(
+      `SELECT
+         (SELECT count(*)::text FROM competitions) AS competitions,
+         (SELECT count(*)::text FROM teams) AS teams,
+         (SELECT count(*)::text FROM fixtures) AS fixtures,
+         (SELECT count(*)::text FROM fixtures WHERE fixture_status IN ('SCHEDULED','POSTPONED') AND kickoff_at >= CURRENT_TIMESTAMP) AS upcoming,
+         (SELECT count(*)::text FROM fixtures WHERE fixture_status = 'COMPLETED') AS completed,
+         (SELECT count(*)::text FROM feature_snapshots) AS feature_snapshots,
+         (SELECT count(DISTINCT fixture_id)::text FROM feature_snapshots) AS feature_fixtures,
+         (SELECT count(*)::text FROM prediction_snapshots WHERE registry_role = 'CHALLENGER') AS shadow_predictions,
+         (SELECT count(*)::text FROM william_hill_evidence_observations) AS wh_evidence,
+         (SELECT count(*)::text FROM prospective_scheduler_runs) AS scheduler_runs,
+         (SELECT max(completed_at) FROM provider_requests) AS latest_acquisition_at`,
+    ),
+    query<{ last_run_at: Date | null; next_expected_run: Date | null }>(
+      `SELECT max(started_at) AS last_run_at,
+              CASE WHEN max(started_at) IS NULL THEN NULL
+                   ELSE max(started_at) + INTERVAL '1 day' END AS next_expected_run
+       FROM prospective_scheduler_runs`,
     ),
     query<{ bytes: string; measured_at: Date }>(
       "SELECT pg_database_size(current_database())::text AS bytes, CURRENT_TIMESTAMP AS measured_at",
@@ -1128,7 +1163,7 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
        FROM model_artifacts`,
     ),
   ]);
-  const databaseState = [migration, fixture, historical, quote, providerUsage, storage, largestTables, champion, m10, m11, prospective, shadowRegistry].find(
+  const databaseState = [migration, fixture, historical, quote, providerUsage, coverage, scheduler, storage, largestTables, champion, m10, m11, prospective, shadowRegistry].find(
     (item) => item.databaseState !== "CONNECTED",
   )?.databaseState ?? "CONNECTED";
   const storageBytes = Number(storage.data[0]?.bytes ?? 0);
@@ -1142,6 +1177,19 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
     latestQuoteAt: quote.data[0]?.latest ? iso(quote.data[0].latest) : null,
     providerRequestCount: Number(providerUsage.data[0]?.request_count ?? 0),
     providerUsageUnits: Number(providerUsage.data[0]?.usage_units ?? 0),
+    coverage: {
+      competitions: Number(coverage.data[0]?.competitions ?? 0),
+      teams: Number(coverage.data[0]?.teams ?? 0),
+      fixtures: Number(coverage.data[0]?.fixtures ?? 0),
+      upcomingFixtures: Number(coverage.data[0]?.upcoming ?? 0),
+      completedFixtures: Number(coverage.data[0]?.completed ?? 0),
+      featureSnapshots: Number(coverage.data[0]?.feature_snapshots ?? 0),
+      featureFixtures: Number(coverage.data[0]?.feature_fixtures ?? 0),
+      shadowPredictions: Number(coverage.data[0]?.shadow_predictions ?? 0),
+      williamHillEvidence: Number(coverage.data[0]?.wh_evidence ?? 0),
+      schedulerRuns: Number(coverage.data[0]?.scheduler_runs ?? 0),
+      latestAcquisitionAt: coverage.data[0]?.latest_acquisition_at ? iso(coverage.data[0].latest_acquisition_at) : null,
+    },
     storage: {
       bytes: storageBytes,
       budgetBytes: 500_000_000,
@@ -1172,8 +1220,8 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
     },
     prospective: {
       schedulerStatus: prospective.data && prospective.data.observations >= 0 ? "OBSERVABLE" : "UNAVAILABLE",
-      lastRunAt: null,
-      nextExpectedRun: null,
+      lastRunAt: scheduler.data[0]?.last_run_at ? iso(scheduler.data[0].last_run_at) : null,
+      nextExpectedRun: scheduler.data[0]?.next_expected_run ? iso(scheduler.data[0].next_expected_run) : null,
       shadowArtifactCount: Number(shadowRegistry.data[0]?.shadow_count ?? 0),
       activeShadowArtifactId: shadowRegistry.data[0]?.active_artifact_id ?? null,
       activeShadowArtifactVersion: shadowRegistry.data[0]?.active_artifact_version ?? null,

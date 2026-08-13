@@ -530,13 +530,21 @@ class AcquisitionService:
             )
         else:
             status = _status_for_http(response.status_code, payload)
-        quota_after = parse_quota(request.provider, response.headers, response.status_code)
-        self._quota_states[request.provider] = quota_after
         units = (
             request.expected_units
             if status in (AcquisitionStatus.SUCCESS_DATA, AcquisitionStatus.SUCCESS_EMPTY)
             else 0
         )
+        quota_after = parse_quota(request.provider, response.headers, response.status_code)
+        if quota_after.remaining is None and quota_before.remaining is not None:
+            quota_after = QuotaState(
+                remaining=max(0, quota_before.remaining - units),
+                used=(quota_before.used or 0) + units,
+                limit=quota_before.limit,
+                reset_at=quota_before.reset_at,
+                visibility=quota_after.visibility,
+            )
+        self._quota_states[request.provider] = quota_after
         digest = response_hash(payload) if payload is not None else None
         result = AcquisitionResult(
             request.provider,
