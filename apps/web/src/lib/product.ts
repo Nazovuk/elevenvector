@@ -26,7 +26,7 @@ export function largestDisagreement(values: IntelligenceView[]): IntelligenceVie
 export function orderedOneXTwo(values: IntelligenceView[]): IntelligenceView[] {
   const order = new Map([["HOME", 0], ["DRAW", 1], ["AWAY", 2]]);
   return values
-    .filter((value) => value.market === "ONE_X_TWO" && order.has(value.outcome))
+    .filter((value) => (value.market === "1X2" || value.market === "ONE_X_TWO") && order.has(value.outcome))
     .toSorted((left, right) => (order.get(left.outcome) ?? 9) - (order.get(right.outcome) ?? 9));
 }
 

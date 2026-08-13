@@ -66,7 +66,7 @@ export async function MatchIntelligence({ fixtureId, searchParams, embedded = fa
   const filters = { competition: one(searchParams.competition), wh: one(searchParams.wh), decision: one(searchParams.decision), prediction: one(searchParams.prediction), market: one(searchParams.market) };
   const universe = board ? fixtureUniverse(filterFixtures(board[0].data, filters), boardView(one(searchParams.view)), board[1].data) : [];
   const neighbours = neighbourFixtures(universe, fixtureId);
-  const wh = markets.find((market) => market.market === "ONE_X_TWO") ?? null;
+  const wh = markets.find((market) => market.market === "1X2" || market.market === "ONE_X_TWO") ?? null;
   const reason = latestDecision?.reasonCodes[0] ?? fixture.forecastUnavailableReason ?? "NO_DECISION_SNAPSHOT";
   const why = buildWhyModel({ prediction, competitionId: fixture.competitionId, homeTeamId: fixture.homeTeamId, awayTeamId: fixture.awayTeamId, schedule, context });
   const expectedTotal = prediction ? (prediction.lambdas.home ?? 0) + (prediction.lambdas.away ?? 0) : null;

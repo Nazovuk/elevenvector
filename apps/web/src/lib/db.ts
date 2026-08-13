@@ -249,7 +249,7 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
     LEFT JOIN market_quote_observations AS home_quote ON home_quote.id = snapshot.home_quote_id
     LEFT JOIN market_quote_observations AS draw_quote ON draw_quote.id = snapshot.draw_quote_id
     LEFT JOIN market_quote_observations AS away_quote ON away_quote.id = snapshot.away_quote_id
-    WHERE snapshot.fixture_id = fixture.id AND snapshot.market = 'ONE_X_TWO'
+    WHERE snapshot.fixture_id = fixture.id AND snapshot.market IN ('1X2', 'ONE_X_TWO')
     ORDER BY snapshot.observed_at DESC, snapshot.created_at DESC LIMIT 1
   ) AS market ON TRUE
   LEFT JOIN LATERAL (
