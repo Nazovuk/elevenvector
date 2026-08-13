@@ -145,6 +145,111 @@ def test_m13_selects_shadow_eligible_artifact_and_persists_raw_challenger(
         )
 
 
+def test_m13_7_matched_team_specific_cohort_is_append_only_and_production_isolated(
+    connection: psycopg.Connection,
+) -> None:
+    fixture, teams, kickoff = seed_shadow_fixture(connection)
+    competition = connection.execute(
+        """SELECT season.competition_id FROM fixtures AS fixture
+           JOIN competition_seasons AS season
+             ON season.id = fixture.competition_season_id
+           WHERE fixture.id = %s""",
+        (fixture,),
+    ).fetchone()[0]
+    registry = RegistryService(connection)
+
+    def artifact(variant: GoalModelVariant, suffix: str) -> ModelArtifact:
+        return registry.register_challenger(
+            ModelArtifact.create(
+                model_variant=variant,
+                training_cutoff=kickoff - timedelta(days=2),
+                training_data_fingerprint=f"m13-7-{suffix}-{fixture}",
+                feature_schema_version=FEATURE_SCHEMA_VERSION,
+                data_contract_version=DATA_CONTRACT_VERSION,
+                data_class=DataClass.MODEL_DEGRADED,
+                prediction_stage=PredictionStage.EARLY,
+                fitting_configuration={
+                    "permission": "SHADOW_ONLY",
+                    "evidence_classification": "INSUFFICIENT_EVIDENCE_FOR_PRODUCTION",
+                    "calibration_state": "UNAVAILABLE",
+                    "unseen_fixture_scope_policy": ("REJECT_INCOMPATIBLE_COMPETITION_OR_TEAM"),
+                },
+                hyperparameters={"half_life_days": 30.0, "l2_penalty": 1.0},
+                fitted_parameters={
+                    "competition_intercepts": {str(competition): 0.0},
+                    "home_advantages": {str(competition): 0.1},
+                    "attack": {str(teams[0]): 0.2, str(teams[1]): -0.2},
+                    "defence": {str(teams[0]): 0.1, str(teams[1]): -0.1},
+                    "rho": -0.04 if variant is GoalModelVariant.DIXON_COLES else 0.0,
+                },
+                source_evaluation_report_id=f"m13-7-report-{suffix}-{fixture}",
+                source_evaluation_report_hash=f"m13-7-report-{suffix}-{fixture}",
+                code_commit="m13-7-test",
+                status=ArtifactStatus.SHADOW_ELIGIBLE,
+            )
+        )
+
+    pooled = artifact(GoalModelVariant.INDEPENDENT_POISSON, "pooled")
+    team_specific = artifact(GoalModelVariant.DIXON_COLES, "team-specific")
+    connection.commit()
+    before_provider_requests = connection.execute(
+        "SELECT count(*) FROM provider_requests"
+    ).fetchone()[0]
+    before_predictions = connection.execute("SELECT count(*) FROM prediction_snapshots").fetchone()[
+        0
+    ]
+    now = kickoff - timedelta(hours=47)
+    outcomes = ShadowService(connection).capture_matched_artifact_cohort(
+        fixture_ids=(fixture,),
+        artifact_ids=(pooled.id, team_specific.id),
+        now=now,
+        code_commit="m13-7-test",
+    )
+    connection.commit()
+    assert len(outcomes) == 1
+    assert outcomes[0].status is ShadowStatus.CAPTURED
+    assert len(outcomes[0].snapshot_ids) == 2
+    assert (
+        connection.execute("SELECT count(*) FROM prediction_snapshots").fetchone()[0]
+        == before_predictions + 2
+    )
+    cohort = connection.execute(
+        """SELECT count(DISTINCT model_artifact_id), count(DISTINCT stage),
+                  count(DISTINCT data_class), count(DISTINCT prediction_cutoff),
+                  bool_and(prospective_valid)
+           FROM prospective_observations
+           WHERE prediction_snapshot_id = ANY(%s)""",
+        (list(outcomes[0].snapshot_ids),),
+    ).fetchone()
+    assert cohort == (2, 1, 1, 1, True)
+    assert (
+        connection.execute(
+            "SELECT count(*) FROM calibration_artifacts WHERE compatible_model_artifact_id = %s",
+            (team_specific.id,),
+        ).fetchone()[0]
+        == 0
+    )
+    assert (
+        connection.execute(
+            "SELECT count(*) FROM champion_assignments WHERE model_artifact_id = %s",
+            (team_specific.id,),
+        ).fetchone()[0]
+        == 0
+    )
+    assert (
+        connection.execute(
+            """SELECT count(*) FROM prediction_snapshots
+           WHERE model_artifact_id = %s AND registry_role = 'CHAMPION'""",
+            (team_specific.id,),
+        ).fetchone()[0]
+        == 0
+    )
+    assert (
+        connection.execute("SELECT count(*) FROM provider_requests").fetchone()[0]
+        == before_provider_requests
+    )
+
+
 def test_m13_run_persistence_and_outcome_join_are_append_only(
     connection: psycopg.Connection,
 ) -> None:

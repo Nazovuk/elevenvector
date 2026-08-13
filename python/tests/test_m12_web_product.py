@@ -33,6 +33,7 @@ def test_top_is_persisted_production_first_and_never_exceeds_five() -> None:
 
 def test_fixture_detail_preserves_quality_and_missing_evidence_semantics() -> None:
     source = read("components/match-intelligence.tsx")
+    db = read("lib/db.ts")
     assert 'label="Football evidence"' in source
     assert 'label="Market evidence"' in source
     assert "Separate evidence channels" in source
@@ -41,6 +42,9 @@ def test_fixture_detail_preserves_quality_and_missing_evidence_semantics() -> No
     assert "<strong>Context</strong><span>Not available</span>" in source
     assert "No canonical meetings" in source
     assert "No model-market comparison" in source
+    assert "Model route" in source
+    assert "Dixon–Coles · Team-specific" in db
+    assert "DIXON_COLES_TEAM_SPECIFIC_STRICT" in db
 
 
 def test_edge_and_ev_have_unambiguous_display_units() -> None:

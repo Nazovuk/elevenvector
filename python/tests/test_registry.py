@@ -253,6 +253,99 @@ def test_m6_bridge_preserves_insufficient_history_and_blocks_production() -> Non
             data_class=DataClass.MODEL_BASIC,
             requested_status=ArtifactStatus.PRODUCTION_ELIGIBLE,
         )
+
+
+def test_m13_7_sufficient_m6_bridge_creates_only_strict_team_specific_shadow() -> None:
+    fitted = FittedGoalParameters(
+        competition_intercepts={COMPETITION_ID: 0.12},
+        home_advantages={COMPETITION_ID: 0.18},
+        attack={HOME_TEAM_ID: 0.22, AWAY_TEAM_ID: -0.22},
+        defence={HOME_TEAM_ID: 0.08, AWAY_TEAM_ID: -0.08},
+        rho=-0.04,
+        half_life_days=30.0,
+        l2_penalty=1.0,
+        training_cutoff=NOW - timedelta(hours=1),
+        iterations=600,
+    )
+    report = {
+        "report_id": "m13-7-canonical-report",
+        "dataset_fingerprint": "m13-7-full-dataset",
+        "feature_schema_version": FEATURE_SCHEMA_VERSION,
+        "data_contract_version": DATA_CONTRACT_VERSION,
+        "model_specification_version": "goal-model-v1.0.0",
+        "code_commit": "m13-7-research-commit",
+        "sample_sufficiency_status": "EVALUATED",
+        "status": "OK",
+        "final_holdout": {"sample_count": 40},
+        "selected_candidate": {"half_life_days": 30.0, "l2_penalty": 1.0},
+    }
+    configuration = {
+        "permission": "SHADOW_ONLY",
+        "evidence_classification": "INSUFFICIENT_EVIDENCE_FOR_PRODUCTION",
+        "canonical_sufficiency_state": "EVALUATED",
+        "model_variant": GoalModelVariant.DIXON_COLES.value,
+        "prediction_stage": PredictionStage.EARLY.value,
+        "data_class": DataClass.MODEL_BASIC.value,
+        "fit_source": "M6_ALL_ELIGIBLE_COMPLETED_RESULTS_PROSPECTIVE_REFIT",
+        "fit_sample_count": 120,
+        "m6_eligible_sample_count": 120,
+        "fit_dataset_fingerprint": "m13-7-fit-dataset",
+        "selected_hyperparameters": {"half_life_days": 30.0, "l2_penalty": 1.0},
+        "selection_basis": "M6_DEVELOPMENT_FOLDS_FINAL_HOLDOUT_EXCLUDED_FROM_SELECTION",
+        "calibration_state": "UNAVAILABLE",
+        "unseen_fixture_scope_policy": "REJECT_INCOMPATIBLE_COMPETITION_OR_TEAM",
+        "inference_scope": {
+            "policy": "STRICT_FITTED_COMPETITION_AND_BOTH_TEAMS",
+        },
+        "route_kind": "DIXON_COLES_TEAM_SPECIFIC_STRICT",
+        "route_label": "Dixon–Coles · Team-specific",
+        "production_promotion_allowed": False,
+        "performance_claimed": False,
+    }
+    first = model_artifact_from_m6(
+        report,
+        fitted,
+        model_variant=GoalModelVariant.DIXON_COLES,
+        data_class=DataClass.MODEL_BASIC,
+        requested_status=ArtifactStatus.SHADOW_ELIGIBLE,
+        shadow_configuration=configuration,
+    )
+    second = model_artifact_from_m6(
+        report,
+        fitted,
+        model_variant=GoalModelVariant.DIXON_COLES,
+        data_class=DataClass.MODEL_BASIC,
+        requested_status=ArtifactStatus.SHADOW_ELIGIBLE,
+        shadow_configuration=configuration,
+    )
+    assert first == second
+    assert first.status is ArtifactStatus.SHADOW_ELIGIBLE
+    assert first.training_data_fingerprint == "m13-7-fit-dataset"
+    assert first.fitted_parameters["attack"] == {
+        str(AWAY_TEAM_ID): -0.22,
+        str(HOME_TEAM_ID): 0.22,
+    }
+    assert first.fitting_configuration["route_kind"] == ("DIXON_COLES_TEAM_SPECIFIC_STRICT")
+    raw = apply_calibrators(
+        infer_with_artifact(
+            first,
+            feature_snapshot(),
+            competition_id=COMPETITION_ID,
+            home_team_id=HOME_TEAM_ID,
+            away_team_id=AWAY_TEAM_ID,
+        ),
+        first,
+    )
+    assert raw.state is CalibrationState.UNAVAILABLE
+    assert raw.calibrated_probabilities is None
+    with pytest.raises(CompatibilityError, match="both fixture teams"):
+        infer_with_artifact(
+            first,
+            feature_snapshot(),
+            competition_id=COMPETITION_ID,
+            home_team_id=HOME_TEAM_ID,
+            away_team_id=uuid5(NAMESPACE, "m13-7-unseen"),
+        )
     with pytest.raises(RegistryError, match="governed M6 activation report"):
         model_artifact_from_m6(
             {key: value for key, value in report.items() if key != "shadow_activation"},

@@ -218,13 +218,17 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
   JOIN teams AS home ON home.id = fixture.home_team_id
   JOIN teams AS away ON away.id = fixture.away_team_id
   LEFT JOIN LATERAL (
-    SELECT data_class, prediction_stage, registry_role,
+    SELECT prediction.data_class, prediction.prediction_stage, prediction.registry_role,
            CASE WHEN calibrated_probabilities IS NULL THEN 'RAW' ELSE 'CALIBRATED' END AS probability_source,
            COALESCE(calibrated_probabilities, raw_probabilities) AS probabilities,
            raw_lambdas
-    FROM prediction_snapshots
-    WHERE fixture_id = fixture.id AND registry_role = '${role}'
-    ORDER BY prediction_timestamp DESC, created_at DESC LIMIT 1
+    FROM prediction_snapshots AS prediction
+    JOIN model_artifacts AS artifact ON artifact.id = prediction.model_artifact_id
+    WHERE prediction.fixture_id = fixture.id AND prediction.registry_role = '${role}'
+    ORDER BY CASE WHEN artifact.fitting_configuration->>'route_kind' =
+                       'DIXON_COLES_TEAM_SPECIFIC_STRICT' THEN 1 ELSE 0 END DESC,
+             prediction.prediction_timestamp DESC,
+             prediction.created_at DESC, prediction.id DESC LIMIT 1
   ) AS prediction ON TRUE
   LEFT JOIN LATERAL (
     SELECT id, data_class
@@ -645,11 +649,14 @@ export const getProspectivePerformance = cache(async function getProspectivePerf
        GROUP BY i.funnel_step, i.reason ORDER BY count(*) DESC, i.funnel_step, i.reason`,
     ),
     query<{ artifact: string; role: string; matched_samples: string; log_loss: number | null; brier: number | null; rps: number | null; data_class: string; status: string }>(
-      `WITH latest_eval AS (
+       `WITH latest_eval AS (
          SELECT DISTINCT ON (prospective_observation_id) * FROM prospective_evaluations ORDER BY prospective_observation_id, evaluation_version DESC
        ), matched AS (
-         SELECT o.fixture_id, o.stage, o.data_class FROM prospective_observations o JOIN latest_eval e ON e.prospective_observation_id = o.id
-         WHERE e.valid_for_headline_metrics GROUP BY o.fixture_id, o.stage, o.data_class HAVING count(DISTINCT o.model_artifact_id) > 1
+         SELECT o.fixture_id, o.stage, o.data_class, o.prediction_cutoff
+         FROM prospective_observations o JOIN latest_eval e ON e.prospective_observation_id = o.id
+         WHERE e.valid_for_headline_metrics
+         GROUP BY o.fixture_id, o.stage, o.data_class, o.prediction_cutoff
+         HAVING count(DISTINCT o.model_artifact_id) > 1
        )
        SELECT o.model_artifact_id::text AS artifact, o.registry_role AS role,
          count(DISTINCT o.fixture_id)::text AS matched_samples,
@@ -658,7 +665,8 @@ export const getProspectivePerformance = cache(async function getProspectivePerf
          avg((e.proper_scores->'ONE_X_TWO'->>'rps')::double precision) AS rps,
          o.data_class, CASE WHEN count(DISTINCT o.fixture_id) >= 30 THEN 'DESCRIPTIVE' ELSE 'INSUFFICIENT_MATCHED_EVIDENCE' END AS status
        FROM prospective_observations o JOIN latest_eval e ON e.prospective_observation_id = o.id
-       JOIN matched m ON m.fixture_id = o.fixture_id AND m.stage = o.stage AND m.data_class = o.data_class
+       JOIN matched m ON m.fixture_id = o.fixture_id AND m.stage = o.stage
+         AND m.data_class = o.data_class AND m.prediction_cutoff = o.prediction_cutoff
        WHERE e.valid_for_headline_metrics
        GROUP BY o.model_artifact_id, o.registry_role, o.data_class ORDER BY matched_samples DESC`,
     ),
@@ -791,6 +799,7 @@ interface PredictionRow extends QueryResultRow {
   fit_sample_count: unknown;
   evidence_classification: string | null;
   selection_basis: string | null;
+  route_label: string | null;
   feature_snapshot_id: string;
   model_variant: string;
   fitted_parameters: Record<string, unknown>;
@@ -1151,6 +1160,7 @@ export async function getFixtureDetail(
                 artifact.fitting_configuration->>'fit_sample_count' AS fit_sample_count,
                 artifact.fitting_configuration->>'evidence_classification' AS evidence_classification,
                 artifact.fitting_configuration->>'selection_basis' AS selection_basis,
+                artifact.fitting_configuration->>'route_label' AS route_label,
                 prediction.feature_snapshot_id::text, artifact.model_variant,
                 artifact.fitted_parameters, artifact.fitting_configuration,
                 xi.log_intensity_adjustments AS xi_adjustments,
@@ -1160,7 +1170,10 @@ export async function getFixtureDetail(
          LEFT JOIN prediction_xi_adjustments AS xi ON xi.prediction_snapshot_id = prediction.id
          LEFT JOIN prediction_context_adjustments AS context ON context.prediction_snapshot_id = prediction.id
          WHERE prediction.fixture_id = $1::uuid AND prediction.registry_role = $2
-         ORDER BY prediction.prediction_timestamp DESC, prediction.created_at DESC LIMIT 1`,
+         ORDER BY CASE WHEN artifact.fitting_configuration->>'route_kind' =
+                            'DIXON_COLES_TEAM_SPECIFIC_STRICT' THEN 1 ELSE 0 END DESC,
+                  prediction.prediction_timestamp DESC,
+                  prediction.created_at DESC, prediction.id DESC LIMIT 1`,
         [id, predictionRole],
       ),
       query<MarketRow>(
@@ -1205,6 +1218,11 @@ export async function getFixtureDetail(
         fitSampleCount: numberOrNull(predictionRow.fit_sample_count),
         evidenceClassification: predictionRow.evidence_classification,
         selectionBasis: predictionRow.selection_basis,
+        routeLabel: predictionRow.route_label ?? (
+          predictionRow.model_variant === "DIXON_COLES"
+            ? "Dixon–Coles · Team-specific"
+            : "Independent Poisson · Pooled baseline"
+        ),
         featureSnapshotId: predictionRow.feature_snapshot_id,
         artifactVariant: predictionRow.model_variant,
         fittedParameters: predictionRow.fitted_parameters,

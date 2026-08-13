@@ -58,6 +58,7 @@ export interface PredictionView {
   fitSampleCount: number | null;
   evidenceClassification: string | null;
   selectionBasis: string | null;
+  routeLabel: string;
   featureSnapshotId: string;
   artifactVariant: string;
   fittedParameters: Record<string, unknown>;

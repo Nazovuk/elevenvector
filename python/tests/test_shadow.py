@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid5
 
@@ -155,6 +156,24 @@ def test_matched_shadow_comparison_excludes_unmatched_fixtures() -> None:
     )
     assert result["matched_fixture_count"] == 1
     assert result["state"] == "INSUFFICIENT_MATCHED_EVIDENCE"
+
+
+def test_matched_shadow_comparison_requires_exact_prediction_cutoff() -> None:
+    first = prediction(ARTIFACT_A)
+    different_cutoff = replace(
+        prediction(ARTIFACT_B),
+        prediction_timestamp=NOW + timedelta(seconds=1),
+        created_at=NOW + timedelta(seconds=1),
+    )
+    unmatched = matched_shadow_comparison(
+        [first, different_cutoff], {FIXTURE: ProspectiveOutcome(1, 0)}
+    )
+    assert unmatched["matched_fixture_count"] == 0
+    exact = matched_shadow_comparison(
+        [first, prediction(ARTIFACT_B)], {FIXTURE: ProspectiveOutcome(1, 0)}
+    )
+    assert exact["matched_fixture_count"] == 1
+    assert exact["cutoff_match"] is True
 
 
 def test_stage_delta_requires_same_artifact_and_data_class() -> None:

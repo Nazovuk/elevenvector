@@ -40,6 +40,7 @@ from elevenvector_quantitative.research import (
     fit_goal_parameters,
     fit_platt_calibrator,
     fit_provisional_shadow_goal_parameters,
+    fit_selected_shadow_goal_parameters,
     fit_temperature_calibrator,
     isotonic_candidate_status,
     matched_development_comparison,
@@ -346,6 +347,21 @@ def test_m13_5_candidate_coverage_rejects_unseen_scope_without_pooling() -> None
         coverage_share=0.5,
         uncovered_fixture_ids=(fixtures[1].fixture_id,),
     )
+
+
+def test_m13_7_selected_b3_refit_is_deterministic_and_preserves_team_effects() -> None:
+    values = tuple(sample(index) for index in range(120))
+    candidate = GoalHyperparameterCandidate(30.0, 1.0)
+    first = fit_selected_shadow_goal_parameters(values, candidate, iterations=120)
+    second = fit_selected_shadow_goal_parameters(tuple(reversed(values)), candidate, iterations=120)
+    assert first == second
+    assert first.rho != 0.0
+    assert first.training_cutoff == max(value.target_observed_at for value in values)
+    profile = team_effect_diagnostics(first)
+    assert profile.nonzero_attack_count == profile.team_count
+    assert profile.nonzero_defence_count == profile.team_count
+    unseen = uuid5(NAMESPACE, "m13-7-unseen-team")
+    assert unseen not in first.attack and unseen not in first.defence
 
 
 def test_m13_5_matched_development_comparison_never_uses_holdout() -> None:

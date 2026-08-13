@@ -414,12 +414,18 @@ def matched_shadow_comparison(
     *,
     minimum_matches: int = 30,
 ) -> dict[str, Any]:
-    """Compare artifacts only on identical fixture/stage/data-class cohorts."""
+    """Compare artifacts only on identical fixture/stage/data-class/cutoff cohorts."""
 
-    groups: dict[tuple[UUID, PredictionStage, str], list[ProspectivePrediction]] = {}
+    groups: dict[tuple[UUID, PredictionStage, str, datetime], list[ProspectivePrediction]] = {}
     for prediction in predictions:
         groups.setdefault(
-            (prediction.fixture_id, prediction.stage, prediction.data_class), []
+            (
+                prediction.fixture_id,
+                prediction.stage,
+                prediction.data_class,
+                prediction.prediction_timestamp,
+            ),
+            [],
         ).append(prediction)
     artifact_ids = sorted({str(item.model_artifact_id) for item in predictions})
     if len(artifact_ids) < 2:
@@ -456,6 +462,7 @@ def matched_shadow_comparison(
         "matched_fixture_count": count,
         "stage_match": True,
         "data_class_match": True,
+        "cutoff_match": True,
         "artifacts": metrics,
     }
 
@@ -514,7 +521,12 @@ class ShadowService:
         denominator = math.fsum(weights[key] for key in values)
         return round(math.fsum(weights[key] * values[key] for key in values) / denominator, 6)
 
-    def materialize_product_evidence(self, *, as_of: datetime) -> dict[str, Any]:
+    def materialize_product_evidence(
+        self,
+        *,
+        as_of: datetime,
+        model_artifact_id: UUID | None = None,
+    ) -> dict[str, Any]:
         """Persist zero-acquisition SHADOW comparisons and observational decisions."""
 
         now = _aware(as_of)
@@ -531,9 +543,10 @@ class ShadowService:
                JOIN upcoming ON upcoming.id = prediction.fixture_id
                JOIN fixtures AS fixture ON fixture.id = prediction.fixture_id
                WHERE prediction.registry_role = 'CHALLENGER'
+                 AND (%s::uuid IS NULL OR prediction.model_artifact_id = %s::uuid)
                ORDER BY prediction.fixture_id, prediction.prediction_timestamp DESC,
                         prediction.created_at DESC, prediction.id DESC""",
-            (now,),
+            (now, model_artifact_id, model_artifact_id),
         ).fetchall()
         registry = RegistryService(self.connection)
         market_service = MarketService(self.connection)
@@ -625,6 +638,7 @@ class ShadowService:
             "comparison_fixtures": len(compared_fixtures),
             "comparisons": comparison_count,
             "decisions": len(decisions),
+            "model_artifact_id": str(model_artifact_id) if model_artifact_id else None,
             "decision_states": dict(
                 sorted(Counter(item.state.value for item in decisions).items())
             ),
@@ -821,6 +835,7 @@ class ShadowService:
         *,
         now: datetime | None = None,
         code_commit: str | None = None,
+        artifact_ids: Sequence[UUID] | None = None,
     ) -> tuple[UUID, ...]:
         """Create independent immutable predictions for every compatible shadow artifact.
 
@@ -857,17 +872,20 @@ class ShadowService:
                 (plan.fixture_id,),
             )
             fixture_row = cursor.fetchone()
-            cursor.execute(
-                """SELECT id FROM model_artifacts
-                   WHERE prediction_stage = %s AND data_class = %s
-                     AND status IN ('SHADOW_ELIGIBLE', 'PRODUCTION_ELIGIBLE')
-                   ORDER BY created_at, id""",
-                (plan.stage.value, feature.data_class.value),
-            )
-            artifact_ids = [row["id"] for row in cursor.fetchall()]
+            if artifact_ids is None:
+                cursor.execute(
+                    """SELECT id FROM model_artifacts
+                       WHERE prediction_stage = %s AND data_class = %s
+                         AND status IN ('SHADOW_ELIGIBLE', 'PRODUCTION_ELIGIBLE')
+                       ORDER BY created_at, id""",
+                    (plan.stage.value, feature.data_class.value),
+                )
+                selected_artifact_ids = [row["id"] for row in cursor.fetchall()]
+            else:
+                selected_artifact_ids = list(dict.fromkeys(artifact_ids))
         if fixture_row is None:
             raise ValueError("unknown canonical fixture")
-        if not artifact_ids:
+        if not selected_artifact_ids:
             return ()
         registry = RegistryService(self.connection)
         commit = (
@@ -877,8 +895,18 @@ class ShadowService:
             ).stdout.strip()
         )
         created: list[UUID] = []
-        for artifact_id in artifact_ids:
+        for artifact_id in selected_artifact_ids:
             artifact = registry.get_model_artifact(artifact_id)
+            if artifact.status not in (
+                ArtifactStatus.SHADOW_ELIGIBLE,
+                ArtifactStatus.PRODUCTION_ELIGIBLE,
+            ):
+                continue
+            if (
+                artifact.prediction_stage is not plan.stage
+                or artifact.data_class is not feature.data_class
+            ):
+                continue
             try:
                 result = infer_with_artifact(
                     artifact,
@@ -953,6 +981,118 @@ class ShadowService:
                 )
             created.append(snapshot.id)
         return tuple(created)
+
+    def capture_matched_artifact_cohort(
+        self,
+        *,
+        fixture_ids: Sequence[UUID],
+        artifact_ids: Sequence[UUID],
+        now: datetime,
+        code_commit: str,
+        policy: StageSchedulePolicy = StageSchedulePolicy(),
+    ) -> tuple[CaptureOutcome, ...]:
+        """Capture exact-cutoff prospective rows for a governed artifact cohort.
+
+        Existing observations are not reused or relabelled.  Every returned
+        prediction is generated at ``now`` from one fixture/stage feature snapshot,
+        so later matched evaluation can require fixture, stage, data class and
+        cutoff identity.
+        """
+
+        capture_at = _aware(now)
+        selected_artifacts = tuple(dict.fromkeys(artifact_ids))
+        if len(selected_artifacts) < 2:
+            raise ValueError("matched prospective capture requires at least two artifacts")
+        registry = RegistryService(self.connection)
+        artifacts = tuple(registry.get_model_artifact(value) for value in selected_artifacts)
+        stages = {artifact.prediction_stage for artifact in artifacts}
+        data_classes = {artifact.data_class for artifact in artifacts}
+        if len(stages) != 1 or len(data_classes) != 1:
+            raise ValueError("matched prospective artifacts must share stage and data class")
+        stage = next(iter(stages))
+        outcomes: list[CaptureOutcome] = []
+        for fixture_id in dict.fromkeys(fixture_ids):
+            row = self.connection.execute(
+                """SELECT kickoff_at,
+                          EXISTS (
+                            SELECT 1 FROM expected_xi_snapshots AS xi
+                            WHERE xi.fixture_id = fixtures.id
+                              AND xi.confirmation_state = 'CONFIRMED'
+                              AND xi.evidence_observed_at <= %s
+                          ) AS confirmed_xi_evidence
+                   FROM fixtures WHERE id = %s""",
+                (capture_at, fixture_id),
+            ).fetchone()
+            if row is None:
+                raise ValueError(f"unknown canonical fixture {fixture_id}")
+            plan = next(
+                item
+                for item in plan_fixture(
+                    fixture_id,
+                    row[0],
+                    capture_at,
+                    policy=policy,
+                    confirmed_xi_evidence=bool(row[1]),
+                )
+                if item.stage is stage
+            )
+            if plan.status is not ShadowStatus.DUE:
+                outcomes.append(
+                    CaptureOutcome(
+                        plan,
+                        ShadowStatus.SKIPPED,
+                        "NO_STAGE_DUE",
+                        "SCHEDULER_WINDOW",
+                        diagnostics={"capture_at": capture_at.isoformat()},
+                    )
+                )
+                continue
+            snapshot_ids = self._capture_plan_snapshots(
+                plan,
+                now=capture_at,
+                code_commit=code_commit,
+                artifact_ids=selected_artifacts,
+            )
+            snapshot_artifacts = {
+                row[0]
+                for snapshot_id in snapshot_ids
+                if (
+                    row := self.connection.execute(
+                        "SELECT model_artifact_id FROM prediction_snapshots WHERE id = %s",
+                        (snapshot_id,),
+                    ).fetchone()
+                )
+            }
+            status = (
+                ShadowStatus.CAPTURED
+                if snapshot_artifacts == set(selected_artifacts)
+                else ShadowStatus.FAILED
+            )
+            outcomes.append(
+                CaptureOutcome(
+                    plan,
+                    status,
+                    (
+                        "MATCHED_PROSPECTIVE_COHORT_CAPTURED"
+                        if status is ShadowStatus.CAPTURED
+                        else "MATCHED_ARTIFACT_COMPATIBILITY_FAILED"
+                    ),
+                    "PROSPECTIVE_OBSERVATION",
+                    snapshot_ids,
+                    {
+                        "expected_artifact_ids": [str(value) for value in selected_artifacts],
+                        "captured_artifact_ids": sorted(str(value) for value in snapshot_artifacts),
+                        "cutoff": capture_at.isoformat(),
+                        "matched_dimensions": [
+                            "fixture",
+                            "stage",
+                            "data_class",
+                            "cutoff",
+                        ],
+                    },
+                )
+            )
+        return tuple(outcomes)
 
     def persist_run(
         self,

@@ -1048,6 +1048,31 @@ def fit_provisional_shadow_goal_parameters(
     )
 
 
+def fit_selected_shadow_goal_parameters(
+    samples: Sequence[ResearchSample],
+    candidate: GoalHyperparameterCandidate,
+    *,
+    iterations: int = 600,
+) -> FittedGoalParameters:
+    """Refit a frozen M6-selected B3 candidate on all admissible completed rows.
+
+    Hyperparameter selection remains an earlier development-fold operation.  This
+    deployment refit may use every currently available leakage-safe completed row,
+    including the isolated evaluation period after its metrics have been reported,
+    because the resulting artifact is prospective-only and cannot rewrite that
+    historical evaluation.
+    """
+
+    fit_samples = provisional_shadow_fit_samples(samples)
+    return _fit_goal_parameters_from_samples(
+        fit_samples,
+        candidate,
+        iterations=iterations,
+        fit_dixon_coles_rho=True,
+        training_cutoff=max(sample.target_observed_at for sample in fit_samples),
+    )
+
+
 def _dc_tau(home: int, away: int, lambda_home: float, lambda_away: float, rho: float) -> float:
     if (home, away) == (0, 0):
         return 1 - lambda_home * lambda_away * rho

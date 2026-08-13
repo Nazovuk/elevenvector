@@ -34,12 +34,21 @@ from .goal_model import (
 )
 from .research import (
     FittedGoalParameters,
+    ForecastDiagnostic,
     GoalHyperparameterCandidate,
     PlattCalibrator,
     ResearchDatasetBuilder,
     TemperatureCalibrator,
+    build_evaluation_report,
     build_shadow_activation_report,
+    build_walk_forward_plan,
+    canonical_shadow_candidate_grid,
+    dataset_fingerprint,
     fit_provisional_shadow_goal_parameters,
+    fit_selected_shadow_goal_parameters,
+    forecast_differentiation,
+    provisional_shadow_fit_samples,
+    team_effect_diagnostics,
     write_evaluation_report,
 )
 
@@ -51,6 +60,7 @@ PREDICTION_SNAPSHOT_SCHEMA_VERSION = "prediction-snapshot-v1.0.0"
 ARTIFACT_NAMESPACE = UUID("7c9304d7-940e-508a-80dd-a307cd10efca")
 PROBABILITY_TOLERANCE = 1e-10
 INSUFFICIENT_HISTORY_STATE = "INSUFFICIENT_REAL_HISTORY_FOR_MODEL_SELECTION"
+TEAM_SPECIFIC_SHADOW_ROUTE = "DIXON_COLES_TEAM_SPECIFIC_STRICT"
 
 
 class RegistryError(ValueError):
@@ -548,6 +558,7 @@ def model_artifact_from_m6(
     data_class: DataClass,
     prediction_stage: PredictionStage = PredictionStage.EARLY,
     requested_status: ArtifactStatus = ArtifactStatus.RESEARCH_ONLY,
+    shadow_configuration: dict[str, Any] | None = None,
 ) -> ModelArtifact:
     required = (
         "report_id",
@@ -576,13 +587,16 @@ def model_artifact_from_m6(
     )
     if requested_status is ArtifactStatus.PRODUCTION_ELIGIBLE and not sufficient:
         raise RegistryError(INSUFFICIENT_HISTORY_STATE)
-    shadow_activation = report.get("shadow_activation")
-    if not sufficient and requested_status is ArtifactStatus.SHADOW_ELIGIBLE:
+    shadow_activation = shadow_configuration or report.get("shadow_activation")
+    if requested_status is ArtifactStatus.SHADOW_ELIGIBLE:
         if not isinstance(shadow_activation, dict):
             raise RegistryError(
-                "insufficient shadow eligibility requires a governed M6 activation report"
+                "shadow eligibility requires a governed M6 activation report/configuration"
             )
-        expected_candidate = shadow_activation.get("provisional_hyperparameters", {})
+        expected_candidate = shadow_activation.get(
+            "selected_hyperparameters",
+            shadow_activation.get("provisional_hyperparameters", {}),
+        )
         if (
             shadow_activation.get("permission") != "SHADOW_ONLY"
             or shadow_activation.get("production_promotion_allowed") is not False
@@ -605,6 +619,11 @@ def model_artifact_from_m6(
         "goal_model_configuration_version": GOAL_MODEL_CONFIGURATION_VERSION,
     }
     if requested_status is ArtifactStatus.SHADOW_ELIGIBLE and isinstance(shadow_activation, dict):
+        route_metadata = {
+            key: shadow_activation[key]
+            for key in ("route_kind", "route_label")
+            if shadow_activation.get(key) is not None
+        }
         fitting_configuration.update(
             {
                 "permission": shadow_activation["permission"],
@@ -620,6 +639,7 @@ def model_artifact_from_m6(
                 "inference_scope": shadow_activation.get("inference_scope", {}),
                 "production_promotion_allowed": False,
                 "performance_claimed": False,
+                **route_metadata,
             }
         )
     return ModelArtifact.create(
@@ -1830,6 +1850,132 @@ def run_local_registry_smoke(database_url: str) -> dict[str, Any]:
             connection.rollback()
 
 
+def verify_canonical_m6_report(
+    samples: tuple[Any, ...],
+    report: dict[str, Any],
+) -> dict[str, Any]:
+    """Reproduce the canonical scientific report without changing its identity."""
+
+    plan = build_walk_forward_plan(samples)
+    rerun = build_evaluation_report(
+        samples=samples,
+        plan=plan,
+        code_commit=str(report.get("code_commit", "")),
+        candidates=canonical_shadow_candidate_grid(),
+    )
+    if rerun["report_id"] != report.get("report_id"):
+        raise RegistryError("canonical M6 report did not reproduce independently")
+    if int(report.get("eligible_sample_count", 0)) != 120:
+        raise RegistryError("M13.7 requires exactly 120 canonical M6-eligible samples")
+    selected = report.get("selected_candidate")
+    if selected != {"half_life_days": 30.0, "l2_penalty": 1.0}:
+        raise RegistryError("canonical M6 selected candidate is not 30-day/L2 1.0")
+    if not plan.development.folds or not plan.final_holdout.samples:
+        raise RegistryError("canonical M6 plan lacks development folds or final holdout")
+    for fold in plan.development.folds:
+        if fold.training_samples[-1].kickoff >= fold.validation_samples[0].kickoff:
+            raise RegistryError("canonical M6 development fold is not chronological")
+    development_ids = {sample.fixture_id for sample in plan.development.samples}
+    holdout_ids = {sample.fixture_id for sample in plan.final_holdout.samples}
+    if development_ids & holdout_ids:
+        raise RegistryError("canonical M6 development and final holdout overlap")
+    b3 = report.get("metrics", {}).get("B3_DIXON_COLES")
+    if not isinstance(b3, dict) or int(b3.get("sample_count", 0)) != 26:
+        raise RegistryError("canonical M6 B3 metrics are unavailable or unexpected")
+    return {
+        "report_id": report["report_id"],
+        "reproduced": True,
+        "eligible_sample_count": report["eligible_sample_count"],
+        "development_fold_count": len(plan.development.folds),
+        "development_sample_count": len(plan.development.samples),
+        "final_holdout_sample_count": len(plan.final_holdout.samples),
+        "final_holdout_excluded_from_selection": True,
+        "selected_candidate": selected,
+        "b3_metrics": b3,
+        "dataset_fingerprint": report["dataset_fingerprint"],
+        "provider_calls": 0,
+        "network_calls": 0,
+        "external_cost_gbp": 0.0,
+    }
+
+
+def prepare_team_specific_shadow_activation(
+    connection: psycopg.Connection[Any],
+    *,
+    code_commit: str,
+    canonical_report: dict[str, Any],
+) -> tuple[dict[str, Any], FittedGoalParameters, ModelArtifact]:
+    """Build the governed team-specific B3 prospective challenger."""
+
+    samples = tuple(ResearchDatasetBuilder(connection, persist_feature_snapshots=False).build())
+    verification = verify_canonical_m6_report(samples, canonical_report)
+    selected = canonical_report["selected_candidate"]
+    candidate = GoalHyperparameterCandidate(
+        float(selected["half_life_days"]),
+        float(selected["l2_penalty"]),
+    )
+    fit_samples = provisional_shadow_fit_samples(samples)
+    parameters = fit_selected_shadow_goal_parameters(samples, candidate)
+    repeated = fit_selected_shadow_goal_parameters(tuple(reversed(samples)), candidate)
+    if parameters != repeated:
+        raise RegistryError("team-specific B3 deployment refit is not deterministic")
+    effects = team_effect_diagnostics(parameters)
+    if effects.nonzero_attack_count != effects.team_count:
+        raise RegistryError("team-specific B3 contains a zero attack fallback")
+    if effects.nonzero_defence_count != effects.team_count:
+        raise RegistryError("team-specific B3 contains a zero defence fallback")
+    if not -0.30 <= parameters.rho <= 0.30:
+        raise RegistryError("team-specific B3 rho is outside the canonical fitted region")
+    competition_ids = sorted(parameters.competition_intercepts, key=str)
+    team_ids = sorted(parameters.attack, key=str)
+    configuration = {
+        "permission": "SHADOW_ONLY",
+        "evidence_classification": "INSUFFICIENT_EVIDENCE_FOR_PRODUCTION",
+        "canonical_sufficiency_state": canonical_report["sample_sufficiency_status"],
+        "model_variant": GoalModelVariant.DIXON_COLES.value,
+        "prediction_stage": PredictionStage.EARLY.value,
+        "data_class": DataClass.MODEL_BASIC.value,
+        "fit_source": "M6_ALL_ELIGIBLE_COMPLETED_RESULTS_PROSPECTIVE_REFIT",
+        "fit_sample_count": len(fit_samples),
+        "m6_eligible_sample_count": canonical_report["eligible_sample_count"],
+        "fit_dataset_fingerprint": dataset_fingerprint(fit_samples),
+        "fit_sample_data_classes": sorted({sample.data_class.value for sample in fit_samples}),
+        "competition_ids": [str(value) for value in competition_ids],
+        "competitions": sorted({sample.competition_name for sample in fit_samples}),
+        "inference_scope": {
+            "policy": "STRICT_FITTED_COMPETITION_AND_BOTH_TEAMS",
+            "competition_ids": [str(value) for value in competition_ids],
+            "team_ids": [str(value) for value in team_ids],
+            "competition_count": len(competition_ids),
+            "team_count": len(team_ids),
+            "data_classes": [DataClass.MODEL_BASIC.value],
+            "prediction_stages": [PredictionStage.EARLY.value],
+        },
+        "training_cutoff": parameters.training_cutoff.isoformat(),
+        "selected_hyperparameters": asdict(candidate),
+        "selection_basis": "M6_DEVELOPMENT_FOLDS_FINAL_HOLDOUT_EXCLUDED_FROM_SELECTION",
+        "calibration_state": CalibrationState.UNAVAILABLE.value,
+        "unseen_fixture_scope_policy": "REJECT_INCOMPATIBLE_COMPETITION_OR_TEAM",
+        "route_kind": TEAM_SPECIFIC_SHADOW_ROUTE,
+        "route_label": "Dixon–Coles · Team-specific",
+        "production_promotion_allowed": False,
+        "performance_claimed": False,
+        "provider_calls": 0,
+        "network_calls": 0,
+        "external_cost_gbp": 0.0,
+    }
+    artifact = model_artifact_from_m6(
+        canonical_report,
+        parameters,
+        model_variant=GoalModelVariant.DIXON_COLES,
+        data_class=DataClass.MODEL_BASIC,
+        prediction_stage=PredictionStage.EARLY,
+        requested_status=ArtifactStatus.SHADOW_ELIGIBLE,
+        shadow_configuration=configuration,
+    )
+    return {"verification": verification, "activation": configuration}, parameters, artifact
+
+
 def prepare_shadow_activation(
     connection: psycopg.Connection[Any],
     *,
@@ -2077,26 +2223,400 @@ def activate_shadow_artifact(
         }
 
 
+def _team_specific_numerical_audit(
+    connection: psycopg.Connection[Any],
+    parameters: FittedGoalParameters,
+) -> dict[str, Any]:
+    samples = provisional_shadow_fit_samples(
+        ResearchDatasetBuilder(connection, persist_feature_snapshots=False).build()
+    )
+    teams_by_competition: dict[UUID, set[UUID]] = {}
+    for sample in samples:
+        teams_by_competition.setdefault(sample.competition_id, set()).update(
+            (sample.home_team_id, sample.away_team_id)
+        )
+    combination_count = 0
+    minimum_lambda = math.inf
+    maximum_lambda = 0.0
+    maximum_tail = 0.0
+    maximum_normalization_residual = 0.0
+    for competition_id, teams in teams_by_competition.items():
+        for home_team_id in sorted(teams, key=str):
+            for away_team_id in sorted(teams, key=str):
+                if home_team_id == away_team_id:
+                    continue
+                model_input = GoalModelInput(
+                    competition_scoring_intercept=parameters.competition_intercepts[competition_id],
+                    home_advantage_log=parameters.home_advantages[competition_id],
+                    home_attack_log_strength=parameters.attack[home_team_id],
+                    home_defence_log_strength=parameters.defence[home_team_id],
+                    away_attack_log_strength=parameters.attack[away_team_id],
+                    away_defence_log_strength=parameters.defence[away_team_id],
+                    data_class=DataClass.MODEL_BASIC,
+                    dixon_coles_rho=parameters.rho,
+                )
+                inference = infer_goal_model(model_input, variant=GoalModelVariant.DIXON_COLES)
+                if inference.result is None:
+                    raise RegistryError(
+                        f"B3 numerical audit failed: {inference.eligibility.reason}"
+                    )
+                result = inference.result
+                probabilities = (
+                    result.one_x_two.home,
+                    result.one_x_two.draw,
+                    result.one_x_two.away,
+                )
+                if not math.isclose(math.fsum(probabilities), 1.0, abs_tol=1e-10):
+                    raise RegistryError("B3 numerical audit found an invalid 1X2 simplex")
+                if not math.isclose(result.btts.yes + result.btts.no, 1.0, abs_tol=1e-10):
+                    raise RegistryError("B3 numerical audit found invalid BTTS probabilities")
+                if not math.isclose(
+                    result.over_under_2_5.yes + result.over_under_2_5.no,
+                    1.0,
+                    abs_tol=1e-10,
+                ):
+                    raise RegistryError("B3 numerical audit found invalid totals probabilities")
+                score_probabilities = tuple(
+                    value for row in result.joint_score_probabilities for value in row
+                )
+                if any(not math.isfinite(value) or value < 0 for value in score_probabilities):
+                    raise RegistryError("B3 numerical audit found an invalid score probability")
+                minimum_lambda = min(minimum_lambda, result.lambda_home, result.lambda_away)
+                maximum_lambda = max(maximum_lambda, result.lambda_home, result.lambda_away)
+                maximum_tail = max(maximum_tail, result.omitted_joint_tail_probability)
+                maximum_normalization_residual = max(
+                    maximum_normalization_residual, abs(result.normalization_residual)
+                )
+                combination_count += 1
+    if maximum_tail > 1e-8:
+        raise RegistryError("B3 numerical audit exceeded the adaptive score-grid tail limit")
+    return {
+        "competition_team_combinations": combination_count,
+        "positive_lambdas": minimum_lambda > 0,
+        "minimum_lambda": minimum_lambda,
+        "maximum_lambda": maximum_lambda,
+        "finite_probabilities": True,
+        "one_x_two_simplex_valid": True,
+        "btts_complementary": True,
+        "over_under_complementary": True,
+        "dixon_coles_adjustment_valid": True,
+        "negative_score_probabilities": 0,
+        "maximum_omitted_joint_tail_probability": maximum_tail,
+        "maximum_normalization_residual": maximum_normalization_residual,
+    }
+
+
+def _current_forecast_audit(
+    connection: psycopg.Connection[Any],
+    *,
+    as_of: datetime,
+    preferred_artifact_id: UUID | None = None,
+) -> dict[str, Any]:
+    rows = connection.execute(
+        """WITH upcoming AS (
+             SELECT fixture.id, fixture.kickoff_at, home.canonical_name AS home,
+                    away.canonical_name AS away
+             FROM fixtures AS fixture
+             JOIN teams AS home ON home.id = fixture.home_team_id
+             JOIN teams AS away ON away.id = fixture.away_team_id
+             WHERE fixture.fixture_status IN ('SCHEDULED','POSTPONED')
+               AND fixture.kickoff_at > %s
+             ORDER BY fixture.kickoff_at, fixture.id LIMIT 12
+           )
+           SELECT upcoming.id, upcoming.home, upcoming.away, upcoming.kickoff_at,
+                  prediction.id AS prediction_id, prediction.model_artifact_id,
+                  prediction.raw_probabilities, prediction.raw_lambdas,
+                  artifact.model_variant, artifact.fitted_parameters,
+                  artifact.fitting_configuration
+           FROM upcoming
+           LEFT JOIN LATERAL (
+             SELECT value.* FROM prediction_snapshots AS value
+             WHERE value.fixture_id = upcoming.id AND value.registry_role = 'CHALLENGER'
+             ORDER BY CASE WHEN value.model_artifact_id = %s THEN 1 ELSE 0 END DESC,
+                      value.prediction_timestamp DESC, value.created_at DESC, value.id DESC
+             LIMIT 1
+           ) AS prediction ON TRUE
+           LEFT JOIN model_artifacts AS artifact ON artifact.id = prediction.model_artifact_id
+           ORDER BY upcoming.kickoff_at, upcoming.id""",
+        (as_of, preferred_artifact_id),
+    ).fetchall()
+    forecasts: list[ForecastDiagnostic] = []
+    details: list[dict[str, Any]] = []
+    for row in rows:
+        if row[4] is None:
+            continue
+        raw = row[6]
+        one_x_two = raw[CalibrationDomain.ONE_X_TWO.value]
+        lambdas = row[7]
+        fitted = row[9]
+        fixture = connection.execute(
+            "SELECT home_team_id, away_team_id FROM fixtures WHERE id = %s", (row[0],)
+        ).fetchone()
+        effects = [
+            float(fitted.get(channel, {}).get(str(team_id), 0.0))
+            for team_id in fixture
+            for channel in ("attack", "defence")
+        ]
+        pooled = not any(abs(value) > 1e-12 for value in effects)
+        forecast = ForecastDiagnostic(
+            fixture_id=row[0],
+            one_x_two=(
+                float(one_x_two["home"]),
+                float(one_x_two["draw"]),
+                float(one_x_two["away"]),
+            ),
+            lambdas=(float(lambdas["home"]), float(lambdas["away"])),
+            uses_nonzero_team_effect=not pooled,
+            uses_pooled_fallback=pooled,
+        )
+        forecasts.append(forecast)
+        details.append(
+            {
+                "fixture_id": str(row[0]),
+                "fixture": f"{row[1]} · {row[2]}",
+                "kickoff": row[3].isoformat(),
+                "prediction_snapshot_id": str(row[4]),
+                "model_artifact_id": str(row[5]),
+                "model_variant": row[8],
+                "route_label": (row[10] or {}).get("route_label"),
+                "one_x_two": forecast.one_x_two,
+                "lambdas": forecast.lambdas,
+                "uses_team_specific_effects": not pooled,
+                "uses_pooled_baseline": pooled,
+            }
+        )
+    summary = asdict(forecast_differentiation(forecasts))
+    return {"summary": summary, "forecasts": details}
+
+
+def activate_team_specific_shadow_artifact(
+    database_url: str,
+    *,
+    dry_run: bool,
+    report_path: Path,
+) -> dict[str, Any]:
+    """Verify, register and prospectively capture the M13.7 B3 challenger."""
+
+    code_commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+    ).stdout.strip()
+    canonical_report = json.loads(report_path.read_text(encoding="utf-8"))
+    now = datetime.now(UTC)
+    with psycopg.connect(database_url) as connection:
+        metadata, parameters, artifact = prepare_team_specific_shadow_activation(
+            connection,
+            code_commit=code_commit,
+            canonical_report=canonical_report,
+        )
+        numerical = _team_specific_numerical_audit(connection, parameters)
+        effects = team_effect_diagnostics(parameters)
+        before = _current_forecast_audit(connection, as_of=now)
+        strict_rows = connection.execute(
+            """WITH upcoming AS (
+                 SELECT id, competition_season_id, home_team_id, away_team_id
+                 FROM fixtures
+                 WHERE fixture_status IN ('SCHEDULED','POSTPONED')
+                   AND kickoff_at > %s
+                 ORDER BY kickoff_at, id LIMIT 12
+               )
+               SELECT upcoming.id
+               FROM upcoming
+               JOIN competition_seasons AS season
+                 ON season.id = upcoming.competition_season_id
+               WHERE season.competition_id = ANY(%s)
+                 AND upcoming.home_team_id = ANY(%s)
+                 AND upcoming.away_team_id = ANY(%s)
+               ORDER BY upcoming.id""",
+            (
+                now,
+                list(parameters.competition_intercepts),
+                list(parameters.attack),
+                list(parameters.attack),
+            ),
+        ).fetchall()
+        strict_fixture_ids = tuple(row[0] for row in strict_rows)
+        baseline = connection.execute(
+            """SELECT id FROM model_artifacts
+               WHERE status = 'SHADOW_ELIGIBLE'
+                 AND model_variant = 'INDEPENDENT_POISSON'
+                 AND fitting_configuration->>'unseen_fixture_scope_policy'
+                     = 'POOLED_B2_COMPLETE_SHRINKAGE_WITHIN_ACTIVE_SCOPE'
+               ORDER BY (fitting_configuration->>'fit_sample_count')::integer DESC NULLS LAST,
+                        created_at DESC, id DESC LIMIT 1"""
+        ).fetchone()
+        if baseline is None:
+            raise RegistryError("governed pooled Shadow baseline artifact was not found")
+        baseline_artifact_id = baseline[0]
+        if dry_run:
+            connection.rollback()
+            after = before
+            cohort: tuple[Any, ...] = ()
+            product = {"status": "DRY_RUN_NOT_MATERIALIZED"}
+            registered = False
+        else:
+            service = RegistryService(connection)
+            artifact = service.register_challenger(artifact)
+            from .shadow import ShadowService, ShadowStatus, StageSchedulePolicy
+
+            shadow = ShadowService(connection)
+            capture_at = datetime.now(UTC)
+            cohort = shadow.capture_matched_artifact_cohort(
+                fixture_ids=strict_fixture_ids,
+                artifact_ids=(baseline_artifact_id, artifact.id),
+                now=capture_at,
+                code_commit=code_commit,
+            )
+            if any(item.status is ShadowStatus.FAILED for item in cohort):
+                raise RegistryError("matched prospective B3 cohort capture failed")
+            shadow.persist_run(
+                run_kind="MANUAL",
+                trigger_source="CLI",
+                scheduled_at=capture_at,
+                started_at=capture_at,
+                ended_at=datetime.now(UTC),
+                status=(
+                    "COMPLETED"
+                    if any(item.status is ShadowStatus.CAPTURED for item in cohort)
+                    else "NO_STAGE_DUE"
+                ),
+                policy=StageSchedulePolicy(),
+                fixtures_considered=len(strict_fixture_ids),
+                fixtures_eligible=sum(item.status is ShadowStatus.CAPTURED for item in cohort),
+                snapshots_created=sum(len(item.snapshot_ids) for item in cohort),
+                snapshots_skipped=sum(item.status is not ShadowStatus.CAPTURED for item in cohort),
+                acquisition_requests=0,
+                cache_hits=0,
+                failures=0,
+                monetary_cost_gbp=0.0,
+                outcomes=cohort,
+            )
+            product = shadow.materialize_product_evidence(
+                as_of=capture_at, model_artifact_id=artifact.id
+            )
+            after = _current_forecast_audit(
+                connection, as_of=capture_at, preferred_artifact_id=artifact.id
+            )
+            champion_count = connection.execute(
+                "SELECT count(*) FROM champion_assignments"
+            ).fetchone()[0]
+            production_predictions = connection.execute(
+                """SELECT count(*) FROM prediction_snapshots
+                   WHERE model_artifact_id = %s AND registry_role = 'CHAMPION'""",
+                (artifact.id,),
+            ).fetchone()[0]
+            production_decisions = connection.execute(
+                """SELECT count(*) FROM decision_snapshots AS decision
+                   JOIN prediction_snapshots AS prediction
+                     ON prediction.id = decision.prediction_snapshot_id
+                   WHERE prediction.model_artifact_id = %s AND decision.mode = 'PRODUCTION'""",
+                (artifact.id,),
+            ).fetchone()[0]
+            if champion_count or production_predictions or production_decisions:
+                raise RegistryError("M13.7 production-isolation assertion failed")
+            connection.commit()
+            registered = True
+        attacks = tuple(parameters.attack.values())
+        defences = tuple(parameters.defence.values())
+        return {
+            "status": (
+                "TEAM_SPECIFIC_SHADOW_REGISTERED" if registered else "TEAM_SPECIFIC_SHADOW_READY"
+            ),
+            "registered": registered,
+            "artifact_id": str(artifact.id),
+            "artifact_hash": artifact.artifact_hash,
+            "artifact_status": artifact.status.value,
+            "model_variant": artifact.model_variant.value,
+            "registry_role": RegistryRole.CHALLENGER.value,
+            "calibration_state": CalibrationState.UNAVAILABLE.value,
+            "code_commit": code_commit,
+            "training_cutoff": parameters.training_cutoff.isoformat(),
+            "training_data_fingerprint": artifact.training_data_fingerprint,
+            "training_sample_count": metadata["activation"]["fit_sample_count"],
+            "competition_count": len(parameters.competition_intercepts),
+            "team_count": effects.team_count,
+            "team_effects": {
+                **asdict(effects),
+                "minimum_attack": min(attacks),
+                "maximum_attack": max(attacks),
+                "minimum_defence": min(defences),
+                "maximum_defence": max(defences),
+                "attack_population_variance": math.fsum(
+                    (value - math.fsum(attacks) / len(attacks)) ** 2 for value in attacks
+                )
+                / len(attacks),
+                "defence_population_variance": math.fsum(
+                    (value - math.fsum(defences) / len(defences)) ** 2 for value in defences
+                )
+                / len(defences),
+                "pathological_values": any(abs(value) > 3.0 for value in (*attacks, *defences)),
+            },
+            "rho": parameters.rho,
+            "numerical_sanity": numerical,
+            "m6_verification": metadata["verification"],
+            "inference_scope": metadata["activation"]["inference_scope"],
+            "strict_fixture_ids": [str(value) for value in strict_fixture_ids],
+            "strict_fixture_count": len(strict_fixture_ids),
+            "pooled_baseline_artifact_id": str(baseline_artifact_id),
+            "forecast_diversity_before": before,
+            "forecast_diversity_after": after,
+            "prospective_cohort": [
+                {
+                    "fixture_id": str(item.plan.fixture_id),
+                    "stage": item.plan.stage.value,
+                    "status": item.status.value,
+                    "reason": item.reason,
+                    "snapshot_ids": [str(value) for value in item.snapshot_ids],
+                    "diagnostics": item.diagnostics,
+                }
+                for item in cohort
+            ],
+            "product_evidence": product,
+            "production_champion_count": 0,
+            "production_predictions_from_artifact": 0,
+            "production_decisions_from_artifact": 0,
+            "provider_calls": 0,
+            "network_calls": 0,
+            "ai_calls": 0,
+            "external_cost_gbp": 0.0,
+        }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="ElevenVector local M7 registry smoke")
     parser.add_argument("--database-url", required=True)
     parser.add_argument("--activate-shadow", action="store_true")
+    parser.add_argument("--activate-team-shadow", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
         "--output-directory",
         type=Path,
         default=Path("data/research/reports"),
     )
+    parser.add_argument(
+        "--m6-report",
+        type=Path,
+        default=Path(
+            "data/research/reports/"
+            "bfec36df90e3f80711c53515fb17783c6ed8993d851d2eb01254c71c80a1970d.json"
+        ),
+    )
     args = parser.parse_args(argv)
-    result = (
-        activate_shadow_artifact(
+    if args.activate_shadow and args.activate_team_shadow:
+        parser.error("choose only one Shadow activation mode")
+    if args.activate_team_shadow:
+        result = activate_team_specific_shadow_artifact(
+            args.database_url,
+            dry_run=args.dry_run,
+            report_path=args.m6_report,
+        )
+    elif args.activate_shadow:
+        result = activate_shadow_artifact(
             args.database_url,
             dry_run=args.dry_run,
             output_directory=args.output_directory,
         )
-        if args.activate_shadow
-        else run_local_registry_smoke(args.database_url)
-    )
+    else:
+        result = run_local_registry_smoke(args.database_url)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 
