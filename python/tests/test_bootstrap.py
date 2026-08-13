@@ -13,6 +13,7 @@ from elevenvector_quantitative.bootstrap import (
     parse_args,
     persist_highlightly_fixture,
 )
+from elevenvector_quantitative.coverage_closure import select_closure_candidates
 from elevenvector_quantitative.targeted_history import (
     CandidateFixture,
     SimulationFixture,
@@ -250,3 +251,42 @@ def test_targeted_simulation_blocks_target_future_and_simultaneous_leakage() -> 
     result = simulate_basic_eligibility(fixtures, frozenset({"A", "B"}))
     assert result.eligible_count == 0
     assert result.covered_upcoming_team_keys == frozenset()
+
+
+def test_coverage_closure_selection_is_target_complete_and_reverse_minimal() -> None:
+    candidates = tuple(_candidate(index, "A", "B") for index in range(1, 6))
+    selected = select_closure_candidates(
+        existing=(), candidates=candidates, target_team_keys=frozenset({"A", "B"})
+    )
+    result = simulate_basic_eligibility(
+        tuple(
+            SimulationFixture(
+                item.provider_fixture_id,
+                item.competition,
+                item.home_team_key,
+                item.away_team_key,
+                item.kickoff,
+                item.model_available_at,
+            )
+            for item in selected
+        ),
+        frozenset({"A", "B"}),
+    )
+    assert result.covered_upcoming_team_keys == frozenset({"A", "B"})
+    for removed in selected:
+        trial = tuple(item for item in selected if item is not removed)
+        trial_result = simulate_basic_eligibility(
+            tuple(
+                SimulationFixture(
+                    item.provider_fixture_id,
+                    item.competition,
+                    item.home_team_key,
+                    item.away_team_key,
+                    item.kickoff,
+                    item.model_available_at,
+                )
+                for item in trial
+            ),
+            frozenset({"A", "B"}),
+        )
+        assert trial_result.covered_upcoming_team_keys != frozenset({"A", "B"})

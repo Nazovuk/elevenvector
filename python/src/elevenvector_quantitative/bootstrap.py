@@ -413,20 +413,31 @@ def _ensure_mapping(
 
 
 def _ensure_competition(
-    connection: psycopg.Connection[Any], target: CompetitionTarget, season_label: str
+    connection: psycopg.Connection[Any],
+    target: CompetitionTarget,
+    season_label: str,
+    *,
+    coverage_status: str = "ACTIVE",
+    competition_type: str = "DOMESTIC_LEAGUE",
 ) -> tuple[UUID, UUID]:
     row = connection.execute(
         "SELECT id FROM competitions WHERE canonical_name = %s AND association_code = %s "
-        "AND competition_type = 'DOMESTIC_LEAGUE' AND tier = %s ORDER BY created_at LIMIT 1",
-        (target.canonical_name, target.association_code, target.tier),
+        "AND competition_type = %s AND tier = %s ORDER BY created_at LIMIT 1",
+        (target.canonical_name, target.association_code, competition_type, target.tier),
     ).fetchone()
     competition_id = (
         row[0]
         if row
         else connection.execute(
             "INSERT INTO competitions (canonical_name, association_code, competition_type, tier, coverage_status, is_official) "
-            "VALUES (%s, %s, 'DOMESTIC_LEAGUE', %s, 'ACTIVE', TRUE) RETURNING id",
-            (target.canonical_name, target.association_code, target.tier),
+            "VALUES (%s, %s, %s, %s, %s, TRUE) RETURNING id",
+            (
+                target.canonical_name,
+                target.association_code,
+                competition_type,
+                target.tier,
+                coverage_status,
+            ),
         ).fetchone()[0]
     )
     _ensure_mapping(
@@ -504,6 +515,28 @@ def persist_highlightly_fixture(
     target = TARGET_BY_LEAGUE.get(_provider_id(league))
     if target is None or str(league.get("name")) != target.canonical_name:
         return None
+    return persist_highlightly_fixture_for_target(
+        connection, match, target, coverage_status="ACTIVE"
+    )
+
+
+def persist_highlightly_fixture_for_target(
+    connection: psycopg.Connection[Any],
+    match: dict[str, Any],
+    target: CompetitionTarget,
+    *,
+    coverage_status: str = "CONTEXT_ONLY",
+    competition_type: str = "DOMESTIC_LEAGUE",
+) -> UUID | None:
+    """Persist an exact governed league result without expanding product coverage."""
+
+    league = match.get("league")
+    if (
+        not isinstance(league, dict)
+        or _provider_id(league) != target.highlightly_league_id
+        or str(league.get("name")) != target.canonical_name
+    ):
+        return None
     provider_fixture_id = _provider_id(match)
     existing = _mapping_target(connection, "highlightly", "FIXTURE", provider_fixture_id)
     if existing:
@@ -524,7 +557,13 @@ def persist_highlightly_fixture(
             (kickoff, status, match.get("round"), existing[0]),
         )
         return existing[0]
-    _, season_id = _ensure_competition(connection, target, str(league.get("season")))
+    _, season_id = _ensure_competition(
+        connection,
+        target,
+        str(league.get("season")),
+        coverage_status=coverage_status,
+        competition_type=competition_type,
+    )
     home, away = match.get("homeTeam"), match.get("awayTeam")
     if not isinstance(home, dict) or not isinstance(away, dict):
         return None

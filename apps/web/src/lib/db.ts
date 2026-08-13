@@ -200,9 +200,9 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
          , CASE
              WHEN prediction.registry_role IS NOT NULL THEN NULL
              WHEN '${mode}' = 'PRODUCTION' THEN 'NO_PRODUCTION_CHAMPION'
-             WHEN feature.data_class = 'MODEL_DEGRADED' THEN 'TEAM_HISTORY_UNAVAILABLE'
              WHEN fixture.kickoff_at > CURRENT_TIMESTAMP + INTERVAL '48 hours'
                THEN 'EARLY_WINDOW_NOT_OPEN'
+             WHEN feature.data_class = 'MODEL_DEGRADED' THEN 'TEAM_HISTORY_UNAVAILABLE'
              WHEN feature.id IS NULL THEN 'FEATURE_SNAPSHOT_UNAVAILABLE'
              WHEN NOT EXISTS (
                SELECT 1 FROM model_artifacts artifact
@@ -736,9 +736,9 @@ export async function getProductCoverage(): Promise<DataEnvelope<ProductCoverage
                         AND intelligence.comparison_state = 'COMPARISON_AVAILABLE') AS compared,
               CASE
                 WHEN prediction.id IS NOT NULL THEN NULL
-                WHEN feature.data_class = 'MODEL_DEGRADED' THEN 'TEAM_HISTORY_UNAVAILABLE'
                 WHEN fixture.kickoff_at > CURRENT_TIMESTAMP + INTERVAL '48 hours'
                   THEN 'EARLY_WINDOW_NOT_OPEN'
+                WHEN feature.data_class = 'MODEL_DEGRADED' THEN 'TEAM_HISTORY_UNAVAILABLE'
                 WHEN feature.id IS NULL THEN 'FEATURE_SNAPSHOT_UNAVAILABLE'
                 ELSE 'FORECAST_NOT_CAPTURED'
               END AS unavailable_reason

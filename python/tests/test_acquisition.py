@@ -272,6 +272,18 @@ def test_adapters_preserve_frozen_provider_payloads_and_william_hill_identity() 
     )
     matches = highlighted.matches(limit=100, offset=100, mode=AcquisitionMode.FREE_ONLY)
     assert matches.payload["pagination"]["totalCount"] == 230
+    league_transport = FakeTransport([success_response({"data": []})])
+    HighlightlyAdapter(service(league_transport), "safe-h-key").leagues(
+        limit=100,
+        season=2025,
+        country_name="France",
+        league_name="National",
+        mode=AcquisitionMode.FREE_ONLY,
+    )
+    assert "/leagues?" in league_transport.calls[0].url
+    assert "countryName=France" in league_transport.calls[0].url
+    assert "leagueName=National" in league_transport.calls[0].url
+    assert "season=2025" in league_transport.calls[0].url
     markets = william_hill_markets(fixture("the_odds_api_markets.json"))
     assert {market["market"] for market in markets} == {"h2h", "btts", "totals"}
     assert all(market["bookmaker_key"] == "williamhill" for market in markets)
