@@ -995,7 +995,9 @@ def main(argv: list[str] | None = None) -> int:
         warnings: list[str] = []
         for item in due:
             try:
-                created += len(service.capture_plan(item, now=started))
+                captured = service.capture_plan(item, now=started)
+                connection.commit()
+                created += len(captured)
             except (ValueError, psycopg.Error) as error:
                 connection.rollback()
                 warnings.append(f"{item.fixture_id}:{item.stage.value}:{error}")
