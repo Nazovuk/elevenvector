@@ -17,6 +17,7 @@ import type {
   IntelligenceView,
   MarketView,
   PredictionView,
+  ProspectivePerformance,
   ScheduleView,
   SystemStatus,
   XiPlayerView,
@@ -462,6 +463,124 @@ export async function getLatestDecisionRun(mode = "PRODUCTION"): Promise<DataEnv
     } : null,
   };
 }
+
+interface ProspectiveAggregateRow extends QueryResultRow {
+  observations: string;
+  valid_observations: string;
+  evaluated_observations: string;
+  headline_evaluations: string;
+  latest_evaluated_at: Date | null;
+  one_x_two_log_loss: number | null;
+  one_x_two_brier: number | null;
+  one_x_two_rps: number | null;
+  btts_log_loss: number | null;
+  btts_brier: number | null;
+  over_log_loss: number | null;
+  over_brier: number | null;
+  calibration_state: string | null;
+  one_x_two_ece: number | null;
+  btts_ece: number | null;
+  over_ece: number | null;
+}
+
+export const getProspectivePerformance = cache(async function getProspectivePerformance(): Promise<DataEnvelope<ProspectivePerformance>> {
+  const [aggregate, stages, models, recent, cost] = await Promise.all([
+    query<ProspectiveAggregateRow>(
+      `WITH latest_eval AS (
+         SELECT DISTINCT ON (prospective_observation_id) *
+         FROM prospective_evaluations ORDER BY prospective_observation_id, evaluation_version DESC
+       )
+       SELECT
+         (SELECT count(*)::text FROM prospective_observations) AS observations,
+         (SELECT count(*)::text FROM prospective_observations WHERE prospective_valid) AS valid_observations,
+         (SELECT count(*)::text FROM latest_eval) AS evaluated_observations,
+         (SELECT count(*)::text FROM latest_eval WHERE valid_for_headline_metrics) AS headline_evaluations,
+         (SELECT max(created_at) FROM latest_eval) AS latest_evaluated_at,
+         avg((proper_scores->'ONE_X_TWO'->>'log_loss')::double precision) FILTER (WHERE valid_for_headline_metrics) AS one_x_two_log_loss,
+         avg((proper_scores->'ONE_X_TWO'->>'brier')::double precision) FILTER (WHERE valid_for_headline_metrics) AS one_x_two_brier,
+         avg((proper_scores->'ONE_X_TWO'->>'rps')::double precision) FILTER (WHERE valid_for_headline_metrics) AS one_x_two_rps,
+         avg((proper_scores->'BTTS'->>'log_loss')::double precision) FILTER (WHERE valid_for_headline_metrics) AS btts_log_loss,
+         avg((proper_scores->'BTTS'->>'brier')::double precision) FILTER (WHERE valid_for_headline_metrics) AS btts_brier,
+         avg((proper_scores->'OVER_2_5'->>'log_loss')::double precision) FILTER (WHERE valid_for_headline_metrics) AS over_log_loss,
+         avg((proper_scores->'OVER_2_5'->>'brier')::double precision) FILTER (WHERE valid_for_headline_metrics) AS over_brier,
+         CASE WHEN count(*) FILTER (WHERE valid_for_headline_metrics) = 0 THEN 'NO_SAMPLES'
+              WHEN count(*) FILTER (WHERE valid_for_headline_metrics) >= 200 THEN 'SUFFICIENT'
+              ELSE 'INSUFFICIENT_EVIDENCE' END AS calibration_state,
+         avg((calibration_diagnostics->'ONE_X_TWO'->>'ece')::double precision) FILTER (WHERE valid_for_headline_metrics) AS one_x_two_ece,
+         avg((calibration_diagnostics->'BTTS'->>'ece')::double precision) FILTER (WHERE valid_for_headline_metrics) AS btts_ece,
+         avg((calibration_diagnostics->'OVER_2_5'->>'ece')::double precision) FILTER (WHERE valid_for_headline_metrics) AS over_ece
+       FROM latest_eval`,
+    ),
+    query<{ stage: string; observations: string; valid: string; evaluated: string; skipped: string; missing_evidence: string; quota_blocked: string }>(
+      `WITH stages AS (SELECT unnest(ARRAY['EARLY','PRE_XI','CONFIRMED_XI','FINAL_PRE_KICKOFF']) AS stage)
+       SELECT stages.stage,
+         (SELECT count(*) FROM prospective_observations o WHERE o.stage = stages.stage)::text AS observations,
+         (SELECT count(*) FROM prospective_observations o WHERE o.stage = stages.stage AND o.prospective_valid)::text AS valid,
+         (SELECT count(*) FROM prospective_evaluations e JOIN prospective_observations o ON o.id = e.prospective_observation_id WHERE o.stage = stages.stage)::text AS evaluated,
+         (SELECT count(*) FROM prospective_scheduler_run_items i WHERE i.stage = stages.stage AND i.state = 'SKIPPED')::text AS skipped,
+         (SELECT count(*) FROM prospective_scheduler_run_items i WHERE i.stage = stages.stage AND i.reason LIKE '%EVIDENCE%')::text AS missing_evidence,
+         (SELECT count(*) FROM prospective_scheduler_run_items i WHERE i.stage = stages.stage AND i.state = 'BLOCKED')::text AS quota_blocked
+       FROM stages ORDER BY array_position(ARRAY['EARLY','PRE_XI','CONFIRMED_XI','FINAL_PRE_KICKOFF'], stages.stage)`,
+    ),
+    query<{ artifact: string; role: string; matched_samples: string; log_loss: number | null; brier: number | null; rps: number | null; data_class: string; status: string }>(
+      `WITH latest_eval AS (
+         SELECT DISTINCT ON (prospective_observation_id) * FROM prospective_evaluations ORDER BY prospective_observation_id, evaluation_version DESC
+       ), matched AS (
+         SELECT o.fixture_id, o.stage, o.data_class FROM prospective_observations o JOIN latest_eval e ON e.prospective_observation_id = o.id
+         WHERE e.valid_for_headline_metrics GROUP BY o.fixture_id, o.stage, o.data_class HAVING count(DISTINCT o.model_artifact_id) > 1
+       )
+       SELECT o.model_artifact_id::text AS artifact, o.registry_role AS role,
+         count(DISTINCT o.fixture_id)::text AS matched_samples,
+         avg((e.proper_scores->'ONE_X_TWO'->>'log_loss')::double precision) AS log_loss,
+         avg((e.proper_scores->'ONE_X_TWO'->>'brier')::double precision) AS brier,
+         avg((e.proper_scores->'ONE_X_TWO'->>'rps')::double precision) AS rps,
+         o.data_class, CASE WHEN count(DISTINCT o.fixture_id) >= 30 THEN 'DESCRIPTIVE' ELSE 'INSUFFICIENT_MATCHED_EVIDENCE' END AS status
+       FROM prospective_observations o JOIN latest_eval e ON e.prospective_observation_id = o.id
+       JOIN matched m ON m.fixture_id = o.fixture_id AND m.stage = o.stage AND m.data_class = o.data_class
+       WHERE e.valid_for_headline_metrics
+       GROUP BY o.model_artifact_id, o.registry_role, o.data_class ORDER BY matched_samples DESC`,
+    ),
+    query<{ fixture_id: string; fixture_label: string; stage: string; artifact: string; evaluated_at: Date; valid: boolean }>(
+      `SELECT o.fixture_id::text, home.canonical_name || ' · ' || away.canonical_name AS fixture_label,
+              o.stage, o.model_artifact_id::text AS artifact, e.created_at AS evaluated_at,
+              e.valid_for_headline_metrics AS valid
+       FROM prospective_evaluations e JOIN prospective_observations o ON o.id = e.prospective_observation_id
+       JOIN fixtures f ON f.id = o.fixture_id JOIN teams home ON home.id = f.home_team_id JOIN teams away ON away.id = f.away_team_id
+       ORDER BY e.created_at DESC LIMIT 20`,
+    ),
+    query<{ provider: string; stage: string | null; requests: string; units: string; cache_hits: string; blocked: string; monetary_cost_gbp: number }>(
+      `SELECT provider, stage, sum(request_count)::text AS requests, sum(quota_units)::text AS units,
+              sum(cache_hits)::text AS cache_hits, sum(blocked_calls)::text AS blocked,
+              sum(monetary_cost_gbp)::double precision AS monetary_cost_gbp
+       FROM prospective_cost_attributions GROUP BY provider, stage ORDER BY provider, stage`,
+    ),
+  ]);
+  const row = aggregate.data[0];
+  const valid = Number(row?.valid_observations ?? 0);
+  const data: ProspectivePerformance = {
+    sampleState: valid === 0 ? "NO_COMPLETED_EVALUABLE_FIXTURES" : valid >= 200 ? "SUFFICIENT_FOR_CALIBRATION" : "INSUFFICIENT_EVIDENCE",
+    observations: Number(row?.observations ?? 0),
+    validObservations: valid,
+    evaluatedObservations: Number(row?.evaluated_observations ?? 0),
+    headlineEvaluations: Number(row?.headline_evaluations ?? 0),
+    calibrationMinimum: 200,
+    calibration: {
+      state: row?.calibration_state ?? "NO_SAMPLES",
+      oneXTwoEce: numberOrNull(row?.one_x_two_ece),
+      bttsEce: numberOrNull(row?.btts_ece),
+      overEce: numberOrNull(row?.over_ece),
+    },
+    properScoring: {
+      oneXTwoLogLoss: numberOrNull(row?.one_x_two_log_loss), oneXTwoBrier: numberOrNull(row?.one_x_two_brier), oneXTwoRps: numberOrNull(row?.one_x_two_rps),
+      bttsLogLoss: numberOrNull(row?.btts_log_loss), bttsBrier: numberOrNull(row?.btts_brier), overLogLoss: numberOrNull(row?.over_log_loss), overBrier: numberOrNull(row?.over_brier),
+    },
+    stages: stages.data.map((item) => ({ stage: item.stage, observations: Number(item.observations), valid: Number(item.valid), evaluated: Number(item.evaluated), skipped: Number(item.skipped), missingEvidence: Number(item.missing_evidence), quotaBlocked: Number(item.quota_blocked) })),
+    models: models.data.map((item) => ({ artifact: item.artifact, role: item.role, matchedSamples: Number(item.matched_samples), logLoss: numberOrNull(item.log_loss), brier: numberOrNull(item.brier), rps: numberOrNull(item.rps), dataClass: item.data_class, status: item.status })),
+    recent: recent.data.map((item) => ({ fixtureId: item.fixture_id, fixtureLabel: item.fixture_label, stage: item.stage, artifact: item.artifact, evaluatedAt: iso(item.evaluated_at), valid: item.valid })),
+    cost: cost.data.map((item) => ({ provider: item.provider, stage: item.stage, requests: Number(item.requests), units: Number(item.units), cacheHits: Number(item.cache_hits), blocked: Number(item.blocked), monetaryCostGbp: Number(item.monetary_cost_gbp ?? 0) })),
+  };
+  return { data, databaseState: aggregate.databaseState, message: aggregate.message };
+});
 
 interface PredictionRow extends QueryResultRow {
   id: string;
@@ -940,7 +1059,7 @@ export const getChampionStatus = cache(async function getChampionStatus(): Promi
 });
 
 export const getSystemStatus = cache(async function getSystemStatus(): Promise<SystemStatus> {
-  const [migration, fixture, historical, quote, providerUsage, storage, largestTables, champion, m10, m11] = await Promise.all([
+  const [migration, fixture, historical, quote, providerUsage, storage, largestTables, champion, m10, m11, prospective] = await Promise.all([
     query<{ version: string }>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"),
     query<{ latest: Date | null }>("SELECT max(updated_at) AS latest FROM fixtures"),
     query<{ latest: Date | null }>(
@@ -990,10 +1109,11 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
            (SELECT max(observed_at) FROM fixture_context_observations),
            (SELECT max(observed_at) FROM manager_regime_observations),
            (SELECT max(observed_at) FROM fixture_weather_observations)
-         ) AS latest_context_evidence_at`,
+       ) AS latest_context_evidence_at`,
     ),
+    getProspectivePerformance(),
   ]);
-  const databaseState = [migration, fixture, historical, quote, providerUsage, storage, largestTables, champion, m10, m11].find(
+  const databaseState = [migration, fixture, historical, quote, providerUsage, storage, largestTables, champion, m10, m11, prospective].find(
     (item) => item.databaseState !== "CONNECTED",
   )?.databaseState ?? "CONNECTED";
   const storageBytes = Number(storage.data[0]?.bytes ?? 0);
@@ -1034,6 +1154,15 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
       latestContextEvidenceAt: m11.data[0]?.latest_context_evidence_at
         ? iso(m11.data[0].latest_context_evidence_at)
         : null,
+    },
+    prospective: {
+      schedulerStatus: prospective.data && prospective.data.observations >= 0 ? "OBSERVABLE" : "UNAVAILABLE",
+      lastRunAt: null,
+      nextExpectedRun: null,
+      observations: prospective.data?.observations ?? 0,
+      validObservations: prospective.data?.validObservations ?? 0,
+      evaluated: prospective.data?.evaluatedObservations ?? 0,
+      latestEvaluatedAt: prospective.data?.recent[0]?.evaluatedAt ?? null,
     },
   };
 });

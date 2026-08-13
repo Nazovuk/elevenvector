@@ -281,4 +281,75 @@ export interface SystemStatus {
     weatherObservations: number;
     latestContextEvidenceAt: string | null;
   };
+  prospective: {
+    schedulerStatus: string;
+    lastRunAt: string | null;
+    nextExpectedRun: string | null;
+    observations: number;
+    validObservations: number;
+    evaluated: number;
+    latestEvaluatedAt: string | null;
+  };
+}
+
+export interface ProspectiveStageCoverage {
+  stage: string;
+  observations: number;
+  valid: number;
+  evaluated: number;
+  skipped: number;
+  missingEvidence: number;
+  quotaBlocked: number;
+}
+
+export interface ProspectivePerformance {
+  sampleState: string;
+  observations: number;
+  validObservations: number;
+  evaluatedObservations: number;
+  headlineEvaluations: number;
+  calibrationMinimum: number;
+  calibration: {
+    state: string;
+    oneXTwoEce: number | null;
+    bttsEce: number | null;
+    overEce: number | null;
+  };
+  properScoring: {
+    oneXTwoLogLoss: number | null;
+    oneXTwoBrier: number | null;
+    oneXTwoRps: number | null;
+    bttsLogLoss: number | null;
+    bttsBrier: number | null;
+    overLogLoss: number | null;
+    overBrier: number | null;
+  };
+  stages: ProspectiveStageCoverage[];
+  models: {
+    artifact: string;
+    role: string;
+    matchedSamples: number;
+    logLoss: number | null;
+    brier: number | null;
+    rps: number | null;
+    dataClass: string;
+    status: string;
+  }[];
+  recent: {
+    fixtureId: string;
+    fixtureLabel: string;
+    stage: string;
+    artifact: string;
+    evaluatedAt: string;
+    valid: boolean;
+  }[];
+  cost: {
+    provider: string;
+    stage: string | null;
+    requests: number;
+    units: number;
+    cacheHits: number;
+    blocked: number;
+    monetaryCostGbp: number;
+  }[];
 }

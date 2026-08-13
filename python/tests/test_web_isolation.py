@@ -18,7 +18,10 @@ def test_web_is_read_only_and_has_no_provider_or_http_dependency() -> None:
         'fetch("https://api.the-odds-api.com',
     )
     assert all(marker not in source for marker in forbidden)
-    assert not list((WEB / "app").rglob("route.ts"))
+    routes = list((WEB / "app").rglob("route.ts"))
+    assert len(routes) == 1
+    cron = routes[0].read_text(encoding="utf-8")
+    assert "CRON_SECRET" in cron and "Bearer" in cron
 
 
 def test_db_adapter_enforces_read_only_transactions() -> None:

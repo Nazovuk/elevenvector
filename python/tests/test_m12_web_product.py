@@ -65,6 +65,10 @@ def test_web_is_server_read_only_and_has_no_public_secret_or_provider_route() ->
     assert "NEXT_PUBLIC_DATABASE" not in source
     assert "NEXT_PUBLIC_PROVIDER" not in source
     assert "DATABASE_URL_UNPOOLED" not in source
-    assert not list((WEB / "app").rglob("route.ts"))
+    cron_routes = list((WEB / "app").rglob("route.ts"))
+    assert len(cron_routes) == 1
+    cron_source = cron_routes[0].read_text(encoding="utf-8")
+    assert "CRON_SECRET" in cron_source and "Bearer" in cron_source
+    assert "provider" not in cron_source.lower() or "providerCalls" in cron_source
     assert "BEGIN READ ONLY" in read("lib/db.ts")
     assert "server-only" in read("lib/db.ts")

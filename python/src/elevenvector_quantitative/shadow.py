@@ -1,0 +1,1035 @@
+"""M13 prospective shadow mode primitives and governed persistence.
+
+This module is intentionally provider-neutral.  It plans cutoff-safe stages,
+scores immutable M7 snapshots after outcomes are known, and records operational
+evidence without changing prediction or registry rows.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import subprocess
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from typing import Any
+from uuid import UUID, uuid4
+
+import psycopg
+from psycopg.rows import dict_row
+from psycopg.types.json import Jsonb
+
+from .features import FeatureEngine, PredictionStage
+from .registry import (
+    ArtifactStatus,
+    CalibrationBundle,
+    CalibrationDomain,
+    RegistryRole,
+    RegistryService,
+    apply_calibrators,
+    build_prediction_snapshot,
+    infer_with_artifact,
+)
+from .research import (
+    ActualOutcome,
+    binary_brier,
+    binary_log_loss,
+    multiclass_brier,
+    multiclass_log_loss,
+    multiclass_reliability_diagnostics,
+    ranked_probability_score,
+    reliability_diagnostics,
+)
+
+PROSPECTIVE_PROTOCOL_VERSION = "prospective-shadow-v1.0.0"
+STAGE_SCHEDULER_POLICY_VERSION = "stage-scheduler-v1.0.0"
+EVALUATION_SCHEMA_VERSION = "prospective-evaluation-v1.0.0"
+OUTCOME_JOIN_POLICY_VERSION = "outcome-join-v1.0.0"
+SHADOW_COMPARISON_POLICY_VERSION = "shadow-comparison-v1.0.0"
+METRIC_EPSILON = 1e-15
+
+
+class ShadowStatus(StrEnum):
+    DUE = "DUE"
+    NOT_DUE = "NOT_DUE"
+    CAPTURED = "CAPTURED"
+    SKIPPED = "SKIPPED"
+    BLOCKED = "BLOCKED"
+    FAILED = "FAILED"
+
+
+class ProspectiveValidity(StrEnum):
+    VALID = "VALID"
+    INVALID = "INVALID"
+
+
+@dataclass(frozen=True)
+class StageSchedulePolicy:
+    """Central, versioned stage timing policy.
+
+    The offsets are intentionally conservative.  ``safety_buffer`` is always
+    enforced, so a late cron invocation cannot create a post-kickoff snapshot.
+    """
+
+    version: str = STAGE_SCHEDULER_POLICY_VERSION
+    early_offset: timedelta = timedelta(hours=48)
+    pre_xi_offset: timedelta = timedelta(hours=2)
+    confirmed_xi_earliest: timedelta = timedelta(hours=2)
+    final_offset: timedelta = timedelta(minutes=30)
+    safety_buffer: timedelta = timedelta(minutes=10)
+
+    def __post_init__(self) -> None:
+        if not self.version.strip():
+            raise ValueError("stage policy version must be non-empty")
+        for name in ("early_offset", "pre_xi_offset", "confirmed_xi_earliest", "final_offset"):
+            if getattr(self, name) <= timedelta(0):
+                raise ValueError(f"{name} must be positive")
+        if self.safety_buffer <= timedelta(0):
+            raise ValueError("safety_buffer must be positive")
+        if self.final_offset <= self.safety_buffer:
+            raise ValueError("final offset must leave a positive pre-kickoff window")
+
+    def offsets(self) -> dict[PredictionStage, timedelta]:
+        return {
+            PredictionStage.EARLY: self.early_offset,
+            PredictionStage.PRE_XI: self.pre_xi_offset,
+            PredictionStage.CONFIRMED_XI: self.confirmed_xi_earliest,
+            PredictionStage.FINAL_PRE_KICKOFF: self.final_offset,
+        }
+
+    def window(self, stage: PredictionStage, kickoff: datetime) -> tuple[datetime, datetime]:
+        kickoff = _aware(kickoff)
+        return kickoff - self.offsets()[stage], kickoff - self.safety_buffer
+
+    def due(
+        self,
+        stage: PredictionStage,
+        kickoff: datetime,
+        now: datetime,
+        *,
+        confirmed_xi_evidence: bool = False,
+    ) -> bool:
+        now = _aware(now)
+        start, end = self.window(stage, kickoff)
+        if not start <= now < end:
+            return False
+        if stage is PredictionStage.CONFIRMED_XI and not confirmed_xi_evidence:
+            return False
+        return True
+
+    def serializable(self) -> dict[str, Any]:
+        return {
+            "version": self.version,
+            "early_hours": self.early_offset.total_seconds() / 3600,
+            "pre_xi_hours": self.pre_xi_offset.total_seconds() / 3600,
+            "confirmed_xi_earliest_hours": self.confirmed_xi_earliest.total_seconds() / 3600,
+            "final_minutes": self.final_offset.total_seconds() / 60,
+            "safety_buffer_minutes": self.safety_buffer.total_seconds() / 60,
+        }
+
+
+@dataclass(frozen=True)
+class StagePlan:
+    fixture_id: UUID
+    stage: PredictionStage
+    kickoff: datetime
+    due_at: datetime
+    safety_cutoff: datetime
+    status: ShadowStatus
+    reason: str
+
+
+def _aware(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("timestamp must be timezone-aware")
+    return value.astimezone(UTC)
+
+
+def _canonical(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str, allow_nan=False)
+
+
+def _hash(value: object) -> str:
+    return hashlib.sha256(_canonical(value).encode()).hexdigest()
+
+
+def plan_fixture(
+    fixture_id: UUID,
+    kickoff: datetime,
+    now: datetime,
+    *,
+    policy: StageSchedulePolicy = StageSchedulePolicy(),
+    confirmed_xi_evidence: bool = False,
+) -> tuple[StagePlan, ...]:
+    """Return all four stages in deterministic order, including absent stages."""
+
+    kickoff = _aware(kickoff)
+    now = _aware(now)
+    plans: list[StagePlan] = []
+    for stage in PredictionStage:
+        due_at, safety_cutoff = policy.window(stage, kickoff)
+        if now >= kickoff:
+            status, reason = ShadowStatus.SKIPPED, "KICKOFF_PASSED"
+        elif stage is PredictionStage.CONFIRMED_XI and not confirmed_xi_evidence:
+            status, reason = ShadowStatus.NOT_DUE, "CONFIRMED_XI_EVIDENCE_ABSENT"
+        elif now < due_at:
+            status, reason = ShadowStatus.NOT_DUE, "STAGE_WINDOW_NOT_OPEN"
+        elif now >= safety_cutoff:
+            status, reason = ShadowStatus.SKIPPED, "SAFETY_CUTOFF_REACHED"
+        else:
+            status, reason = ShadowStatus.DUE, "STAGE_WINDOW_OPEN"
+        plans.append(StagePlan(fixture_id, stage, kickoff, due_at, safety_cutoff, status, reason))
+    return tuple(plans)
+
+
+def validate_prospective_prediction(
+    *,
+    prediction_timestamp: datetime,
+    kickoff: datetime,
+    evidence_observed_at: Sequence[datetime] = (),
+    feature_cutoff: datetime | None = None,
+) -> tuple[ProspectiveValidity, str | None]:
+    """Reject post-kickoff or future-evidence predictions without dropping them."""
+
+    prediction_timestamp = _aware(prediction_timestamp)
+    kickoff = _aware(kickoff)
+    if prediction_timestamp >= kickoff:
+        return ProspectiveValidity.INVALID, "PREDICTION_AT_OR_AFTER_KICKOFF"
+    if feature_cutoff is not None and _aware(feature_cutoff) > prediction_timestamp:
+        return ProspectiveValidity.INVALID, "FEATURE_CUTOFF_AFTER_PREDICTION"
+    for observed_at in evidence_observed_at:
+        if _aware(observed_at) > prediction_timestamp:
+            return ProspectiveValidity.INVALID, "POST_PREDICTION_EVIDENCE_CONTAMINATION"
+    return ProspectiveValidity.VALID, None
+
+
+@dataclass(frozen=True)
+class CostPreflight:
+    provider: str
+    operation: str
+    request_count: int
+    quota_units: float
+    known_remaining: float | None
+    reserve: float
+    expected_cost_gbp: float
+    status: str
+    reason: str
+
+
+def cost_preflight(
+    *,
+    provider: str,
+    operation: str,
+    request_count: int,
+    quota_units: float,
+    known_remaining: float | None,
+    reserve: float,
+    expected_cost_gbp: float = 0.0,
+) -> CostPreflight:
+    if min(request_count, quota_units, reserve, expected_cost_gbp) < 0:
+        raise ValueError("cost preflight values cannot be negative")
+    if expected_cost_gbp > 0:
+        return CostPreflight(
+            provider,
+            operation,
+            request_count,
+            quota_units,
+            known_remaining,
+            reserve,
+            expected_cost_gbp,
+            "BLOCKED",
+            "POSITIVE_MONETARY_COST",
+        )
+    if known_remaining is not None and known_remaining - quota_units < reserve:
+        return CostPreflight(
+            provider,
+            operation,
+            request_count,
+            quota_units,
+            known_remaining,
+            reserve,
+            expected_cost_gbp,
+            "BLOCKED",
+            "QUOTA_RESERVE_WOULD_BE_BREACHED",
+        )
+    return CostPreflight(
+        provider,
+        operation,
+        request_count,
+        quota_units,
+        known_remaining,
+        reserve,
+        expected_cost_gbp,
+        "ALLOWED",
+        "FREE_ONLY_WITHIN_RESERVE",
+    )
+
+
+def _clip(value: float) -> float:
+    return min(1 - METRIC_EPSILON, max(METRIC_EPSILON, value))
+
+
+@dataclass(frozen=True)
+class ProspectivePrediction:
+    fixture_id: UUID
+    stage: PredictionStage
+    model_artifact_id: UUID
+    registry_role: str
+    data_class: str
+    created_at: datetime
+    prediction_timestamp: datetime
+    kickoff: datetime
+    one_x_two: tuple[float, float, float]
+    btts_yes: float
+    over_2_5_yes: float
+    scoreline_probability: float | None = None
+    market: dict[str, Any] | None = None
+    decision: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True)
+class ProspectiveOutcome:
+    home_goals: int
+    away_goals: int
+
+    @property
+    def outcome(self) -> ActualOutcome:
+        if self.home_goals > self.away_goals:
+            return ActualOutcome.HOME
+        if self.home_goals < self.away_goals:
+            return ActualOutcome.AWAY
+        return ActualOutcome.DRAW
+
+    @property
+    def btts(self) -> bool:
+        return self.home_goals > 0 and self.away_goals > 0
+
+    @property
+    def over_2_5(self) -> bool:
+        return self.home_goals + self.away_goals >= 3
+
+
+def score_prospective_prediction(
+    prediction: ProspectivePrediction, outcome: ProspectiveOutcome
+) -> dict[str, Any]:
+    """Use the existing M6 definitions; no competing metric formulas are added."""
+
+    one_x_two = prediction.one_x_two
+    actual = outcome.outcome
+    one_x_two_log_loss = multiclass_log_loss([one_x_two], [actual])
+    one_x_two_brier = multiclass_brier([one_x_two], [actual])
+    one_x_two_rps = ranked_probability_score([one_x_two], [actual])
+    btts_log = binary_log_loss([prediction.btts_yes], [outcome.btts])
+    btts_brier_value = binary_brier([prediction.btts_yes], [outcome.btts])
+    over_log = binary_log_loss([prediction.over_2_5_yes], [outcome.over_2_5])
+    over_brier_value = binary_brier([prediction.over_2_5_yes], [outcome.over_2_5])
+    result: dict[str, Any] = {
+        "sample_count": 1,
+        "ONE_X_TWO": {
+            "log_loss": one_x_two_log_loss,
+            "brier": one_x_two_brier,
+            "rps": one_x_two_rps,
+        },
+        "BTTS": {"log_loss": btts_log, "brier": btts_brier_value},
+        "OVER_2_5": {"log_loss": over_log, "brier": over_brier_value},
+        "scoreline_nll": None,
+    }
+    if prediction.scoreline_probability is not None:
+        result["scoreline_nll"] = -__import__("math").log(_clip(prediction.scoreline_probability))
+    return result
+
+
+def calibration_summary(
+    predictions: Sequence[ProspectivePrediction],
+    outcomes: Sequence[ProspectiveOutcome],
+    *,
+    minimum_samples: int = 200,
+) -> dict[str, Any]:
+    if len(predictions) != len(outcomes):
+        raise ValueError("predictions and outcomes must have equal length")
+    if not predictions:
+        return {"state": "NO_SAMPLES", "sample_count": 0, "ece": None, "bins": []}
+    one_x_two = [item.one_x_two for item in predictions]
+    actual_1x2 = [item.outcome for item in outcomes]
+    btts = reliability_diagnostics(
+        [item.btts_yes for item in predictions], [item.btts for item in outcomes]
+    )
+    over = reliability_diagnostics(
+        [item.over_2_5_yes for item in predictions], [item.over_2_5 for item in outcomes]
+    )
+    multi = multiclass_reliability_diagnostics(one_x_two, actual_1x2)
+
+    def serial(diag: Any) -> dict[str, Any]:
+        return {
+            "ece": diag.expected_calibration_error,
+            "bins": [item.__dict__ for item in diag.bins],
+        }
+
+    state = "SUFFICIENT" if len(predictions) >= minimum_samples else "INSUFFICIENT_EVIDENCE"
+    return {
+        "state": state,
+        "sample_count": len(predictions),
+        "ONE_X_TWO": serial(multi),
+        "BTTS": serial(btts),
+        "OVER_2_5": serial(over),
+    }
+
+
+def matched_shadow_comparison(
+    predictions: Sequence[ProspectivePrediction],
+    outcomes: dict[UUID, ProspectiveOutcome],
+    *,
+    minimum_matches: int = 30,
+) -> dict[str, Any]:
+    """Compare artifacts only on identical fixture/stage/data-class cohorts."""
+
+    groups: dict[tuple[UUID, PredictionStage, str], list[ProspectivePrediction]] = {}
+    for prediction in predictions:
+        groups.setdefault(
+            (prediction.fixture_id, prediction.stage, prediction.data_class), []
+        ).append(prediction)
+    artifact_ids = sorted({str(item.model_artifact_id) for item in predictions})
+    if len(artifact_ids) < 2:
+        return {
+            "state": "INSUFFICIENT_MATCHED_EVIDENCE",
+            "matched_fixture_count": 0,
+            "artifacts": artifact_ids,
+        }
+    matched = [
+        values
+        for values in groups.values()
+        if len({str(value.model_artifact_id) for value in values}) >= 2
+    ]
+    by_artifact: dict[str, list[ProspectivePrediction]] = {
+        artifact: [] for artifact in artifact_ids
+    }
+    for group in matched:
+        for item in group:
+            by_artifact[str(item.model_artifact_id)].append(item)
+    count = len(matched)
+    metrics: dict[str, Any] = {}
+    for artifact, values in by_artifact.items():
+        if not values:
+            continue
+        rows = [score_prospective_prediction(value, outcomes[value.fixture_id]) for value in values]
+        metrics[artifact] = {
+            "matched_fixture_count": len(values),
+            "ONE_X_TWO_log_loss": sum(row["ONE_X_TWO"]["log_loss"] for row in rows) / len(rows),
+            "ONE_X_TWO_brier": sum(row["ONE_X_TWO"]["brier"] for row in rows) / len(rows),
+            "ONE_X_TWO_rps": sum(row["ONE_X_TWO"]["rps"] for row in rows) / len(rows),
+        }
+    return {
+        "state": "SUFFICIENT" if count >= minimum_matches else "INSUFFICIENT_MATCHED_EVIDENCE",
+        "matched_fixture_count": count,
+        "stage_match": True,
+        "data_class_match": True,
+        "artifacts": metrics,
+    }
+
+
+def stage_delta(previous: ProspectivePrediction, current: ProspectivePrediction) -> dict[str, Any]:
+    compatible = (
+        previous.fixture_id == current.fixture_id
+        and previous.model_artifact_id == current.model_artifact_id
+        and previous.data_class == current.data_class
+    )
+    if not compatible:
+        return {
+            "comparable": False,
+            "incompatibility_reason": "FIXTURE_MODEL_OR_DATA_CLASS_MISMATCH",
+        }
+    return {
+        "comparable": True,
+        "incompatibility_reason": None,
+        "fixture_id": str(current.fixture_id),
+        "from_stage": previous.stage.value,
+        "to_stage": current.stage.value,
+        "delta_p_home": current.one_x_two[0] - previous.one_x_two[0],
+        "delta_p_draw": current.one_x_two[1] - previous.one_x_two[1],
+        "delta_p_away": current.one_x_two[2] - previous.one_x_two[2],
+        "delta_p_btts": current.btts_yes - previous.btts_yes,
+        "delta_p_ou25": current.over_2_5_yes - previous.over_2_5_yes,
+        "decision_state_change": (previous.decision or {}).get("state")
+        != (current.decision or {}).get("state"),
+        "decision_from": (previous.decision or {}).get("state"),
+        "decision_to": (current.decision or {}).get("state"),
+    }
+
+
+class ShadowService:
+    """Small persistence boundary; acquisition remains outside this service."""
+
+    def __init__(self, connection: psycopg.Connection[Any]):
+        self.connection = connection
+
+    def due_fixtures(
+        self, now: datetime, policy: StageSchedulePolicy = StageSchedulePolicy()
+    ) -> tuple[StagePlan, ...]:
+        now = _aware(now)
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """
+                SELECT fixture.id AS fixture_id, fixture.kickoff_at,
+                       EXISTS (
+                           SELECT 1 FROM expected_xi_snapshots AS xi
+                           WHERE xi.fixture_id = fixture.id
+                             AND xi.confirmation_state = 'CONFIRMED'
+                             AND xi.evidence_observed_at <= %s
+                       ) AS confirmed_xi_evidence
+                FROM fixtures AS fixture
+                WHERE fixture_status IN ('SCHEDULED', 'POSTPONED') AND kickoff_at > %s
+                ORDER BY kickoff_at, id
+                """,
+                (now, now),
+            )
+            rows = cursor.fetchall()
+        result: list[StagePlan] = []
+        for row in rows:
+            for plan in plan_fixture(
+                row["fixture_id"],
+                row["kickoff_at"],
+                now,
+                policy=policy,
+                confirmed_xi_evidence=bool(row["confirmed_xi_evidence"]),
+            ):
+                if plan.status is ShadowStatus.DUE:
+                    result.append(plan)
+        return tuple(result)
+
+    def capture_plan(
+        self,
+        plan: StagePlan,
+        *,
+        now: datetime | None = None,
+        code_commit: str | None = None,
+    ) -> tuple[UUID, ...]:
+        """Create independent immutable predictions for every compatible shadow artifact.
+
+        The method reads only canonical persisted evidence and M7 artifacts.  It
+        intentionally does not acquire data; callers must perform any governed
+        pre-kickoff enrichment before invoking it.
+        """
+
+        now = _aware(now or datetime.now(UTC))
+        if plan.status is not ShadowStatus.DUE:
+            return ()
+        valid, reason = validate_prospective_prediction(
+            prediction_timestamp=plan.due_at,
+            kickoff=plan.kickoff,
+            feature_cutoff=plan.due_at,
+        )
+        if valid is not ProspectiveValidity.VALID:
+            raise ValueError(reason or "prospective validity failed")
+        feature = FeatureEngine(self.connection).build_snapshot(
+            fixture_id=plan.fixture_id,
+            prediction_timestamp=plan.due_at,
+            prediction_stage=plan.stage,
+        )
+        feature = FeatureEngine(self.connection).persist(feature)
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """SELECT fixture.competition_season_id, season.competition_id,
+                          fixture.home_team_id, fixture.away_team_id
+                   FROM fixtures AS fixture
+                   JOIN competition_seasons AS season ON season.id = fixture.competition_season_id
+                   WHERE fixture.id = %s""",
+                (plan.fixture_id,),
+            )
+            fixture_row = cursor.fetchone()
+            cursor.execute(
+                """SELECT id FROM model_artifacts
+                   WHERE prediction_stage = %s AND data_class = %s
+                     AND status IN ('SHADOW_ELIGIBLE', 'PRODUCTION_ELIGIBLE')
+                   ORDER BY created_at, id""",
+                (plan.stage.value, feature.data_class.value),
+            )
+            artifact_ids = [row["id"] for row in cursor.fetchall()]
+        if fixture_row is None:
+            raise ValueError("unknown canonical fixture")
+        if not artifact_ids:
+            return ()
+        registry = RegistryService(self.connection)
+        commit = (
+            code_commit
+            or subprocess.run(
+                ["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True
+            ).stdout.strip()
+        )
+        created: list[UUID] = []
+        for artifact_id in artifact_ids:
+            artifact = registry.get_model_artifact(artifact_id)
+            result = infer_with_artifact(
+                artifact,
+                feature,
+                competition_id=fixture_row["competition_id"],
+                home_team_id=fixture_row["home_team_id"],
+                away_team_id=fixture_row["away_team_id"],
+            )
+            calibrators = CalibrationBundle(
+                one_x_two=_first_calibrator(registry, artifact.id, CalibrationDomain.ONE_X_TWO),
+                btts=_first_calibrator(registry, artifact.id, CalibrationDomain.BTTS),
+                over_2_5=_first_calibrator(registry, artifact.id, CalibrationDomain.OVER_2_5),
+            )
+            application = apply_calibrators(result, artifact, calibrators)
+            role = RegistryRole.CHALLENGER
+            snapshot = build_prediction_snapshot(
+                feature_snapshot_id=_feature_id(self.connection, feature.content_hash),
+                feature_snapshot=feature,
+                model_artifact=artifact,
+                result=result,
+                calibration=application,
+                calibrators=calibrators,
+                registry_role=role,
+                code_commit=commit,
+                created_at=now,
+            )
+            snapshot = registry.persist_prediction_snapshot(snapshot)
+            prospective_valid, invalidation = validate_prospective_prediction(
+                prediction_timestamp=snapshot.prediction_timestamp,
+                kickoff=plan.kickoff,
+                feature_cutoff=feature.prediction_timestamp,
+            )
+            content = {
+                "fixture_id": str(plan.fixture_id),
+                "stage": plan.stage.value,
+                "prediction_snapshot_id": str(snapshot.id),
+                "model_artifact_id": str(artifact.id),
+                "created_at": snapshot.created_at.isoformat() if snapshot.created_at else None,
+                "prediction_cutoff": snapshot.prediction_timestamp.isoformat(),
+                "kickoff": plan.kickoff.isoformat(),
+                "prospective_valid": prospective_valid is ProspectiveValidity.VALID,
+            }
+            with self.connection.transaction():
+                self.connection.execute(
+                    """INSERT INTO prospective_observations
+                    (fixture_id, stage, prediction_snapshot_id, model_artifact_id,
+                     registry_role, data_class, created_at, prediction_cutoff, kickoff_at,
+                     eligibility_state, prospective_valid, invalidation_reason,
+                     evidence_cutoff_valid, content_hash)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT (content_hash) DO NOTHING""",
+                    (
+                        plan.fixture_id,
+                        plan.stage.value,
+                        snapshot.id,
+                        artifact.id,
+                        role.value,
+                        feature.data_class.value,
+                        snapshot.created_at or now,
+                        snapshot.prediction_timestamp,
+                        plan.kickoff,
+                        "ELIGIBLE"
+                        if prospective_valid is ProspectiveValidity.VALID
+                        else "INELIGIBLE",
+                        prospective_valid is ProspectiveValidity.VALID,
+                        invalidation,
+                        prospective_valid is ProspectiveValidity.VALID,
+                        _hash(content),
+                    ),
+                )
+            created.append(snapshot.id)
+        return tuple(created)
+
+    def persist_run(
+        self,
+        *,
+        run_kind: str,
+        trigger_source: str,
+        scheduled_at: datetime,
+        started_at: datetime,
+        ended_at: datetime,
+        status: str,
+        policy: StageSchedulePolicy,
+        fixtures_considered: int,
+        fixtures_eligible: int,
+        snapshots_created: int,
+        snapshots_skipped: int,
+        acquisition_requests: int,
+        cache_hits: int,
+        failures: int,
+        monetary_cost_gbp: float,
+        warnings: Sequence[str] = (),
+        error_detail: str | None = None,
+        items: Sequence[StagePlan] = (),
+    ) -> UUID:
+        started_at, ended_at, scheduled_at = map(_aware, (started_at, ended_at, scheduled_at))
+        content = {
+            "run_kind": run_kind,
+            "trigger_source": trigger_source,
+            "scheduled_at": scheduled_at.isoformat(),
+            "started_at": started_at.isoformat(),
+            "ended_at": ended_at.isoformat(),
+            "status": status,
+            "policy": policy.serializable(),
+            "fixtures_considered": fixtures_considered,
+            "fixtures_eligible": fixtures_eligible,
+            "snapshots_created": snapshots_created,
+            "snapshots_skipped": snapshots_skipped,
+            "acquisition_requests": acquisition_requests,
+            "cache_hits": cache_hits,
+            "failures": failures,
+            "monetary_cost_gbp": monetary_cost_gbp,
+            "warnings": list(warnings),
+            "error_detail": error_detail,
+        }
+        run_id = uuid4()
+        with self.connection.transaction():
+            self.connection.execute(
+                """INSERT INTO prospective_scheduler_runs
+                (id, run_kind, trigger_source, scheduled_at, started_at, ended_at, status,
+                 plan_version, stage_policy, fixtures_considered, fixtures_eligible,
+                 snapshots_created, snapshots_skipped, acquisition_requests, cache_hits,
+                 failures, monetary_cost_gbp, warnings, error_detail, content_hash)
+                VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (
+                    run_id,
+                    run_kind,
+                    trigger_source,
+                    scheduled_at,
+                    started_at,
+                    ended_at,
+                    status,
+                    policy.version,
+                    Jsonb(policy.serializable()),
+                    fixtures_considered,
+                    fixtures_eligible,
+                    snapshots_created,
+                    snapshots_skipped,
+                    acquisition_requests,
+                    cache_hits,
+                    failures,
+                    monetary_cost_gbp,
+                    Jsonb(list(warnings)),
+                    error_detail,
+                    _hash(content),
+                ),
+            )
+            for item in items:
+                self.connection.execute(
+                    """INSERT INTO prospective_scheduler_run_items
+                    (run_id, fixture_id, stage, kickoff_at, due_at, safety_cutoff, state, reason)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    (
+                        run_id,
+                        item.fixture_id,
+                        item.stage.value,
+                        item.kickoff,
+                        item.due_at,
+                        item.safety_cutoff,
+                        item.status.value,
+                        item.reason,
+                    ),
+                )
+        return run_id
+
+    def join_outcomes(self, *, as_of: datetime | None = None) -> int:
+        """Append outcome versions and never mutate prediction/evaluation rows."""
+
+        cutoff = _aware(as_of or datetime.now(UTC))
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """SELECT result.id AS result_id, result.fixture_id, result.home_score,
+                        result.away_score, result.observed_at, result.provider,
+                        result.provider_fixture_id, result.content_hash
+                 FROM fixture_results AS result
+                 JOIN fixtures AS fixture ON fixture.id = result.fixture_id
+                 WHERE result.result_finality = 'FINAL'
+                   AND result.home_score IS NOT NULL AND result.away_score IS NOT NULL
+                   AND result.observed_at <= %s
+                   AND EXISTS (SELECT 1 FROM prospective_observations AS observation
+                               WHERE observation.fixture_id = result.fixture_id)
+                   AND NOT EXISTS (SELECT 1 FROM fixture_results AS newer
+                                   WHERE newer.supersedes_result_id = result.id
+                                     AND newer.observed_at <= %s)
+                 ORDER BY result.fixture_id, result.observed_at, result.id""",
+                (cutoff, cutoff),
+            )
+            results = cursor.fetchall()
+        inserted = 0
+        for row in results:
+            with self.connection.cursor() as cursor:
+                if cursor.execute(
+                    "SELECT 1 FROM prospective_outcomes WHERE result_id = %s", (row["result_id"],)
+                ).fetchone():
+                    continue
+                prior = cursor.execute(
+                    """SELECT id, correction_version FROM prospective_outcomes
+                       WHERE fixture_id = %s
+                       ORDER BY correction_version DESC, created_at DESC LIMIT 1""",
+                    (row["fixture_id"],),
+                ).fetchone()
+                home, away = int(row["home_score"]), int(row["away_score"])
+                target = "HOME" if home > away else "AWAY" if home < away else "DRAW"
+                content = {
+                    "fixture_id": str(row["fixture_id"]),
+                    "result_id": str(row["result_id"]),
+                    "home": home,
+                    "away": away,
+                    "observed_at": row["observed_at"].isoformat(),
+                }
+                cursor.execute(
+                    """INSERT INTO prospective_outcomes
+                    (fixture_id, result_id, final_home_goals, final_away_goals, target_1x2,
+                     target_btts, target_ou25, completed_at, result_provenance,
+                     correction_version, supersedes_outcome_id, content_hash)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                    (
+                        row["fixture_id"],
+                        row["result_id"],
+                        home,
+                        away,
+                        target,
+                        "YES" if home > 0 and away > 0 else "NO",
+                        "OVER" if home + away >= 3 else "UNDER",
+                        row["observed_at"],
+                        Jsonb(
+                            {
+                                "provider": row["provider"],
+                                "provider_fixture_id": row["provider_fixture_id"],
+                                "content_hash": row["content_hash"],
+                                "policy_version": OUTCOME_JOIN_POLICY_VERSION,
+                            }
+                        ),
+                        int(prior[1]) + 1 if prior else 1,
+                        prior[0] if prior else None,
+                        _hash(content),
+                    ),
+                )
+                inserted += 1
+        self.connection.commit()
+        return inserted
+
+    def evaluate_completed(self, *, as_of: datetime | None = None) -> int:
+        """Persist one immutable evaluation version for each newly joined outcome."""
+
+        cutoff = _aware(as_of or datetime.now(UTC))
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """WITH latest_outcome AS (
+                     SELECT DISTINCT ON (fixture_id) *
+                     FROM prospective_outcomes
+                     ORDER BY fixture_id, correction_version DESC, created_at DESC
+                   ), latest_evaluation AS (
+                     SELECT prospective_observation_id, max(evaluation_version) AS version
+                     FROM prospective_evaluations GROUP BY prospective_observation_id
+                   )
+                   SELECT observation.*, prediction.raw_probabilities,
+                          prediction.calibrated_probabilities, outcome.id AS outcome_id,
+                          outcome.final_home_goals, outcome.final_away_goals,
+                          COALESCE(latest_evaluation.version, 0) AS evaluation_version
+                   FROM prospective_observations AS observation
+                   JOIN prediction_snapshots AS prediction
+                     ON prediction.id = observation.prediction_snapshot_id
+                   JOIN latest_outcome AS outcome ON outcome.fixture_id = observation.fixture_id
+                   LEFT JOIN latest_evaluation
+                     ON latest_evaluation.prospective_observation_id = observation.id
+                   WHERE observation.created_at <= %s
+                     AND (latest_evaluation.version IS NULL
+                          OR latest_evaluation.version < outcome.correction_version)""",
+                (cutoff,),
+            )
+            rows = cursor.fetchall()
+        inserted = 0
+        for row in rows:
+            probabilities = row["calibrated_probabilities"] or row["raw_probabilities"]
+            one_x_two = probabilities.get("ONE_X_TWO")
+            btts = probabilities.get("BTTS")
+            over = probabilities.get("OVER_2_5")
+            if not (one_x_two and btts and over):
+                proper_scores = {"state": "INVALID_PROBABILITY_PAYLOAD"}
+                calibration_diagnostics = {
+                    "state": "INVALID_PROBABILITY_PAYLOAD",
+                    "sample_count": 0,
+                }
+                valid = False
+                invalidation = "INVALID_PROBABILITY_PAYLOAD"
+            else:
+                prediction = ProspectivePrediction(
+                    fixture_id=row["fixture_id"],
+                    stage=PredictionStage(row["stage"]),
+                    model_artifact_id=row["model_artifact_id"],
+                    registry_role=row["registry_role"],
+                    data_class=row["data_class"],
+                    created_at=row["created_at"],
+                    prediction_timestamp=row["prediction_cutoff"],
+                    kickoff=row["kickoff_at"],
+                    one_x_two=(
+                        float(one_x_two["home"]),
+                        float(one_x_two["draw"]),
+                        float(one_x_two["away"]),
+                    ),
+                    btts_yes=float(btts["yes"]),
+                    over_2_5_yes=float(over["yes"]),
+                )
+                outcome = ProspectiveOutcome(
+                    int(row["final_home_goals"]), int(row["final_away_goals"])
+                )
+                proper_scores = score_prospective_prediction(prediction, outcome)
+                calibration_diagnostics = calibration_summary([prediction], [outcome])
+                valid = bool(row["prospective_valid"])
+                invalidation = (
+                    None
+                    if valid
+                    else row["invalidation_reason"] or "INVALID_PROSPECTIVE_OBSERVATION"
+                )
+            evaluation_version = int(row["evaluation_version"]) + 1
+            content = {
+                "observation_id": str(row["id"]),
+                "outcome_id": str(row["outcome_id"]),
+                "evaluation_version": evaluation_version,
+                "proper_scores": proper_scores,
+                "valid": valid,
+            }
+            with self.connection.cursor() as cursor:
+                cursor.execute(
+                    """INSERT INTO prospective_evaluations
+                    (prospective_observation_id, outcome_id, evaluation_version,
+                     valid_for_headline_metrics, invalidation_reason, proper_scores,
+                     calibration_diagnostics, market_diagnostics, decision_diagnostics,
+                     content_hash)
+                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+                    ON CONFLICT (content_hash) DO NOTHING""",
+                    (
+                        row["id"],
+                        row["outcome_id"],
+                        evaluation_version,
+                        valid,
+                        invalidation,
+                        Jsonb(proper_scores),
+                        Jsonb(calibration_diagnostics),
+                        Jsonb({"state": "UNAVAILABLE", "reason": "NO_PERSISTED_MARKET_REFERENCE"}),
+                        Jsonb(
+                            {"state": "UNAVAILABLE", "reason": "NO_PERSISTED_DECISION_REFERENCE"}
+                        ),
+                        _hash(content),
+                    ),
+                )
+                inserted += cursor.rowcount
+        self.connection.commit()
+        return inserted
+
+
+def _feature_id(connection: psycopg.Connection[Any], content_hash: str) -> UUID:
+    row = connection.execute(
+        "SELECT id FROM feature_snapshots WHERE content_hash = %s ORDER BY created_at DESC LIMIT 1",
+        (content_hash,),
+    ).fetchone()
+    if row is None:
+        raise ValueError("persisted feature snapshot was not found")
+    return row[0]
+
+
+def _first_calibrator(
+    registry: RegistryService, artifact_id: UUID, domain: CalibrationDomain
+) -> Any:
+    values = registry.list_compatible_calibrators(artifact_id, domain)
+    return next((item for item in values if item.status is not ArtifactStatus.RETIRED), None)
+
+
+def _database_url() -> str | None:
+    return os.environ.get("ELEVENVECTOR_DATABASE_URL") or os.environ.get("DATABASE_URL")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="ElevenVector M13 prospective shadow dispatcher")
+    parser.add_argument("command", choices=("plan", "run", "outcomes"))
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--live", action="store_true")
+    parser.add_argument("--as-of")
+    args = parser.parse_args(argv)
+    now = datetime.fromisoformat(args.as_of).astimezone(UTC) if args.as_of else datetime.now(UTC)
+    policy = StageSchedulePolicy()
+    url = _database_url()
+    if not url:
+        print(
+            json.dumps(
+                {"status": "DATABASE_NOT_CONFIGURED", "provider_calls": 0, "monetary_cost_gbp": 0.0}
+            )
+        )
+        return 0
+    with psycopg.connect(url) as connection:
+        service = ShadowService(connection)
+        if args.command == "outcomes":
+            joined = service.join_outcomes(as_of=now)
+            evaluated = service.evaluate_completed(as_of=now)
+            print(
+                json.dumps(
+                    {
+                        "joined": joined,
+                        "evaluated": evaluated,
+                        "provider_calls": 0,
+                        "monetary_cost_gbp": 0.0,
+                    }
+                )
+            )
+            return 0
+        due = service.due_fixtures(now, policy)
+        if args.command == "plan" or args.dry_run or not args.live:
+            print(
+                json.dumps(
+                    {
+                        "status": "NO_STAGE_DUE" if not due else "PLAN_READY",
+                        "stage_policy": policy.serializable(),
+                        "due": [
+                            {
+                                "fixture_id": str(item.fixture_id),
+                                "stage": item.stage.value,
+                                "kickoff": item.kickoff.isoformat(),
+                            }
+                            for item in due
+                        ],
+                        "provider_calls": 0,
+                        "monetary_cost_gbp": 0.0,
+                    }
+                )
+            )
+            return 0
+        started = datetime.now(UTC)
+        created = 0
+        warnings: list[str] = []
+        for item in due:
+            try:
+                created += len(service.capture_plan(item, now=started))
+            except (ValueError, psycopg.Error) as error:
+                connection.rollback()
+                warnings.append(f"{item.fixture_id}:{item.stage.value}:{error}")
+        run_id = service.persist_run(
+            run_kind="MANUAL",
+            trigger_source="CLI",
+            scheduled_at=now,
+            started_at=started,
+            ended_at=datetime.now(UTC),
+            status="COMPLETED" if due else "NO_STAGE_DUE",
+            policy=policy,
+            fixtures_considered=len(due),
+            fixtures_eligible=len(due),
+            snapshots_created=created,
+            snapshots_skipped=max(0, len(due) - created),
+            acquisition_requests=0,
+            cache_hits=0,
+            failures=len(warnings),
+            monetary_cost_gbp=0.0,
+            warnings=warnings,
+            items=due,
+        )
+        print(
+            json.dumps(
+                {
+                    "run_id": str(run_id),
+                    "status": "COMPLETED",
+                    "snapshots_created": created,
+                    "provider_calls": 0,
+                    "monetary_cost_gbp": 0.0,
+                    "warnings": warnings,
+                }
+            )
+        )
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,159 @@
+from __future__ import annotations
+
+# ruff: noqa: E501
+import os
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+
+import psycopg
+import pytest
+from psycopg.types.json import Jsonb
+
+from elevenvector_quantitative.shadow import ShadowService, StageSchedulePolicy, plan_fixture
+
+pytestmark = pytest.mark.database
+
+
+@pytest.fixture()
+def connection() -> psycopg.Connection:
+    url = os.environ.get("ELEVENVECTOR_DATABASE_URL")
+    if not url:
+        pytest.skip("ELEVENVECTOR_DATABASE_URL is required for database tests")
+    with psycopg.connect(url) as connection:
+        yield connection
+
+
+def seed_shadow_fixture(connection: psycopg.Connection) -> tuple[object, object, datetime]:
+    suffix = uuid4().hex[:8]
+    competition = connection.execute(
+        "INSERT INTO competitions (canonical_name, association_code, competition_type) VALUES (%s, 'GB', 'DOMESTIC_LEAGUE') RETURNING id",
+        (f"M13 League {suffix}",),
+    ).fetchone()[0]
+    season = connection.execute(
+        "INSERT INTO competition_seasons (competition_id, season_label) VALUES (%s, %s) RETURNING id",
+        (competition, f"M13-{suffix}"),
+    ).fetchone()[0]
+    home = connection.execute(
+        "INSERT INTO teams (canonical_name, team_class) VALUES (%s, 'SENIOR_MEN') RETURNING id",
+        (f"M13 Home {suffix}",),
+    ).fetchone()[0]
+    away = connection.execute(
+        "INSERT INTO teams (canonical_name, team_class) VALUES (%s, 'SENIOR_MEN') RETURNING id",
+        (f"M13 Away {suffix}",),
+    ).fetchone()[0]
+    kickoff = datetime.now(UTC) + timedelta(days=3)
+    fixture = connection.execute(
+        "INSERT INTO fixtures (competition_season_id, home_team_id, away_team_id, kickoff_at) VALUES (%s,%s,%s,%s) RETURNING id",
+        (season, home, away, kickoff),
+    ).fetchone()[0]
+    return fixture, (home, away), kickoff
+
+
+def test_m13_run_persistence_and_outcome_join_are_append_only(
+    connection: psycopg.Connection,
+) -> None:
+    fixture, _teams, kickoff = seed_shadow_fixture(connection)
+    now = datetime.now(UTC)
+    plans = plan_fixture(fixture, kickoff, now)
+    service = ShadowService(connection)
+    run_id = service.persist_run(
+        run_kind="MANUAL",
+        trigger_source="CLI",
+        scheduled_at=now,
+        started_at=now,
+        ended_at=now + timedelta(seconds=1),
+        status="NO_STAGE_DUE",
+        policy=StageSchedulePolicy(),
+        fixtures_considered=1,
+        fixtures_eligible=0,
+        snapshots_created=0,
+        snapshots_skipped=1,
+        acquisition_requests=0,
+        cache_hits=0,
+        failures=0,
+        monetary_cost_gbp=0,
+        items=plans,
+    )
+    assert connection.execute(
+        "SELECT id FROM prospective_scheduler_runs WHERE id = %s", (run_id,)
+    ).fetchone()
+    model_id = uuid4()
+    feature_id = uuid4()
+    prediction_id = uuid4()
+    prediction_at = now - timedelta(days=1)
+    connection.execute(
+        """INSERT INTO model_artifacts
+        (id, artifact_schema_version, model_specification_version, model_variant,
+         training_cutoff, training_data_fingerprint, feature_schema_version,
+         data_contract_version, data_class, prediction_stage, fitting_configuration,
+         hyperparameters, fitted_parameters, source_evaluation_report_id,
+         source_evaluation_report_hash, code_commit, artifact_hash, status)
+        VALUES (%s,'model-artifact-v1.0.0','goal-model-v1.0.0','DIXON_COLES',%s,
+                'm13-training','features-v1.0.0','data-v1.0.0','MODEL_BASIC','EARLY',
+                '{}','{}','{}','m13-report','m13-report','m13-code',%s,'RESEARCH_ONLY')""",
+        (model_id, prediction_at - timedelta(days=1), f"model-{model_id}"),
+    )
+    connection.execute(
+        """INSERT INTO feature_snapshots
+        (id, fixture_id, prediction_timestamp, prediction_stage, feature_schema_version,
+         data_contract_version, feature_configuration_version, data_class, feature_payload,
+         missingness_metadata, provenance_summary, feq_inputs, content_hash)
+        VALUES (%s,%s,%s,'EARLY','features-v1.0.0','data-v1.0.0','feature-config-v1.0.0',
+                'MODEL_BASIC','{}','{}','{}','{}',%s)""",
+        (feature_id, fixture, prediction_at, f"feature-{feature_id}"),
+    )
+    connection.execute(
+        """INSERT INTO prediction_snapshots
+        (id, prediction_snapshot_schema_version, fixture_id, feature_snapshot_id,
+         prediction_timestamp, prediction_stage, registry_role, model_artifact_id,
+         model_specification_version, raw_probabilities, raw_lambdas, model_diagnostics,
+         calibration_state, data_class, feq_snapshot, content_hash, code_commit)
+        VALUES (%s,'prediction-snapshot-v1.0.0',%s,%s,%s,'EARLY','RESEARCH',%s,
+                'goal-model-v1.0.0',%s,%s,'{}','UNAVAILABLE','MODEL_BASIC','{}',%s,'m13-code')""",
+        (
+            prediction_id,
+            fixture,
+            feature_id,
+            prediction_at,
+            model_id,
+            Jsonb(
+                {
+                    "ONE_X_TWO": {"home": 0.5, "draw": 0.25, "away": 0.25},
+                    "BTTS": {"yes": 0.5, "no": 0.5},
+                    "OVER_2_5": {"yes": 0.5, "no": 0.5},
+                }
+            ),
+            Jsonb({"home": 1.2, "away": 1.0}),
+            f"prediction-{prediction_id}",
+        ),
+    )
+    connection.execute(
+        """INSERT INTO prospective_observations
+        (fixture_id, stage, prediction_snapshot_id, model_artifact_id, registry_role,
+         data_class, created_at, prediction_cutoff, kickoff_at, eligibility_state,
+         prospective_valid, evidence_cutoff_valid, content_hash)
+        VALUES (%s,'EARLY',%s,%s,'RESEARCH','MODEL_BASIC',%s,%s,%s,'ELIGIBLE',TRUE,TRUE,%s)""",
+        (
+            fixture,
+            prediction_id,
+            model_id,
+            prediction_at,
+            prediction_at,
+            kickoff,
+            f"observation-{prediction_id}",
+        ),
+    )
+    result = connection.execute(
+        "INSERT INTO fixture_results (fixture_id, home_score, away_score, result_finality, provider, provider_fixture_id, observed_at, normalizer_version, content_hash) VALUES (%s, 2, 1, 'FINAL', 'm13-test', %s, %s, 'm13-test-v1', %s) RETURNING id",
+        (fixture, f"fixture-{fixture}", now, f"result-{fixture}"),
+    ).fetchone()[0]
+    connection.commit()
+    assert result
+    assert service.join_outcomes(as_of=now) == 1
+    assert service.evaluate_completed(as_of=now) == 1
+    assert service.evaluate_completed(as_of=now) == 0
+    assert service.join_outcomes(as_of=now) == 0
+    assert connection.execute(
+        "SELECT final_home_goals, target_1x2 FROM prospective_outcomes WHERE fixture_id = %s",
+        (fixture,),
+    ).fetchone() == (2, "HOME")
