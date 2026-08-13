@@ -35,6 +35,7 @@ from .decision import (
     evaluate_candidate,
 )
 from .features import FeatureEngine, PredictionStage
+from .goal_model import GoalModelVariant, reconstruct_scoreline_probability
 from .market import (
     ComparisonScope,
     ComparisonState,
@@ -412,7 +413,7 @@ def matched_shadow_comparison(
     predictions: Sequence[ProspectivePrediction],
     outcomes: dict[UUID, ProspectiveOutcome],
     *,
-    minimum_matches: int = 30,
+    minimum_matches: int | None = None,
 ) -> dict[str, Any]:
     """Compare artifacts only on identical fixture/stage/data-class/cutoff cohorts."""
 
@@ -456,9 +457,23 @@ def matched_shadow_comparison(
             "ONE_X_TWO_log_loss": sum(row["ONE_X_TWO"]["log_loss"] for row in rows) / len(rows),
             "ONE_X_TWO_brier": sum(row["ONE_X_TWO"]["brier"] for row in rows) / len(rows),
             "ONE_X_TWO_rps": sum(row["ONE_X_TWO"]["rps"] for row in rows) / len(rows),
+            "BTTS_log_loss": sum(row["BTTS"]["log_loss"] for row in rows) / len(rows),
+            "BTTS_brier": sum(row["BTTS"]["brier"] for row in rows) / len(rows),
+            "OVER_2_5_log_loss": sum(row["OVER_2_5"]["log_loss"] for row in rows) / len(rows),
+            "OVER_2_5_brier": sum(row["OVER_2_5"]["brier"] for row in rows) / len(rows),
+            "scoreline_nll": (
+                sum(row["scoreline_nll"] for row in rows if row["scoreline_nll"] is not None)
+                / sum(row["scoreline_nll"] is not None for row in rows)
+                if any(row["scoreline_nll"] is not None for row in rows)
+                else None
+            ),
         }
     return {
-        "state": "SUFFICIENT" if count >= minimum_matches else "INSUFFICIENT_MATCHED_EVIDENCE",
+        "state": (
+            "SUFFICIENT"
+            if minimum_matches is not None and count >= minimum_matches
+            else "INSUFFICIENT_MATCHED_EVIDENCE"
+        ),
         "matched_fixture_count": count,
         "stage_match": True,
         "data_class_match": True,
@@ -1212,20 +1227,35 @@ class ShadowService:
         cutoff = _aware(as_of or datetime.now(UTC))
         with self.connection.cursor(row_factory=dict_row) as cursor:
             cursor.execute(
-                """SELECT result.id AS result_id, result.fixture_id, result.home_score,
-                        result.away_score, result.observed_at, result.provider,
-                        result.provider_fixture_id, result.content_hash
-                 FROM fixture_results AS result
-                 JOIN fixtures AS fixture ON fixture.id = result.fixture_id
-                 WHERE result.result_finality = 'FINAL'
-                   AND result.home_score IS NOT NULL AND result.away_score IS NOT NULL
-                   AND result.observed_at <= %s
-                   AND EXISTS (SELECT 1 FROM prospective_observations AS observation
-                               WHERE observation.fixture_id = result.fixture_id)
-                   AND NOT EXISTS (SELECT 1 FROM fixture_results AS newer
-                                   WHERE newer.supersedes_result_id = result.id
-                                     AND newer.observed_at <= %s)
-                 ORDER BY result.fixture_id, result.observed_at, result.id""",
+                """WITH current_final AS (
+                     SELECT result.*
+                     FROM fixture_results AS result
+                     JOIN fixtures AS fixture ON fixture.id = result.fixture_id
+                     WHERE result.result_finality = 'FINAL'
+                       AND fixture.fixture_status = 'COMPLETED'
+                       AND result.home_score IS NOT NULL AND result.away_score IS NOT NULL
+                       AND result.observed_at <= %s
+                       AND EXISTS (SELECT 1 FROM prospective_observations AS observation
+                                   WHERE observation.fixture_id = result.fixture_id)
+                       AND NOT EXISTS (SELECT 1 FROM fixture_results AS newer
+                                       WHERE newer.supersedes_result_id = result.id
+                                         AND newer.observed_at <= %s)
+                   ), uncontested AS (
+                     SELECT fixture_id
+                     FROM current_final
+                     GROUP BY fixture_id
+                     HAVING min(home_score) = max(home_score)
+                        AND min(away_score) = max(away_score)
+                   )
+                 SELECT DISTINCT ON (result.fixture_id)
+                        result.id AS result_id, result.fixture_id, result.home_score,
+                        result.away_score, result.observed_at, result.provider_observed_at,
+                        result.provider, result.provider_fixture_id, result.content_hash
+                 FROM current_final AS result
+                 JOIN uncontested USING (fixture_id)
+                 ORDER BY result.fixture_id,
+                          result.provider_observed_at DESC NULLS LAST,
+                          result.observed_at DESC, result.id DESC""",
                 (cutoff, cutoff),
             )
             results = cursor.fetchall()
@@ -1270,6 +1300,12 @@ class ShadowService:
                             {
                                 "provider": row["provider"],
                                 "provider_fixture_id": row["provider_fixture_id"],
+                                "provider_observed_at": (
+                                    row["provider_observed_at"].isoformat()
+                                    if row["provider_observed_at"]
+                                    else None
+                                ),
+                                "effective_at": row["observed_at"].isoformat(),
                                 "content_hash": row["content_hash"],
                                 "policy_version": OUTCOME_JOIN_POLICY_VERSION,
                             }
@@ -1298,12 +1334,15 @@ class ShadowService:
                      FROM prospective_evaluations GROUP BY prospective_observation_id
                    )
                    SELECT observation.*, prediction.raw_probabilities,
-                          prediction.calibrated_probabilities, outcome.id AS outcome_id,
+                          prediction.calibrated_probabilities, prediction.raw_lambdas,
+                          prediction.model_diagnostics, artifact.model_variant,
+                          outcome.id AS outcome_id,
                           outcome.final_home_goals, outcome.final_away_goals,
                           COALESCE(latest_evaluation.version, 0) AS evaluation_version
                    FROM prospective_observations AS observation
                    JOIN prediction_snapshots AS prediction
                      ON prediction.id = observation.prediction_snapshot_id
+                   JOIN model_artifacts AS artifact ON artifact.id = observation.model_artifact_id
                    JOIN latest_outcome AS outcome ON outcome.fixture_id = observation.fixture_id
                    LEFT JOIN latest_evaluation
                      ON latest_evaluation.prospective_observation_id = observation.id
@@ -1316,6 +1355,7 @@ class ShadowService:
         inserted = 0
         for row in rows:
             probabilities = row["calibrated_probabilities"] or row["raw_probabilities"]
+            outcome = ProspectiveOutcome(int(row["final_home_goals"]), int(row["final_away_goals"]))
             one_x_two = probabilities.get("ONE_X_TWO")
             btts = probabilities.get("BTTS")
             over = probabilities.get("OVER_2_5")
@@ -1344,13 +1384,15 @@ class ShadowService:
                     ),
                     btts_yes=float(btts["yes"]),
                     over_2_5_yes=float(over["yes"]),
-                )
-                outcome = ProspectiveOutcome(
-                    int(row["final_home_goals"]), int(row["final_away_goals"])
+                    scoreline_probability=self._scoreline_probability(row),
                 )
                 proper_scores = score_prospective_prediction(prediction, outcome)
                 calibration_diagnostics = calibration_summary([prediction], [outcome])
-                valid = bool(row["prospective_valid"])
+                valid = bool(
+                    row["prospective_valid"]
+                    and row["evidence_cutoff_valid"]
+                    and row["prediction_cutoff"] < row["kickoff_at"]
+                )
                 invalidation = (
                     None
                     if valid
@@ -1381,7 +1423,7 @@ class ShadowService:
                         invalidation,
                         Jsonb(proper_scores),
                         Jsonb(calibration_diagnostics),
-                        Jsonb({"state": "UNAVAILABLE", "reason": "NO_PERSISTED_MARKET_REFERENCE"}),
+                        Jsonb(self._market_diagnostics(row, probabilities, outcome)),
                         Jsonb(
                             {"state": "UNAVAILABLE", "reason": "NO_PERSISTED_DECISION_REFERENCE"}
                         ),
@@ -1391,6 +1433,121 @@ class ShadowService:
                 inserted += cursor.rowcount
         self.connection.commit()
         return inserted
+
+    @staticmethod
+    def _scoreline_probability(row: dict[str, Any]) -> float | None:
+        lambdas = row.get("raw_lambdas") or {}
+        diagnostics = row.get("model_diagnostics") or {}
+        try:
+            return reconstruct_scoreline_probability(
+                home_goals=int(row["final_home_goals"]),
+                away_goals=int(row["final_away_goals"]),
+                lambda_home=float(lambdas["home"]),
+                lambda_away=float(lambdas["away"]),
+                variant=GoalModelVariant(row["model_variant"]),
+                dixon_coles_rho=float(diagnostics.get("dixon_coles_rho", 0.0)),
+            )
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    def _market_diagnostics(
+        self,
+        row: dict[str, Any],
+        probabilities: dict[str, Any],
+        outcome: ProspectiveOutcome,
+    ) -> dict[str, Any]:
+        identifiers = [str(value) for value in (row.get("market_snapshot_ids") or [])]
+        if not identifiers:
+            return {"state": "UNAVAILABLE", "reason": "NO_PERSISTED_MARKET_REFERENCE"}
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                """SELECT snapshot.*,
+                          home.decimal_odds AS home_odds, draw.decimal_odds AS draw_odds,
+                          away.decimal_odds AS away_odds, yes_quote.decimal_odds AS yes_odds,
+                          no_quote.decimal_odds AS no_odds, over_quote.decimal_odds AS over_odds,
+                          under_quote.decimal_odds AS under_odds
+                   FROM market_snapshots AS snapshot
+                   LEFT JOIN market_quote_observations home ON home.id = snapshot.home_quote_id
+                   LEFT JOIN market_quote_observations draw ON draw.id = snapshot.draw_quote_id
+                   LEFT JOIN market_quote_observations away ON away.id = snapshot.away_quote_id
+                   LEFT JOIN market_quote_observations yes_quote
+                     ON yes_quote.id = snapshot.yes_quote_id
+                   LEFT JOIN market_quote_observations no_quote
+                     ON no_quote.id = snapshot.no_quote_id
+                   LEFT JOIN market_quote_observations over_quote
+                     ON over_quote.id = snapshot.over_quote_id
+                   LEFT JOIN market_quote_observations under_quote
+                     ON under_quote.id = snapshot.under_quote_id
+                   WHERE snapshot.id::text = ANY(%s)
+                     AND snapshot.observed_at <= %s
+                     AND snapshot.observed_at < %s
+                   ORDER BY snapshot.observed_at, snapshot.id""",
+                (identifiers, row["prediction_cutoff"], row["kickoff_at"]),
+            )
+            snapshots = cursor.fetchall()
+        if not snapshots:
+            return {"state": "UNAVAILABLE", "reason": "NO_PRE_MATCH_MARKET_REFERENCE"}
+        actual = {
+            "MATCH_RESULT_1X2": outcome.outcome.value,
+            "BTTS": "YES" if outcome.btts else "NO",
+            "TOTAL_GOALS_2_5": "OVER" if outcome.over_2_5 else "UNDER",
+        }
+        domains = {
+            "MATCH_RESULT_1X2": "ONE_X_TWO",
+            "BTTS": "BTTS",
+            "TOTAL_GOALS_2_5": "OVER_2_5",
+        }
+        odds_columns = {
+            "HOME": "home_odds",
+            "DRAW": "draw_odds",
+            "AWAY": "away_odds",
+            "YES": "yes_odds",
+            "NO": "no_odds",
+            "OVER": "over_odds",
+            "UNDER": "under_odds",
+        }
+        comparisons: list[dict[str, Any]] = []
+        for snapshot in snapshots:
+            market = snapshot["market"]
+            model = probabilities.get(domains[market]) or {}
+            for label, fair_probability in (snapshot["fair_probabilities"] or {}).items():
+                upper = str(label).upper()
+                model_probability = model.get(upper.lower(), model.get(upper))
+                offered_odds = snapshot[odds_columns[upper]]
+                if model_probability is None or offered_odds is None:
+                    continue
+                edge = float(model_probability) - float(fair_probability)
+                absolute_pp = abs(edge) * 100
+                edge_bin = (
+                    "LT_5_PP"
+                    if absolute_pp < 5
+                    else "PP_5_TO_10"
+                    if absolute_pp < 10
+                    else "PP_10_TO_20"
+                    if absolute_pp < 20
+                    else "GT_20_PP"
+                )
+                comparisons.append(
+                    {
+                        "market": market,
+                        "outcome": upper,
+                        "model_probability": float(model_probability),
+                        "wh_fair_probability": float(fair_probability),
+                        "offered_odds": float(offered_odds),
+                        "shadow_edge": edge,
+                        "shadow_ev": float(model_probability) * float(offered_odds) - 1,
+                        "market_freshness": snapshot["freshness_state"],
+                        "realized": upper == actual[market],
+                        "absolute_edge_bin": edge_bin,
+                    }
+                )
+        return {
+            "state": "DESCRIPTIVE_ONLY" if comparisons else "UNAVAILABLE",
+            "clv_state": "UNAVAILABLE_NOT_CANONICALLY_DEFINED",
+            "pre_match_safe": True,
+            "comparison_count": len(comparisons),
+            "comparisons": comparisons,
+        }
 
 
 def _feature_id(connection: psycopg.Connection[Any], content_hash: str) -> UUID:
@@ -1448,18 +1605,32 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(result, sort_keys=True))
             return 0
         if args.command == "outcomes":
-            joined = service.join_outcomes(as_of=now)
-            evaluated = service.evaluate_completed(as_of=now)
-            print(
-                json.dumps(
-                    {
-                        "joined": joined,
-                        "evaluated": evaluated,
-                        "provider_calls": 0,
-                        "monetary_cost_gbp": 0.0,
-                    }
+            from .outcome_collection import ProspectiveOutcomeCollector
+
+            collector = ProspectiveOutcomeCollector(connection)
+            if args.dry_run or not args.live:
+                print(
+                    json.dumps(
+                        {
+                            "status": "PLAN_READY",
+                            "plan": collector.plan(as_of=now).serializable(),
+                            "provider_calls": 0,
+                            "monetary_cost_gbp": "0.00",
+                        },
+                        sort_keys=True,
+                    )
                 )
-            )
+            else:
+                print(
+                    json.dumps(
+                        collector.run(
+                            api_key=os.environ.get("HIGHLIGHTLY_API_KEY"),
+                            as_of=now,
+                            trigger_source="CLI",
+                        ),
+                        sort_keys=True,
+                    )
+                )
             return 0
         due = service.due_fixtures(now, policy)
         if args.command == "plan" or args.dry_run or not args.live:

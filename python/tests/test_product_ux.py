@@ -159,3 +159,16 @@ def test_rendering_has_no_provider_acquisition_or_client_secret() -> None:
     assert "HighlightlyAdapter" not in source
     assert "OddsApiIoAdapter" not in source
     assert 'fetch("https://' not in source
+
+
+def test_performance_waits_for_real_outcomes_and_keeps_small_samples_honest() -> None:
+    performance = read("app/performance/page.tsx")
+    database = read("lib/db.ts")
+    assert "Prospective forecasts are live. Waiting for completed matches." in performance
+    assert "same fixture · stage · cutoff · data class" in performance
+    assert "pre-match descriptive only" in performance
+    assert "not a profitability claim" in performance
+    assert '"NO_EVALUATED_MATCHES"' in database
+    assert '"INSUFFICIENT_MATCHED_EVIDENCE"' in database
+    assert '"EARLY_SIGNAL_ONLY"' in database
+    assert "SUFFICIENT_FOR_PROSPECTIVE_COMPARISON" not in database

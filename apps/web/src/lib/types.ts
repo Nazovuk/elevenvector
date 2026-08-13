@@ -380,6 +380,7 @@ export interface ProspectivePerformance {
   sampleState: string;
   observations: number;
   validObservations: number;
+  completedFixtures: number;
   evaluatedObservations: number;
   headlineEvaluations: number;
   calibrationMinimum: number;
@@ -397,6 +398,12 @@ export interface ProspectivePerformance {
     bttsBrier: number | null;
     overLogLoss: number | null;
     overBrier: number | null;
+    scorelineNll: number | null;
+  };
+  modelEvidence: {
+    teamSpecific: number;
+    pooled: number;
+    matched: number;
   };
   stages: ProspectiveStageCoverage[];
   skipReasons: {
@@ -411,8 +418,32 @@ export interface ProspectivePerformance {
     logLoss: number | null;
     brier: number | null;
     rps: number | null;
+    bttsLogLoss: number | null;
+    bttsBrier: number | null;
+    overLogLoss: number | null;
+    overBrier: number | null;
+    scorelineNll: number | null;
     dataClass: string;
+    route: string;
     status: string;
+  }[];
+  market: {
+    evaluatedObservations: number;
+    comparisons: number;
+    realizedWins: number;
+  };
+  edgeBins: {
+    bin: string;
+    sampleCount: number;
+    realizedWins: number;
+  }[];
+  slices: {
+    dimension: string;
+    value: string;
+    sampleCount: number;
+    logLoss: number | null;
+    brier: number | null;
+    rps: number | null;
   }[];
   recent: {
     fixtureId: string;

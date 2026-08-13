@@ -156,6 +156,8 @@ def test_matched_shadow_comparison_excludes_unmatched_fixtures() -> None:
     )
     assert result["matched_fixture_count"] == 1
     assert result["state"] == "INSUFFICIENT_MATCHED_EVIDENCE"
+    assert result["artifacts"][str(ARTIFACT_A)]["BTTS_log_loss"] > 0
+    assert result["artifacts"][str(ARTIFACT_B)]["OVER_2_5_brier"] >= 0
 
 
 def test_matched_shadow_comparison_requires_exact_prediction_cutoff() -> None:

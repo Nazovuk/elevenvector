@@ -38,8 +38,8 @@ starts a separately identifiable protocol cohort.
 
 ## Scheduling architecture and platform limits
 
-The current free-safe architecture uses one authenticated Vercel Cron
-dispatcher per day, plus the Python CLI for controlled/manual due-stage runs:
+The current free-safe architecture uses authenticated daily Vercel Cron
+dispatchers, plus the Python CLI for controlled/manual due-stage runs:
 
 ```text
 Vercel daily dispatcher (UTC, imprecise on Hobby)
@@ -47,7 +47,9 @@ Vercel daily dispatcher (UTC, imprecise on Hobby)
         -> persist heartbeat/run evidence
 Python CLI (manual or host scheduler)
         -> capture due snapshots through existing M4/M7 boundaries
-        -> join completed outcomes
+Daily Python outcome function
+        -> cache/free result batch when a plausible completed result is missing
+        -> join canonical finals and evaluate immutable observations
 ```
 
 Vercel Hobby Cron is free but runs only once per day and may execute anywhere
@@ -165,7 +167,8 @@ are stored as non-comparable rather than averaged.
 PYTHONPATH=python/src .venv/bin/python -m elevenvector_quantitative.shadow plan
 PYTHONPATH=python/src .venv/bin/python -m elevenvector_quantitative.shadow run --dry-run
 PYTHONPATH=python/src .venv/bin/python -m elevenvector_quantitative.shadow run --live
-PYTHONPATH=python/src .venv/bin/python -m elevenvector_quantitative.shadow outcomes
+PYTHONPATH=python/src .venv/bin/python -m elevenvector_quantitative.shadow outcomes --dry-run
+PYTHONPATH=python/src .venv/bin/python -m elevenvector_quantitative.shadow outcomes --live
 ```
 
 The default is dry-run/no provider call. Live capture remains cache/local

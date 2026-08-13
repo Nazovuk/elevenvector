@@ -584,6 +584,7 @@ export async function getLatestDecisionRun(mode = "PRODUCTION"): Promise<DataEnv
 interface ProspectiveAggregateRow extends QueryResultRow {
   observations: string;
   valid_observations: string;
+  completed_fixtures: string;
   evaluated_observations: string;
   headline_evaluations: string;
   latest_evaluated_at: Date | null;
@@ -594,6 +595,7 @@ interface ProspectiveAggregateRow extends QueryResultRow {
   btts_brier: number | null;
   over_log_loss: number | null;
   over_brier: number | null;
+  scoreline_nll: number | null;
   calibration_state: string | null;
   one_x_two_ece: number | null;
   btts_ece: number | null;
@@ -601,7 +603,7 @@ interface ProspectiveAggregateRow extends QueryResultRow {
 }
 
 export const getProspectivePerformance = cache(async function getProspectivePerformance(): Promise<DataEnvelope<ProspectivePerformance>> {
-  const [aggregate, stages, skipReasons, models, recent, cost] = await Promise.all([
+  const [aggregate, stages, skipReasons, models, recent, cost, modelEvidence, market, edgeBins, slices] = await Promise.all([
     query<ProspectiveAggregateRow>(
       `WITH latest_eval AS (
          SELECT DISTINCT ON (prospective_observation_id) *
@@ -610,6 +612,7 @@ export const getProspectivePerformance = cache(async function getProspectivePerf
        SELECT
          (SELECT count(*)::text FROM prospective_observations) AS observations,
          (SELECT count(*)::text FROM prospective_observations WHERE prospective_valid) AS valid_observations,
+         (SELECT count(DISTINCT fixture_id)::text FROM prospective_outcomes) AS completed_fixtures,
          (SELECT count(*)::text FROM latest_eval) AS evaluated_observations,
          (SELECT count(*)::text FROM latest_eval WHERE valid_for_headline_metrics) AS headline_evaluations,
          (SELECT max(created_at) FROM latest_eval) AS latest_evaluated_at,
@@ -620,12 +623,16 @@ export const getProspectivePerformance = cache(async function getProspectivePerf
          avg((proper_scores->'BTTS'->>'brier')::double precision) FILTER (WHERE valid_for_headline_metrics) AS btts_brier,
          avg((proper_scores->'OVER_2_5'->>'log_loss')::double precision) FILTER (WHERE valid_for_headline_metrics) AS over_log_loss,
          avg((proper_scores->'OVER_2_5'->>'brier')::double precision) FILTER (WHERE valid_for_headline_metrics) AS over_brier,
+         avg((proper_scores->>'scoreline_nll')::double precision) FILTER (
+           WHERE valid_for_headline_metrics AND proper_scores->>'scoreline_nll' IS NOT NULL
+         ) AS scoreline_nll,
          CASE WHEN count(*) FILTER (WHERE valid_for_headline_metrics) = 0 THEN 'NO_SAMPLES'
-              WHEN count(*) FILTER (WHERE valid_for_headline_metrics) >= 200 THEN 'SUFFICIENT'
+              WHEN count(*) FILTER (WHERE valid_for_headline_metrics) >= 200
+                THEN 'READY_FOR_CALIBRATION_ASSESSMENT'
               ELSE 'INSUFFICIENT_EVIDENCE' END AS calibration_state,
-         avg((calibration_diagnostics->'ONE_X_TWO'->>'ece')::double precision) FILTER (WHERE valid_for_headline_metrics) AS one_x_two_ece,
-         avg((calibration_diagnostics->'BTTS'->>'ece')::double precision) FILTER (WHERE valid_for_headline_metrics) AS btts_ece,
-         avg((calibration_diagnostics->'OVER_2_5'->>'ece')::double precision) FILTER (WHERE valid_for_headline_metrics) AS over_ece
+         NULL::double precision AS one_x_two_ece,
+         NULL::double precision AS btts_ece,
+         NULL::double precision AS over_ece
        FROM latest_eval`,
     ),
     query<{ stage: string; observations: string; valid: string; evaluated: string; skipped: string; missing_evidence: string; quota_blocked: string }>(
@@ -648,27 +655,43 @@ export const getProspectivePerformance = cache(async function getProspectivePerf
        WHERE i.state IN ('SKIPPED','BLOCKED','FAILED')
        GROUP BY i.funnel_step, i.reason ORDER BY count(*) DESC, i.funnel_step, i.reason`,
     ),
-    query<{ artifact: string; role: string; matched_samples: string; log_loss: number | null; brier: number | null; rps: number | null; data_class: string; status: string }>(
+    query<{ artifact: string; role: string; matched_samples: string; log_loss: number | null; brier: number | null; rps: number | null; btts_log_loss: number | null; btts_brier: number | null; over_log_loss: number | null; over_brier: number | null; scoreline_nll: number | null; data_class: string; route: string; status: string }>(
        `WITH latest_eval AS (
          SELECT DISTINCT ON (prospective_observation_id) * FROM prospective_evaluations ORDER BY prospective_observation_id, evaluation_version DESC
        ), matched AS (
          SELECT o.fixture_id, o.stage, o.data_class, o.prediction_cutoff
          FROM prospective_observations o JOIN latest_eval e ON e.prospective_observation_id = o.id
+         JOIN model_artifacts candidate ON candidate.id = o.model_artifact_id
          WHERE e.valid_for_headline_metrics
          GROUP BY o.fixture_id, o.stage, o.data_class, o.prediction_cutoff
-         HAVING count(DISTINCT o.model_artifact_id) > 1
+         HAVING count(*) FILTER (WHERE candidate.model_variant = 'DIXON_COLES') > 0
+            AND count(*) FILTER (WHERE candidate.model_variant = 'INDEPENDENT_POISSON') > 0
        )
        SELECT o.model_artifact_id::text AS artifact, o.registry_role AS role,
-         count(DISTINCT o.fixture_id)::text AS matched_samples,
+         count(*)::text AS matched_samples,
          avg((e.proper_scores->'ONE_X_TWO'->>'log_loss')::double precision) AS log_loss,
          avg((e.proper_scores->'ONE_X_TWO'->>'brier')::double precision) AS brier,
          avg((e.proper_scores->'ONE_X_TWO'->>'rps')::double precision) AS rps,
-         o.data_class, CASE WHEN count(DISTINCT o.fixture_id) >= 30 THEN 'DESCRIPTIVE' ELSE 'INSUFFICIENT_MATCHED_EVIDENCE' END AS status
+         avg((e.proper_scores->'BTTS'->>'log_loss')::double precision) AS btts_log_loss,
+         avg((e.proper_scores->'BTTS'->>'brier')::double precision) AS btts_brier,
+         avg((e.proper_scores->'OVER_2_5'->>'log_loss')::double precision) AS over_log_loss,
+         avg((e.proper_scores->'OVER_2_5'->>'brier')::double precision) AS over_brier,
+         avg((e.proper_scores->>'scoreline_nll')::double precision) FILTER (
+           WHERE e.proper_scores->>'scoreline_nll' IS NOT NULL
+         ) AS scoreline_nll,
+         o.data_class,
+         CASE WHEN artifact.model_variant = 'DIXON_COLES'
+              THEN 'Dixon–Coles · Team-specific'
+              ELSE 'Independent Poisson · Pooled baseline' END AS route,
+         CASE WHEN count(*) > 0 THEN 'EARLY_SIGNAL_ONLY'
+              ELSE 'INSUFFICIENT_MATCHED_EVIDENCE' END AS status
        FROM prospective_observations o JOIN latest_eval e ON e.prospective_observation_id = o.id
+       JOIN model_artifacts artifact ON artifact.id = o.model_artifact_id
        JOIN matched m ON m.fixture_id = o.fixture_id AND m.stage = o.stage
          AND m.data_class = o.data_class AND m.prediction_cutoff = o.prediction_cutoff
        WHERE e.valid_for_headline_metrics
-       GROUP BY o.model_artifact_id, o.registry_role, o.data_class ORDER BY matched_samples DESC`,
+       GROUP BY o.model_artifact_id, o.registry_role, o.data_class, artifact.model_variant
+       ORDER BY matched_samples DESC`,
     ),
     query<{ fixture_id: string; fixture_label: string; stage: string; artifact: string; evaluated_at: Date; valid: boolean }>(
       `SELECT o.fixture_id::text, home.canonical_name || ' · ' || away.canonical_name AS fixture_label,
@@ -684,13 +707,100 @@ export const getProspectivePerformance = cache(async function getProspectivePerf
               sum(monetary_cost_gbp)::double precision AS monetary_cost_gbp
        FROM prospective_cost_attributions GROUP BY provider, stage ORDER BY provider, stage`,
     ),
+    query<{ team_specific: string; pooled: string; matched: string }>(
+      `WITH latest_eval AS (
+         SELECT DISTINCT ON (prospective_observation_id) *
+         FROM prospective_evaluations ORDER BY prospective_observation_id, evaluation_version DESC
+       ), evaluated AS (
+         SELECT observation.*, artifact.model_variant
+         FROM prospective_observations observation
+         JOIN latest_eval evaluation ON evaluation.prospective_observation_id = observation.id
+         JOIN model_artifacts artifact ON artifact.id = observation.model_artifact_id
+         WHERE evaluation.valid_for_headline_metrics
+       ), matched AS (
+         SELECT fixture_id, stage, data_class, prediction_cutoff
+         FROM evaluated GROUP BY fixture_id, stage, data_class, prediction_cutoff
+         HAVING count(*) FILTER (WHERE model_variant = 'DIXON_COLES') > 0
+            AND count(*) FILTER (WHERE model_variant = 'INDEPENDENT_POISSON') > 0
+       )
+       SELECT count(*) FILTER (WHERE model_variant = 'DIXON_COLES')::text AS team_specific,
+              count(*) FILTER (WHERE model_variant = 'INDEPENDENT_POISSON')::text AS pooled,
+              (SELECT count(*)::text FROM matched) AS matched
+       FROM evaluated`,
+    ),
+    query<{ evaluated: string; comparisons: string; realized_wins: string }>(
+      `WITH latest_eval AS (
+         SELECT DISTINCT ON (prospective_observation_id) *
+         FROM prospective_evaluations ORDER BY prospective_observation_id, evaluation_version DESC
+       ), comparisons AS (
+         SELECT comparison
+         FROM latest_eval evaluation,
+              LATERAL jsonb_array_elements(
+                CASE WHEN jsonb_typeof(evaluation.market_diagnostics->'comparisons') = 'array'
+                     THEN evaluation.market_diagnostics->'comparisons' ELSE '[]'::jsonb END
+              ) comparison
+         WHERE evaluation.valid_for_headline_metrics
+       )
+       SELECT (SELECT count(*) FROM latest_eval
+               WHERE market_diagnostics->>'state' = 'DESCRIPTIVE_ONLY')::text AS evaluated,
+              count(*)::text AS comparisons,
+              count(*) FILTER (WHERE (comparison->>'realized')::boolean)::text AS realized_wins
+       FROM comparisons`,
+    ),
+    query<{ bin: string; sample_count: string; realized_wins: string }>(
+      `WITH latest_eval AS (
+         SELECT DISTINCT ON (prospective_observation_id) *
+         FROM prospective_evaluations ORDER BY prospective_observation_id, evaluation_version DESC
+       ), comparisons AS (
+         SELECT comparison
+         FROM latest_eval evaluation,
+              LATERAL jsonb_array_elements(
+                CASE WHEN jsonb_typeof(evaluation.market_diagnostics->'comparisons') = 'array'
+                     THEN evaluation.market_diagnostics->'comparisons' ELSE '[]'::jsonb END
+              ) comparison
+         WHERE evaluation.valid_for_headline_metrics
+       )
+       SELECT comparison->>'absolute_edge_bin' AS bin, count(*)::text AS sample_count,
+              count(*) FILTER (WHERE (comparison->>'realized')::boolean)::text AS realized_wins
+       FROM comparisons GROUP BY comparison->>'absolute_edge_bin' ORDER BY bin`,
+    ),
+    query<{ dimension: string; value: string; sample_count: string; log_loss: number | null; brier: number | null; rps: number | null }>(
+      `WITH latest_eval AS (
+         SELECT DISTINCT ON (prospective_observation_id) *
+         FROM prospective_evaluations ORDER BY prospective_observation_id, evaluation_version DESC
+       ), evidence AS (
+         SELECT observation.stage, observation.data_class, competition.canonical_name AS competition,
+                CASE WHEN artifact.model_variant = 'DIXON_COLES'
+                     THEN 'Dixon–Coles · Team-specific'
+                     ELSE 'Independent Poisson · Pooled baseline' END AS route,
+                evaluation.proper_scores
+         FROM latest_eval evaluation
+         JOIN prospective_observations observation ON observation.id = evaluation.prospective_observation_id
+         JOIN model_artifacts artifact ON artifact.id = observation.model_artifact_id
+         JOIN fixtures fixture ON fixture.id = observation.fixture_id
+         JOIN competition_seasons season ON season.id = fixture.competition_season_id
+         JOIN competitions competition ON competition.id = season.competition_id
+         WHERE evaluation.valid_for_headline_metrics
+       ), dimensions AS (
+         SELECT 'STAGE' AS dimension, stage AS value, proper_scores FROM evidence
+         UNION ALL SELECT 'DATA_CLASS', data_class, proper_scores FROM evidence
+         UNION ALL SELECT 'COMPETITION', competition, proper_scores FROM evidence
+         UNION ALL SELECT 'ROUTE', route, proper_scores FROM evidence
+       )
+       SELECT dimension, value, count(*)::text AS sample_count,
+              avg((proper_scores->'ONE_X_TWO'->>'log_loss')::double precision) AS log_loss,
+              avg((proper_scores->'ONE_X_TWO'->>'brier')::double precision) AS brier,
+              avg((proper_scores->'ONE_X_TWO'->>'rps')::double precision) AS rps
+       FROM dimensions GROUP BY dimension, value ORDER BY dimension, value`,
+    ),
   ]);
   const row = aggregate.data[0];
   const valid = Number(row?.valid_observations ?? 0);
   const data: ProspectivePerformance = {
-    sampleState: valid === 0 ? "NO_COMPLETED_EVALUABLE_FIXTURES" : valid >= 200 ? "SUFFICIENT_FOR_CALIBRATION" : "INSUFFICIENT_EVIDENCE",
+    sampleState: Number(row?.evaluated_observations ?? 0) === 0 ? "NO_EVALUATED_MATCHES" : Number(modelEvidence.data[0]?.matched ?? 0) > 0 ? "EARLY_SIGNAL_ONLY" : "INSUFFICIENT_MATCHED_EVIDENCE",
     observations: Number(row?.observations ?? 0),
     validObservations: valid,
+    completedFixtures: Number(row?.completed_fixtures ?? 0),
     evaluatedObservations: Number(row?.evaluated_observations ?? 0),
     headlineEvaluations: Number(row?.headline_evaluations ?? 0),
     calibrationMinimum: 200,
@@ -702,11 +812,15 @@ export const getProspectivePerformance = cache(async function getProspectivePerf
     },
     properScoring: {
       oneXTwoLogLoss: numberOrNull(row?.one_x_two_log_loss), oneXTwoBrier: numberOrNull(row?.one_x_two_brier), oneXTwoRps: numberOrNull(row?.one_x_two_rps),
-      bttsLogLoss: numberOrNull(row?.btts_log_loss), bttsBrier: numberOrNull(row?.btts_brier), overLogLoss: numberOrNull(row?.over_log_loss), overBrier: numberOrNull(row?.over_brier),
+      bttsLogLoss: numberOrNull(row?.btts_log_loss), bttsBrier: numberOrNull(row?.btts_brier), overLogLoss: numberOrNull(row?.over_log_loss), overBrier: numberOrNull(row?.over_brier), scorelineNll: numberOrNull(row?.scoreline_nll),
     },
+    modelEvidence: { teamSpecific: Number(modelEvidence.data[0]?.team_specific ?? 0), pooled: Number(modelEvidence.data[0]?.pooled ?? 0), matched: Number(modelEvidence.data[0]?.matched ?? 0) },
     stages: stages.data.map((item) => ({ stage: item.stage, observations: Number(item.observations), valid: Number(item.valid), evaluated: Number(item.evaluated), skipped: Number(item.skipped), missingEvidence: Number(item.missing_evidence), quotaBlocked: Number(item.quota_blocked) })),
     skipReasons: skipReasons.data.map((item) => ({ funnelStep: item.funnel_step, reason: item.reason, count: Number(item.count) })),
-    models: models.data.map((item) => ({ artifact: item.artifact, role: item.role, matchedSamples: Number(item.matched_samples), logLoss: numberOrNull(item.log_loss), brier: numberOrNull(item.brier), rps: numberOrNull(item.rps), dataClass: item.data_class, status: item.status })),
+    models: models.data.map((item) => ({ artifact: item.artifact, role: item.role, matchedSamples: Number(item.matched_samples), logLoss: numberOrNull(item.log_loss), brier: numberOrNull(item.brier), rps: numberOrNull(item.rps), bttsLogLoss: numberOrNull(item.btts_log_loss), bttsBrier: numberOrNull(item.btts_brier), overLogLoss: numberOrNull(item.over_log_loss), overBrier: numberOrNull(item.over_brier), scorelineNll: numberOrNull(item.scoreline_nll), dataClass: item.data_class, route: item.route, status: item.status })),
+    market: { evaluatedObservations: Number(market.data[0]?.evaluated ?? 0), comparisons: Number(market.data[0]?.comparisons ?? 0), realizedWins: Number(market.data[0]?.realized_wins ?? 0) },
+    edgeBins: edgeBins.data.map((item) => ({ bin: item.bin, sampleCount: Number(item.sample_count), realizedWins: Number(item.realized_wins) })),
+    slices: slices.data.map((item) => ({ dimension: item.dimension, value: item.value, sampleCount: Number(item.sample_count), logLoss: numberOrNull(item.log_loss), brier: numberOrNull(item.brier), rps: numberOrNull(item.rps) })),
     recent: recent.data.map((item) => ({ fixtureId: item.fixture_id, fixtureLabel: item.fixture_label, stage: item.stage, artifact: item.artifact, evaluatedAt: iso(item.evaluated_at), valid: item.valid })),
     cost: cost.data.map((item) => ({ provider: item.provider, stage: item.stage, requests: Number(item.requests), units: Number(item.units), cacheHits: Number(item.cache_hits), blocked: Number(item.blocked), monetaryCostGbp: Number(item.monetary_cost_gbp ?? 0) })),
   };

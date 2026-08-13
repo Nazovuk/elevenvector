@@ -27,6 +27,7 @@ from elevenvector_quantitative.goal_model import (
     ModelDiagnosticCode,
     infer_goal_model,
     input_from_feature_snapshot,
+    reconstruct_scoreline_probability,
 )
 
 
@@ -103,6 +104,30 @@ def test_score_matrix_and_derived_markets_are_coherent() -> None:
     assert one_x_two_mass == pytest.approx(1.0)
     assert result.btts.yes + result.btts.no == pytest.approx(1.0)
     assert result.over_under_2_5.yes + result.over_under_2_5.no == pytest.approx(1.0)
+
+
+def test_scoreline_reconstruction_reuses_frozen_m5_matrix() -> None:
+    result = inferred(dixon_coles_rho=-0.05)
+    probability = reconstruct_scoreline_probability(
+        home_goals=2,
+        away_goals=1,
+        lambda_home=result.lambda_home,
+        lambda_away=result.lambda_away,
+        variant=result.variant,
+        dixon_coles_rho=result.dixon_coles_rho,
+    )
+    assert probability == pytest.approx(result.joint_score_probabilities[2][1])
+    assert (
+        reconstruct_scoreline_probability(
+            home_goals=result.score_grid_max + 1,
+            away_goals=0,
+            lambda_home=result.lambda_home,
+            lambda_away=result.lambda_away,
+            variant=result.variant,
+            dixon_coles_rho=result.dixon_coles_rho,
+        )
+        is None
+    )
 
 
 def test_dixon_coles_zero_rho_matches_independent_poisson_exactly() -> None:

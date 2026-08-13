@@ -381,6 +381,47 @@ def _score_matrix(
     return tuple(matrix), ModelEligibility(ModelDiagnosticCode.OK, "raw score matrix is valid")
 
 
+def reconstruct_scoreline_probability(
+    *,
+    home_goals: int,
+    away_goals: int,
+    lambda_home: float,
+    lambda_away: float,
+    variant: GoalModelVariant,
+    dixon_coles_rho: float = 0.0,
+    configuration: GoalModelConfiguration = GoalModelConfiguration(),
+) -> float | None:
+    """Rebuild one exact-score probability using the frozen M5 matrix semantics."""
+
+    if home_goals < 0 or away_goals < 0:
+        raise ValueError("scoreline goals cannot be negative")
+    _validate_configuration(configuration)
+    if not all(_is_finite_number(value) and value > 0 for value in (lambda_home, lambda_away)):
+        return None
+    if not _is_finite_number(dixon_coles_rho) or not -1 < dixon_coles_rho < 1:
+        return None
+    grid = _adaptive_poisson_grid(lambda_home, lambda_away, configuration)
+    if grid is None:
+        return None
+    maximum, home, away, _omitted_mass = grid
+    if home_goals > maximum or away_goals > maximum:
+        return None
+    matrix, eligibility = _score_matrix(
+        home,
+        away,
+        lambda_home,
+        lambda_away,
+        variant,
+        dixon_coles_rho if variant is GoalModelVariant.DIXON_COLES else 0.0,
+    )
+    if not eligibility.eligible:
+        return None
+    raw_mass = math.fsum(probability for matrix_row in matrix for probability in matrix_row)
+    if not _is_finite_number(raw_mass) or raw_mass <= 0:
+        return None
+    return matrix[home_goals][away_goals] / raw_mass
+
+
 def _derive_markets(
     matrix: tuple[tuple[float, ...], ...],
 ) -> tuple[OneXTwoProbabilities, BinaryMarketProbabilities, BinaryMarketProbabilities]:

@@ -4,10 +4,20 @@
   "installCommand": "npm install --ignore-scripts",
   "buildCommand": "npm run build",
   "outputDirectory": "apps/web/.next",
+  "functions": {
+    "api/**/*.py": {
+      "maxDuration": 60,
+      "excludeFiles": "{python/tests/**,data/**,docs/**,tools/**}"
+    }
+  },
   "crons": [
     {
       "path": "/api/cron/shadow",
       "schedule": "17 3 * * *"
+    },
+    {
+      "path": "/api/cron/outcomes",
+      "schedule": "47 4 * * *"
     }
   ]
 }

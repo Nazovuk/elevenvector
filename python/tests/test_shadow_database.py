@@ -16,6 +16,7 @@ from elevenvector_quantitative.features import (
     PredictionStage,
 )
 from elevenvector_quantitative.goal_model import GoalModelVariant
+from elevenvector_quantitative.outcome_collection import ProspectiveOutcomeCollector
 from elevenvector_quantitative.registry import ArtifactStatus, ModelArtifact, RegistryService
 from elevenvector_quantitative.shadow import (
     CaptureOutcome,
@@ -368,11 +369,56 @@ def test_m13_run_persistence_and_outcome_join_are_append_only(
     ).fetchone()[0]
     connection.commit()
     assert result
-    assert service.join_outcomes(as_of=now) == 1
-    assert service.evaluate_completed(as_of=now) == 1
-    assert service.evaluate_completed(as_of=now) == 0
+    prediction_hash = connection.execute(
+        "SELECT content_hash FROM prediction_snapshots WHERE id = %s", (prediction_id,)
+    ).fetchone()[0]
     assert service.join_outcomes(as_of=now) == 0
+    connection.execute("UPDATE fixtures SET fixture_status = 'POSTPONED' WHERE id = %s", (fixture,))
+    connection.commit()
+    assert service.join_outcomes(as_of=now) == 0
+    connection.execute("UPDATE fixtures SET fixture_status = 'COMPLETED' WHERE id = %s", (fixture,))
+    connection.commit()
+    first = ProspectiveOutcomeCollector(connection).run(api_key=None, as_of=now)
+    assert first["provider_calls"] == 0
+    assert first["outcomes_joined"] == 1
+    assert first["evaluations_created"] == 1
+    retry = ProspectiveOutcomeCollector(connection).run(api_key=None, as_of=now)
+    assert retry["provider_calls"] == 0
+    assert retry["outcomes_joined"] == 0
+    assert retry["evaluations_created"] == 0
     assert connection.execute(
         "SELECT final_home_goals, target_1x2 FROM prospective_outcomes WHERE fixture_id = %s",
         (fixture,),
     ).fetchone() == (2, "HOME")
+    correction_at = now + timedelta(minutes=1)
+    connection.execute(
+        """INSERT INTO fixture_results
+           (fixture_id, home_score, away_score, result_finality, provider,
+            provider_fixture_id, observed_at, normalizer_version, content_hash,
+            supersedes_result_id)
+           VALUES (%s,1,1,'FINAL','m13-test',%s,%s,'m13-test-v1',%s,%s)""",
+        (fixture, f"fixture-{fixture}", correction_at, f"correction-{fixture}", result),
+    )
+    connection.commit()
+    corrected = ProspectiveOutcomeCollector(connection).run(api_key=None, as_of=correction_at)
+    assert corrected["outcomes_joined"] == 1
+    assert corrected["evaluations_created"] == 1
+    assert connection.execute(
+        """SELECT correction_version, final_home_goals, final_away_goals,
+                  supersedes_outcome_id IS NOT NULL
+           FROM prospective_outcomes WHERE fixture_id = %s
+           ORDER BY correction_version DESC LIMIT 1""",
+        (fixture,),
+    ).fetchone() == (2, 1, 1, True)
+    assert (
+        connection.execute(
+            "SELECT content_hash FROM prediction_snapshots WHERE id = %s", (prediction_id,)
+        ).fetchone()[0]
+        == prediction_hash
+    )
+    assert (
+        connection.execute(
+            "SELECT count(*) FROM champion_assignments WHERE model_artifact_id = %s", (model_id,)
+        ).fetchone()[0]
+        == 0
+    )
