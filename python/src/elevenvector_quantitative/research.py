@@ -579,11 +579,13 @@ class ResearchDatasetBuilder:
         *,
         persist_feature_snapshots: bool = True,
         reuse_cached_snapshots: bool = True,
+        snapshot_created_before: datetime | None = None,
     ) -> None:
         self.connection = connection
         self.cutoff_policy = cutoff_policy
         self.persist_feature_snapshots = persist_feature_snapshots
         self.reuse_cached_snapshots = reuse_cached_snapshots
+        self.snapshot_created_before = snapshot_created_before
         self.feature_engine = FeatureEngine(connection)
 
     def build(
@@ -661,6 +663,7 @@ class ResearchDatasetBuilder:
                 FROM feature_snapshots
                 WHERE fixture_id = %s AND prediction_timestamp = %s AND prediction_stage = %s
                   AND feature_schema_version = %s AND data_contract_version = %s
+                  AND (%s::timestamptz IS NULL OR created_at <= %s::timestamptz)
                 ORDER BY created_at DESC LIMIT 1
                 """,
                 (
@@ -669,6 +672,8 @@ class ResearchDatasetBuilder:
                     self.cutoff_policy.prediction_stage.value,
                     FEATURE_SCHEMA_VERSION,
                     DATA_CONTRACT_VERSION,
+                    self.snapshot_created_before,
+                    self.snapshot_created_before,
                 ),
             )
             row = cursor.fetchone()

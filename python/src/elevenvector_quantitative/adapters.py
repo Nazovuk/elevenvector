@@ -108,6 +108,29 @@ class HighlightlyAdapter:
     api_key: str | None
     base_url: str = "https://soccer.highlightly.net"
 
+    def leagues(
+        self,
+        *,
+        limit: int,
+        offset: int = 0,
+        season: int | None = None,
+        country_name: str | None = None,
+        league_name: str | None = None,
+        mode: AcquisitionMode = AcquisitionMode.OFFLINE,
+    ) -> AcquisitionResult:
+        """Discover exact provider league identities through governed acquisition."""
+
+        if limit < 1 or offset < 0:
+            raise ValueError("limit must be positive and offset cannot be negative")
+        query: dict[str, str | int] = {"limit": limit, "offset": offset}
+        if season is not None:
+            query["season"] = season
+        if country_name:
+            query["countryName"] = _non_empty(country_name, "country_name")
+        if league_name:
+            query["leagueName"] = _non_empty(league_name, "league_name")
+        return self._execute("leagues", "/leagues", query, mode)
+
     def matches(
         self,
         *,
@@ -115,6 +138,8 @@ class HighlightlyAdapter:
         offset: int = 0,
         date: str | None = None,
         league_id: str | None = None,
+        home_team_id: str | None = None,
+        away_team_id: str | None = None,
         season: int | None = None,
         mode: AcquisitionMode = AcquisitionMode.OFFLINE,
     ) -> AcquisitionResult:
@@ -125,6 +150,10 @@ class HighlightlyAdapter:
             query["date"] = date
         if league_id:
             query["leagueId"] = league_id
+        if home_team_id:
+            query["homeTeamId"] = home_team_id
+        if away_team_id:
+            query["awayTeamId"] = away_team_id
         if season is not None:
             query["season"] = season
         return self._execute("matches", "/matches", query, mode)

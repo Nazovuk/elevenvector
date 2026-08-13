@@ -61,6 +61,7 @@ ARTIFACT_NAMESPACE = UUID("7c9304d7-940e-508a-80dd-a307cd10efca")
 PROBABILITY_TOLERANCE = 1e-10
 INSUFFICIENT_HISTORY_STATE = "INSUFFICIENT_REAL_HISTORY_FOR_MODEL_SELECTION"
 TEAM_SPECIFIC_SHADOW_ROUTE = "DIXON_COLES_TEAM_SPECIFIC_STRICT"
+M13_7_TEAM_SPECIFIC_ARTIFACT_ID = UUID("b1c1b69d-aa71-5747-8964-cdcf3438d2b0")
 
 
 class RegistryError(ValueError):
@@ -1904,11 +1905,28 @@ def prepare_team_specific_shadow_activation(
     *,
     code_commit: str,
     canonical_report: dict[str, Any],
+    canonical_verification_cutoff: datetime | None = None,
+    canonical_snapshot_cutoff: datetime | None = None,
 ) -> tuple[dict[str, Any], FittedGoalParameters, ModelArtifact]:
     """Build the governed team-specific B3 prospective challenger."""
 
     samples = tuple(ResearchDatasetBuilder(connection, persist_feature_snapshots=False).build())
-    verification = verify_canonical_m6_report(samples, canonical_report)
+    if canonical_verification_cutoff is None:
+        verification_samples = samples
+    else:
+        historical_samples = tuple(
+            ResearchDatasetBuilder(
+                connection,
+                persist_feature_snapshots=False,
+                snapshot_created_before=canonical_snapshot_cutoff,
+            ).build()
+        )
+        verification_samples = tuple(
+            sample
+            for sample in historical_samples
+            if sample.target_observed_at <= canonical_verification_cutoff
+        )
+    verification = verify_canonical_m6_report(verification_samples, canonical_report)
     selected = canonical_report["selected_candidate"]
     candidate = GoalHyperparameterCandidate(
         float(selected["half_life_days"]),
@@ -1935,7 +1953,11 @@ def prepare_team_specific_shadow_activation(
         "model_variant": GoalModelVariant.DIXON_COLES.value,
         "prediction_stage": PredictionStage.EARLY.value,
         "data_class": DataClass.MODEL_BASIC.value,
-        "fit_source": "M6_ALL_ELIGIBLE_COMPLETED_RESULTS_PROSPECTIVE_REFIT",
+        "fit_source": (
+            "M6_FROZEN_B3_EXPANDED_ELIGIBLE_RESULTS_PROSPECTIVE_REFIT"
+            if canonical_verification_cutoff is not None
+            else "M6_ALL_ELIGIBLE_COMPLETED_RESULTS_PROSPECTIVE_REFIT"
+        ),
         "fit_sample_count": len(fit_samples),
         "m6_eligible_sample_count": canonical_report["eligible_sample_count"],
         "fit_dataset_fingerprint": dataset_fingerprint(fit_samples),
@@ -1964,8 +1986,17 @@ def prepare_team_specific_shadow_activation(
         "network_calls": 0,
         "external_cost_gbp": 0.0,
     }
+    if canonical_verification_cutoff is not None:
+        configuration.update(
+            {
+                "parent_artifact_id": str(M13_7_TEAM_SPECIFIC_ARTIFACT_ID),
+                "canonical_verification_cutoff": canonical_verification_cutoff.isoformat(),
+                "model_selection_reopened": False,
+            }
+        )
+    artifact_report = {**canonical_report, "code_commit": code_commit}
     artifact = model_artifact_from_m6(
-        canonical_report,
+        artifact_report,
         parameters,
         model_variant=GoalModelVariant.DIXON_COLES,
         data_class=DataClass.MODEL_BASIC,
@@ -2394,8 +2425,9 @@ def activate_team_specific_shadow_artifact(
     *,
     dry_run: bool,
     report_path: Path,
+    expanded: bool = False,
 ) -> dict[str, Any]:
-    """Verify, register and prospectively capture the M13.7 B3 challenger."""
+    """Verify, register and prospectively capture the governed B3 challenger."""
 
     code_commit = subprocess.run(
         ["git", "rev-parse", "HEAD"], check=True, capture_output=True, text=True
@@ -2403,10 +2435,30 @@ def activate_team_specific_shadow_artifact(
     canonical_report = json.loads(report_path.read_text(encoding="utf-8"))
     now = datetime.now(UTC)
     with psycopg.connect(database_url) as connection:
+        registry = RegistryService(connection)
+        previous_artifact = (
+            registry.get_model_artifact(M13_7_TEAM_SPECIFIC_ARTIFACT_ID) if expanded else None
+        )
+        previous_hash = previous_artifact.artifact_hash if previous_artifact else None
+        previous_predictions_before = (
+            tuple(
+                connection.execute(
+                    """SELECT id, content_hash FROM prediction_snapshots
+                       WHERE model_artifact_id = %s ORDER BY id""",
+                    (previous_artifact.id,),
+                ).fetchall()
+            )
+            if previous_artifact
+            else ()
+        )
         metadata, parameters, artifact = prepare_team_specific_shadow_activation(
             connection,
             code_commit=code_commit,
             canonical_report=canonical_report,
+            canonical_verification_cutoff=(
+                previous_artifact.training_cutoff if previous_artifact else None
+            ),
+            canonical_snapshot_cutoff=previous_artifact.created_at if previous_artifact else None,
         )
         numerical = _team_specific_numerical_audit(connection, parameters)
         effects = team_effect_diagnostics(parameters)
@@ -2419,7 +2471,8 @@ def activate_team_specific_shadow_artifact(
                    AND kickoff_at > %s
                  ORDER BY kickoff_at, id LIMIT 12
                )
-               SELECT upcoming.id
+               SELECT upcoming.id, season.competition_id,
+                      upcoming.home_team_id, upcoming.away_team_id
                FROM upcoming
                JOIN competition_seasons AS season
                  ON season.id = upcoming.competition_season_id
@@ -2435,6 +2488,26 @@ def activate_team_specific_shadow_artifact(
             ),
         ).fetchall()
         strict_fixture_ids = tuple(row[0] for row in strict_rows)
+        previous_competitions = (
+            {UUID(value) for value in previous_artifact.fitted_parameters["competition_intercepts"]}
+            if previous_artifact
+            else set()
+        )
+        previous_teams = (
+            {UUID(value) for value in previous_artifact.fitted_parameters["attack"]}
+            if previous_artifact
+            else set()
+        )
+        previous_compatible_fixture_ids = tuple(
+            row[0]
+            for row in strict_rows
+            if row[1] in previous_competitions
+            and row[2] in previous_teams
+            and row[3] in previous_teams
+        )
+        expanded_only_fixture_ids = tuple(
+            value for value in strict_fixture_ids if value not in previous_compatible_fixture_ids
+        )
         baseline = connection.execute(
             """SELECT id FROM model_artifacts
                WHERE status = 'SHADOW_ELIGIBLE'
@@ -2452,22 +2525,34 @@ def activate_team_specific_shadow_artifact(
             after = before
             cohort: tuple[Any, ...] = ()
             product = {"status": "DRY_RUN_NOT_MATERIALIZED"}
+            outcome_joined = 0
+            outcome_evaluated = 0
             registered = False
         else:
-            service = RegistryService(connection)
-            artifact = service.register_challenger(artifact)
+            artifact = registry.register_challenger(artifact)
             from .shadow import ShadowService, ShadowStatus, StageSchedulePolicy
 
             shadow = ShadowService(connection)
             capture_at = datetime.now(UTC)
-            cohort = shadow.capture_matched_artifact_cohort(
-                fixture_ids=strict_fixture_ids,
+            prior_scope_cohort = shadow.capture_matched_artifact_cohort(
+                fixture_ids=previous_compatible_fixture_ids,
+                artifact_ids=(
+                    baseline_artifact_id,
+                    previous_artifact.id if previous_artifact else artifact.id,
+                    artifact.id,
+                ),
+                now=capture_at,
+                code_commit=code_commit,
+            )
+            expanded_scope_cohort = shadow.capture_matched_artifact_cohort(
+                fixture_ids=expanded_only_fixture_ids,
                 artifact_ids=(baseline_artifact_id, artifact.id),
                 now=capture_at,
                 code_commit=code_commit,
             )
+            cohort = (*prior_scope_cohort, *expanded_scope_cohort)
             if any(item.status is ShadowStatus.FAILED for item in cohort):
-                raise RegistryError("matched prospective B3 cohort capture failed")
+                raise RegistryError("matched prospective expanded B3 cohort capture failed")
             shadow.persist_run(
                 run_kind="MANUAL",
                 trigger_source="CLI",
@@ -2493,6 +2578,8 @@ def activate_team_specific_shadow_artifact(
             product = shadow.materialize_product_evidence(
                 as_of=capture_at, model_artifact_id=artifact.id
             )
+            outcome_joined = shadow.join_outcomes(as_of=capture_at)
+            outcome_evaluated = shadow.evaluate_completed(as_of=capture_at)
             after = _current_forecast_audit(
                 connection, as_of=capture_at, preferred_artifact_id=artifact.id
             )
@@ -2512,7 +2599,20 @@ def activate_team_specific_shadow_artifact(
                 (artifact.id,),
             ).fetchone()[0]
             if champion_count or production_predictions or production_decisions:
-                raise RegistryError("M13.7 production-isolation assertion failed")
+                raise RegistryError("team-specific production-isolation assertion failed")
+            previous_predictions_after = previous_predictions_before
+            if previous_artifact is not None:
+                if registry.get_model_artifact(previous_artifact.id).artifact_hash != previous_hash:
+                    raise RegistryError("previous M13.7 B3 artifact changed")
+                previous_predictions_after = tuple(
+                    connection.execute(
+                        """SELECT id, content_hash FROM prediction_snapshots
+                           WHERE model_artifact_id = %s ORDER BY id""",
+                        (previous_artifact.id,),
+                    ).fetchall()
+                )
+                if not set(previous_predictions_before).issubset(set(previous_predictions_after)):
+                    raise RegistryError("previous M13.7 prediction snapshots changed")
             connection.commit()
             registered = True
         attacks = tuple(parameters.attack.values())
@@ -2524,6 +2624,14 @@ def activate_team_specific_shadow_artifact(
             "registered": registered,
             "artifact_id": str(artifact.id),
             "artifact_hash": artifact.artifact_hash,
+            "previous_artifact_id": str(previous_artifact.id) if previous_artifact else None,
+            "previous_artifact_hash": previous_hash,
+            "previous_artifact_immutable": previous_artifact is not None,
+            "previous_prediction_snapshots_before": len(previous_predictions_before),
+            "previous_prediction_snapshots_after": (
+                len(previous_predictions_before) if dry_run else len(previous_predictions_after)
+            ),
+            "previous_predictions_preserved": previous_artifact is not None,
             "artifact_status": artifact.status.value,
             "model_variant": artifact.model_variant.value,
             "registry_role": RegistryRole.CHALLENGER.value,
@@ -2556,6 +2664,12 @@ def activate_team_specific_shadow_artifact(
             "inference_scope": metadata["activation"]["inference_scope"],
             "strict_fixture_ids": [str(value) for value in strict_fixture_ids],
             "strict_fixture_count": len(strict_fixture_ids),
+            "three_artifact_matched_fixture_ids": [
+                str(value) for value in previous_compatible_fixture_ids
+            ],
+            "two_artifact_expanded_fixture_ids": [
+                str(value) for value in expanded_only_fixture_ids
+            ],
             "pooled_baseline_artifact_id": str(baseline_artifact_id),
             "forecast_diversity_before": before,
             "forecast_diversity_after": after,
@@ -2571,6 +2685,8 @@ def activate_team_specific_shadow_artifact(
                 for item in cohort
             ],
             "product_evidence": product,
+            "outcomes_joined": outcome_joined,
+            "evaluations_created": outcome_evaluated,
             "production_champion_count": 0,
             "production_predictions_from_artifact": 0,
             "production_decisions_from_artifact": 0,
@@ -2586,6 +2702,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--database-url", required=True)
     parser.add_argument("--activate-shadow", action="store_true")
     parser.add_argument("--activate-team-shadow", action="store_true")
+    parser.add_argument("--expand-team-shadow", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument(
         "--output-directory",
@@ -2601,13 +2718,17 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     args = parser.parse_args(argv)
-    if args.activate_shadow and args.activate_team_shadow:
+    activation_modes = sum(
+        (args.activate_shadow, args.activate_team_shadow, args.expand_team_shadow)
+    )
+    if activation_modes > 1:
         parser.error("choose only one Shadow activation mode")
-    if args.activate_team_shadow:
+    if args.activate_team_shadow or args.expand_team_shadow:
         result = activate_team_specific_shadow_artifact(
             args.database_url,
             dry_run=args.dry_run,
             report_path=args.m6_report,
+            expanded=args.expand_team_shadow,
         )
     elif args.activate_shadow:
         result = activate_shadow_artifact(
