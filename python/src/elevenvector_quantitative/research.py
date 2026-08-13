@@ -51,6 +51,9 @@ M10_ABLATION_MINIMUM_SAMPLES = 200
 M11_ABLATION_MINIMUM_SAMPLES = 200
 SHADOW_BASELINE_HALF_LIFE_DAYS = 180.0
 SHADOW_BASELINE_L2_PENALTY = 1.0
+CANONICAL_SHADOW_HALF_LIFE_GRID = (30.0, 90.0, 180.0)
+CANONICAL_SHADOW_L2_GRID = (0.01, 0.1, 1.0)
+TEAM_EFFECT_ZERO_TOLERANCE = 1e-10
 
 
 def research_exclusion_reason(reason: str) -> str:
@@ -260,6 +263,67 @@ class FittedGoalParameters:
 
 
 @dataclass(frozen=True)
+class TeamEffectDiagnostics:
+    team_count: int
+    nonzero_attack_count: int
+    nonzero_defence_count: int
+    zero_attack_count: int
+    zero_defence_count: int
+    attack_l2_norm: float
+    defence_l2_norm: float
+    maximum_absolute_attack: float
+    maximum_absolute_defence: float
+
+
+@dataclass(frozen=True)
+class ForecastDiagnostic:
+    fixture_id: UUID
+    one_x_two: tuple[float, float, float]
+    lambdas: tuple[float, float]
+    uses_nonzero_team_effect: bool
+    uses_pooled_fallback: bool
+
+
+@dataclass(frozen=True)
+class ForecastDifferentiation:
+    fixture_count: int
+    distinct_probability_count: int
+    distinct_lambda_count: int
+    mean_pairwise_probability_distance: float
+    lambda_home_variance: float
+    lambda_away_variance: float
+    team_specific_share: float
+    pooled_fallback_share: float
+
+
+@dataclass(frozen=True)
+class CandidateGridDiagnostic:
+    candidate: GoalHyperparameterCandidate
+    team_effects: TeamEffectDiagnostics
+    rho: float
+    independent_scoreline_nll: float
+    dixon_coles_scoreline_nll: float
+    differentiation: ForecastDifferentiation
+    numerically_valid: bool
+
+
+@dataclass(frozen=True)
+class FixtureScope:
+    fixture_id: UUID
+    competition_id: UUID
+    home_team_id: UUID
+    away_team_id: UUID
+
+
+@dataclass(frozen=True)
+class CandidateCoverage:
+    fixture_count: int
+    covered_count: int
+    coverage_share: float
+    uncovered_fixture_ids: tuple[UUID, ...]
+
+
+@dataclass(frozen=True)
 class CompetitionPrior:
     one_x_two: tuple[float, float, float]
     btts: float
@@ -343,6 +407,126 @@ class TemperatureCalibrator:
         powered = tuple(_clip_metric(value) ** (1 / self.temperature) for value in probabilities)
         total = math.fsum(powered)
         return tuple(value / total for value in powered)  # type: ignore[return-value]
+
+
+def canonical_shadow_candidate_grid() -> tuple[GoalHyperparameterCandidate, ...]:
+    """Return the complete governed M13.5 grid without adding search dimensions."""
+
+    return tuple(
+        GoalHyperparameterCandidate(half_life, l2_penalty)
+        for half_life in CANONICAL_SHADOW_HALF_LIFE_GRID
+        for l2_penalty in CANONICAL_SHADOW_L2_GRID
+    )
+
+
+def team_effect_diagnostics(
+    parameters: FittedGoalParameters,
+    *,
+    zero_tolerance: float = TEAM_EFFECT_ZERO_TOLERANCE,
+) -> TeamEffectDiagnostics:
+    """Describe fitted effects without treating an explicit zero fallback as evidence."""
+
+    if zero_tolerance < 0:
+        raise ValueError("zero tolerance cannot be negative")
+    team_ids = set(parameters.attack) | set(parameters.defence)
+    attack_values = tuple(parameters.attack.get(team_id, 0.0) for team_id in team_ids)
+    defence_values = tuple(parameters.defence.get(team_id, 0.0) for team_id in team_ids)
+    nonzero_attack = sum(abs(value) > zero_tolerance for value in attack_values)
+    nonzero_defence = sum(abs(value) > zero_tolerance for value in defence_values)
+    return TeamEffectDiagnostics(
+        team_count=len(team_ids),
+        nonzero_attack_count=nonzero_attack,
+        nonzero_defence_count=nonzero_defence,
+        zero_attack_count=len(team_ids) - nonzero_attack,
+        zero_defence_count=len(team_ids) - nonzero_defence,
+        attack_l2_norm=math.sqrt(math.fsum(value * value for value in attack_values)),
+        defence_l2_norm=math.sqrt(math.fsum(value * value for value in defence_values)),
+        maximum_absolute_attack=max((abs(value) for value in attack_values), default=0.0),
+        maximum_absolute_defence=max((abs(value) for value in defence_values), default=0.0),
+    )
+
+
+def _population_variance(values: Sequence[float]) -> float:
+    if not values:
+        return 0.0
+    mean = math.fsum(values) / len(values)
+    return math.fsum((value - mean) ** 2 for value in values) / len(values)
+
+
+def forecast_differentiation(
+    forecasts: Sequence[ForecastDiagnostic],
+    *,
+    rounding_digits: int = 12,
+) -> ForecastDifferentiation:
+    """Measure fixture differentiation; this is a sanity diagnostic, not promotion evidence."""
+
+    values = tuple(forecasts)
+    if rounding_digits < 0:
+        raise ValueError("rounding digits cannot be negative")
+    for forecast in values:
+        if not math.isclose(math.fsum(forecast.one_x_two), 1.0, abs_tol=1e-10):
+            raise ValueError("forecast probabilities must sum to one")
+        if any(not math.isfinite(value) or value < 0 for value in forecast.one_x_two):
+            raise ValueError("forecast probabilities must be finite and non-negative")
+        if any(not math.isfinite(value) or value <= 0 for value in forecast.lambdas):
+            raise ValueError("forecast lambdas must be finite and positive")
+    pairs = 0
+    distance_sum = 0.0
+    for left_index, left in enumerate(values):
+        for right in values[left_index + 1 :]:
+            distance_sum += math.sqrt(
+                math.fsum(
+                    (left_value - right_value) ** 2
+                    for left_value, right_value in zip(left.one_x_two, right.one_x_two, strict=True)
+                )
+            )
+            pairs += 1
+    count = len(values)
+    return ForecastDifferentiation(
+        fixture_count=count,
+        distinct_probability_count=len(
+            {tuple(round(value, rounding_digits) for value in item.one_x_two) for item in values}
+        ),
+        distinct_lambda_count=len(
+            {tuple(round(value, rounding_digits) for value in item.lambdas) for item in values}
+        ),
+        mean_pairwise_probability_distance=distance_sum / pairs if pairs else 0.0,
+        lambda_home_variance=_population_variance([item.lambdas[0] for item in values]),
+        lambda_away_variance=_population_variance([item.lambdas[1] for item in values]),
+        team_specific_share=(
+            sum(item.uses_nonzero_team_effect for item in values) / count if count else 0.0
+        ),
+        pooled_fallback_share=(
+            sum(item.uses_pooled_fallback for item in values) / count if count else 0.0
+        ),
+    )
+
+
+def candidate_scope_coverage(
+    parameters: FittedGoalParameters,
+    fixtures: Sequence[FixtureScope],
+) -> CandidateCoverage:
+    """Report strict artifact scope; unseen identifiers are never silently pooled here."""
+
+    values = tuple(fixtures)
+    covered = []
+    uncovered = []
+    for fixture in values:
+        compatible = (
+            fixture.competition_id in parameters.competition_intercepts
+            and fixture.competition_id in parameters.home_advantages
+            and fixture.home_team_id in parameters.attack
+            and fixture.home_team_id in parameters.defence
+            and fixture.away_team_id in parameters.attack
+            and fixture.away_team_id in parameters.defence
+        )
+        (covered if compatible else uncovered).append(fixture.fixture_id)
+    return CandidateCoverage(
+        fixture_count=len(values),
+        covered_count=len(covered),
+        coverage_share=len(covered) / len(values) if values else 0.0,
+        uncovered_fixture_ids=tuple(uncovered),
+    )
 
 
 def _canonical_json(value: object) -> str:
@@ -805,7 +989,12 @@ def fit_goal_parameters(
     learning_rate: float = 0.18,
 ) -> FittedGoalParameters:
     return _fit_goal_parameters_from_samples(
-        tuple(sample for sample in samples if sample.eligible),
+        tuple(
+            sorted(
+                (sample for sample in samples if sample.eligible),
+                key=lambda sample: (sample.kickoff, str(sample.fixture_id)),
+            )
+        ),
         candidate,
         iterations=iterations,
         learning_rate=learning_rate,
@@ -1157,6 +1346,122 @@ def evaluate_predictions(
     )
 
 
+def _weighted_scoreline_nll(
+    samples: Sequence[ResearchSample],
+    parameters: FittedGoalParameters,
+    variant: GoalModelVariant,
+) -> tuple[float, bool]:
+    eligible = tuple(
+        sorted(
+            (sample for sample in samples if sample.eligible),
+            key=lambda sample: (sample.kickoff, str(sample.fixture_id)),
+        )
+    )
+    weights = _sample_weights(eligible, parameters.half_life_days)
+    losses: list[float] = []
+    valid = True
+    for sample in eligible:
+        result = predict_goal_model(sample, parameters, variant)
+        if result is None:
+            valid = False
+            losses.append(-math.log(METRIC_EPSILON))
+            continue
+        probability = _scoreline_probability(
+            result, sample.actual_home_goals, sample.actual_away_goals
+        )
+        losses.append(-math.log(_clip_metric(probability)))
+        valid = valid and all(
+            math.isfinite(value) and value > 0 for value in (result.lambda_home, result.lambda_away)
+        )
+        valid = valid and math.isclose(
+            math.fsum((result.one_x_two.home, result.one_x_two.draw, result.one_x_two.away)),
+            1.0,
+            abs_tol=1e-10,
+        )
+    denominator = math.fsum(weights)
+    return (
+        math.fsum(weight * loss for weight, loss in zip(weights, losses, strict=True))
+        / denominator,
+        valid,
+    )
+
+
+def candidate_grid_diagnostics(
+    samples: Sequence[ResearchSample],
+    *,
+    candidates: Sequence[GoalHyperparameterCandidate] | None = None,
+    iterations: int = 600,
+) -> tuple[CandidateGridDiagnostic, ...]:
+    """Fit the bounded canonical grid for descriptive, non-promotional diagnostics."""
+
+    eligible = tuple(
+        sorted(
+            (sample for sample in samples if sample.eligible),
+            key=lambda sample: (sample.kickoff, str(sample.fixture_id)),
+        )
+    )
+    if not eligible:
+        raise ValueError("candidate diagnostics require eligible samples")
+    grid = tuple(candidates or canonical_shadow_candidate_grid())
+    if any(candidate not in canonical_shadow_candidate_grid() for candidate in grid):
+        raise ValueError("candidate diagnostics may use only the canonical M13.5 grid")
+    diagnostics: list[CandidateGridDiagnostic] = []
+    for candidate in sorted(grid):
+        parameters = fit_goal_parameters(eligible, candidate, iterations=iterations)
+        forecasts: list[ForecastDiagnostic] = []
+        numerical_validity: list[bool] = []
+        for sample in eligible:
+            result = predict_goal_model(sample, parameters, GoalModelVariant.INDEPENDENT_POISSON)
+            if result is None:
+                numerical_validity.append(False)
+                continue
+            effects = (
+                parameters.attack.get(sample.home_team_id, 0.0),
+                parameters.defence.get(sample.home_team_id, 0.0),
+                parameters.attack.get(sample.away_team_id, 0.0),
+                parameters.defence.get(sample.away_team_id, 0.0),
+            )
+            forecasts.append(
+                ForecastDiagnostic(
+                    fixture_id=sample.fixture_id,
+                    one_x_two=(
+                        result.one_x_two.home,
+                        result.one_x_two.draw,
+                        result.one_x_two.away,
+                    ),
+                    lambdas=(result.lambda_home, result.lambda_away),
+                    uses_nonzero_team_effect=any(
+                        abs(value) > TEAM_EFFECT_ZERO_TOLERANCE for value in effects
+                    ),
+                    uses_pooled_fallback=False,
+                )
+            )
+            numerical_validity.append(True)
+        independent_nll, independent_valid = _weighted_scoreline_nll(
+            eligible, parameters, GoalModelVariant.INDEPENDENT_POISSON
+        )
+        dixon_coles_nll, dixon_coles_valid = _weighted_scoreline_nll(
+            eligible, parameters, GoalModelVariant.DIXON_COLES
+        )
+        diagnostics.append(
+            CandidateGridDiagnostic(
+                candidate=candidate,
+                team_effects=team_effect_diagnostics(parameters),
+                rho=parameters.rho,
+                independent_scoreline_nll=independent_nll,
+                dixon_coles_scoreline_nll=dixon_coles_nll,
+                differentiation=forecast_differentiation(forecasts),
+                numerically_valid=(
+                    bool(numerical_validity)
+                    and all(numerical_validity)
+                    and independent_valid
+                    and dixon_coles_valid
+                ),
+            )
+        )
+    return tuple(diagnostics)
+
+
 def reliability_diagnostics(
     probabilities: Sequence[float], outcomes: Sequence[bool], *, bins: int = RELIABILITY_BIN_COUNT
 ) -> CalibrationDiagnostics:
@@ -1307,6 +1612,47 @@ def development_oof_predictions(
             benchmark_predictions(fold.training_samples, fold.validation_samples, candidate)
         )
     return tuple(predictions)
+
+
+def matched_development_comparison(
+    development: DevelopmentDataset,
+    candidate: GoalHyperparameterCandidate,
+) -> dict[str, Any]:
+    """Compare B0-B3 only on fixture IDs forecast by every canonical family."""
+
+    models = (
+        BenchmarkModel.B0_COMPETITION_PRIOR,
+        BenchmarkModel.B1_ELO,
+        BenchmarkModel.B2_INDEPENDENT_POISSON,
+        BenchmarkModel.B3_DIXON_COLES,
+    )
+    if not development.folds:
+        return {
+            "status": ResearchStatus.INSUFFICIENT_EVIDENCE.value,
+            "reason": "no legitimate M6 development folds are available",
+            "matched_sample_count": 0,
+            "metrics": {},
+        }
+    predictions = development_oof_predictions(development, candidate)
+    fixture_ids_by_model = {
+        model: {prediction.fixture_id for prediction in predictions if prediction.model is model}
+        for model in models
+    }
+    matched_ids = set.intersection(*(fixture_ids_by_model[model] for model in models))
+    metrics = {}
+    for model in models:
+        values = tuple(
+            prediction
+            for prediction in predictions
+            if prediction.model is model and prediction.fixture_id in matched_ids
+        )
+        metrics[model.value] = _metric_dict(evaluate_predictions(values))
+    return {
+        "status": ResearchStatus.OK.value,
+        "reason": "matched chronological development predictions only",
+        "matched_sample_count": len(matched_ids),
+        "metrics": metrics,
+    }
 
 
 def apply_calibration(
@@ -1766,11 +2112,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ).temporal_traces(samples)
         connection.commit()
     plan = build_walk_forward_plan(samples, configuration)
-    candidates = (
-        GoalHyperparameterCandidate(30, 0.01),
-        GoalHyperparameterCandidate(90, 0.1),
-        GoalHyperparameterCandidate(180, 1.0),
-    )
+    candidates = canonical_shadow_candidate_grid()
     if args.dry_run:
         print(
             json.dumps(

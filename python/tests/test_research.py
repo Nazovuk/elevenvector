@@ -19,7 +19,10 @@ from elevenvector_quantitative.research import (
     ActualOutcome,
     BenchmarkModel,
     BenchmarkPrediction,
+    CandidateCoverage,
     DevelopmentDataset,
+    FixtureScope,
+    ForecastDiagnostic,
     GoalHyperparameterCandidate,
     ResearchSample,
     ResearchStatus,
@@ -29,6 +32,9 @@ from elevenvector_quantitative.research import (
     build_evaluation_report,
     build_shadow_activation_report,
     build_walk_forward_plan,
+    candidate_grid_diagnostics,
+    candidate_scope_coverage,
+    canonical_shadow_candidate_grid,
     dataset_fingerprint,
     evaluate_predictions,
     fit_goal_parameters,
@@ -36,12 +42,14 @@ from elevenvector_quantitative.research import (
     fit_provisional_shadow_goal_parameters,
     fit_temperature_calibrator,
     isotonic_candidate_status,
+    matched_development_comparison,
     multiclass_brier,
     multiclass_log_loss,
     multiclass_reliability_diagnostics,
     ranked_probability_score,
     reliability_diagnostics,
     select_hyperparameters,
+    team_effect_diagnostics,
     write_evaluation_report,
 )
 
@@ -263,6 +271,123 @@ def test_fitted_goal_parameters_are_finite_identifiable_and_directional() -> Non
     assert fitted.attack[TEAMS[0]] > fitted.attack[TEAMS[2]]
     assert -0.3 <= fitted.rho <= 0.3
     assert fitted.home_advantages[COMPETITION_ID] > -1.0
+
+
+def test_m13_5_uses_only_the_complete_canonical_regularization_grid() -> None:
+    candidates = canonical_shadow_candidate_grid()
+    assert len(candidates) == 9
+    assert {value.half_life_days for value in candidates} == {30.0, 90.0, 180.0}
+    assert {value.l2_penalty for value in candidates} == {0.01, 0.1, 1.0}
+    assert {(value.half_life_days, value.l2_penalty) for value in candidates} == {
+        (half_life, l2_penalty)
+        for half_life in (30.0, 90.0, 180.0)
+        for l2_penalty in (0.01, 0.1, 1.0)
+    }
+
+
+def test_m13_5_distinguishes_fitted_team_effects_from_explicit_zero_fallback() -> None:
+    fitted = fit_goal_parameters(
+        tuple(sample(index) for index in range(20)),
+        GoalHyperparameterCandidate(90.0, 1.0),
+        iterations=300,
+    )
+    fitted_profile = team_effect_diagnostics(fitted)
+    pooled_profile = team_effect_diagnostics(
+        replace(
+            fitted,
+            attack={team_id: 0.0 for team_id in fitted.attack},
+            defence={team_id: 0.0 for team_id in fitted.defence},
+        )
+    )
+    assert fitted_profile.nonzero_attack_count > 0
+    assert fitted_profile.nonzero_defence_count > 0
+    assert pooled_profile.nonzero_attack_count == 0
+    assert pooled_profile.nonzero_defence_count == 0
+    assert pooled_profile.zero_attack_count == pooled_profile.team_count
+    assert pooled_profile.zero_defence_count == pooled_profile.team_count
+
+
+def test_m13_5_candidate_grid_is_deterministic_and_b2_b3_are_numerically_valid() -> None:
+    values = tuple(sample(index) for index in range(20))
+    candidates = (
+        GoalHyperparameterCandidate(30.0, 0.01),
+        GoalHyperparameterCandidate(180.0, 1.0),
+    )
+    first = candidate_grid_diagnostics(values, candidates=candidates, iterations=120)
+    second = candidate_grid_diagnostics(
+        tuple(reversed(values)), candidates=candidates, iterations=120
+    )
+    assert first == second
+    assert all(value.numerically_valid for value in first)
+    assert all(math.isfinite(value.independent_scoreline_nll) for value in first)
+    assert all(math.isfinite(value.dixon_coles_scoreline_nll) for value in first)
+    assert all(value.differentiation.fixture_count == len(values) for value in first)
+    assert all(value.differentiation.distinct_probability_count > 1 for value in first)
+
+
+def test_m13_5_candidate_coverage_rejects_unseen_scope_without_pooling() -> None:
+    fitted = fit_goal_parameters(
+        tuple(sample(index) for index in range(20)),
+        GoalHyperparameterCandidate(90.0, 0.1),
+        iterations=120,
+    )
+    fixtures = (
+        FixtureScope(uuid5(NAMESPACE, "covered"), COMPETITION_ID, TEAMS[0], TEAMS[1]),
+        FixtureScope(
+            uuid5(NAMESPACE, "unseen"),
+            COMPETITION_ID,
+            TEAMS[0],
+            uuid5(NAMESPACE, "unseen-team"),
+        ),
+    )
+    assert candidate_scope_coverage(fitted, fixtures) == CandidateCoverage(
+        fixture_count=2,
+        covered_count=1,
+        coverage_share=0.5,
+        uncovered_fixture_ids=(fixtures[1].fixture_id,),
+    )
+
+
+def test_m13_5_matched_development_comparison_never_uses_holdout() -> None:
+    plan = build_walk_forward_plan(
+        tuple(sample(index) for index in range(24)), small_configuration()
+    )
+    result = matched_development_comparison(
+        plan.development, GoalHyperparameterCandidate(90.0, 0.1)
+    )
+    assert result["status"] == ResearchStatus.OK.value
+    assert result["matched_sample_count"] > 0
+    assert set(result["metrics"]) == {
+        "B0_COMPETITION_PRIOR",
+        "B1_ELO",
+        "B2_INDEPENDENT_POISSON",
+        "B3_DIXON_COLES",
+    }
+    assert {value["sample_count"] for value in result["metrics"].values()} == {
+        result["matched_sample_count"]
+    }
+    insufficient = matched_development_comparison(
+        DevelopmentDataset((), ()), GoalHyperparameterCandidate(90.0, 0.1)
+    )
+    assert insufficient["status"] == ResearchStatus.INSUFFICIENT_EVIDENCE.value
+    assert insufficient["metrics"] == {}
+
+
+def test_m13_5_probability_diagnostic_rejects_simplex_break() -> None:
+    from elevenvector_quantitative.research import forecast_differentiation
+
+    with pytest.raises(ValueError, match="sum to one"):
+        forecast_differentiation(
+            (
+                ForecastDiagnostic(
+                    fixture_id=uuid5(NAMESPACE, "invalid-simplex"),
+                    one_x_two=(0.6, 0.3, 0.2),
+                    lambdas=(1.2, 1.0),
+                    uses_nonzero_team_effect=True,
+                    uses_pooled_fallback=False,
+                ),
+            )
+        )
 
 
 def test_proper_scoring_metrics_match_known_toy_cases() -> None:
