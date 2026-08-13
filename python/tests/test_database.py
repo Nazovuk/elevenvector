@@ -504,6 +504,82 @@ def test_m4_feature_snapshots_are_cutoff_safe_local_and_immutable(
     connection.rollback()
 
 
+def test_m13_3_historical_availability_is_separate_from_ingestion_and_cutoff_safe(
+    connection: DatabaseConnection,
+) -> None:
+    season_id, home_team_id, away_team_id, target_fixture_id = seed_fixture(connection)
+    connection.execute(
+        "UPDATE fixtures SET kickoff_at = '2026-08-20T15:00:00Z' WHERE id = %s",
+        (target_fixture_id,),
+    )
+    opponent_id = connection.execute(
+        "INSERT INTO teams (canonical_name, team_class) VALUES (%s, 'SENIOR_MEN') RETURNING id",
+        (f"M13.3 opponent {uuid4()}",),
+    ).fetchone()[0]
+    prior_fixture_id = connection.execute(
+        """
+        INSERT INTO fixtures (competition_season_id, home_team_id, away_team_id, kickoff_at, fixture_status)
+        VALUES (%s, %s, %s, '2026-08-10T15:00:00Z', 'COMPLETED') RETURNING id
+        """,
+        (season_id, home_team_id, opponent_id),
+    ).fetchone()[0]
+    result_id = connection.execute(
+        """
+        INSERT INTO fixture_results (
+            fixture_id, home_score, away_score, result_finality, provider, provider_fixture_id,
+            observed_at, normalizer_version, content_hash
+        ) VALUES (%s, 2, 1, 'FINAL', 'm13-3', 'prior', '2026-08-30T00:00:00Z', 'test-v1', %s)
+        RETURNING id
+        """,
+        (prior_fixture_id, f"m13-3-result-{uuid4()}"),
+    ).fetchone()[0]
+    connection.execute(
+        """
+        INSERT INTO historical_evidence_availability (
+            source_domain, source_record_id, fixture_id, ingested_at, event_effective_at,
+            model_available_at, availability_basis, temporal_policy_version, derivation_detail
+        ) VALUES ('RESULT', %s, %s, '2026-08-30T00:00:00Z', '2026-08-10T23:00:00Z',
+                  '2026-08-10T23:00:00Z', 'DERIVED_COMPLETED_FIXTURE_SETTLEMENT',
+                  'historical-availability-v1.0.0', '{}'::jsonb)
+        """,
+        (result_id, prior_fixture_id),
+    )
+    target_result = connection.execute(
+        """
+        INSERT INTO fixture_results (
+            fixture_id, home_score, away_score, result_finality, provider, provider_fixture_id,
+            observed_at, normalizer_version, content_hash
+        ) VALUES (%s, 9, 0, 'FINAL', 'm13-3', 'target', '2026-08-30T00:00:00Z', 'test-v1', %s)
+        RETURNING id
+        """,
+        (target_fixture_id, f"m13-3-target-{uuid4()}"),
+    ).fetchone()[0]
+    connection.execute(
+        """
+        INSERT INTO historical_evidence_availability (
+            source_domain, source_record_id, fixture_id, ingested_at, event_effective_at,
+            model_available_at, availability_basis, temporal_policy_version, derivation_detail
+        ) VALUES ('RESULT', %s, %s, '2026-08-30T00:00:00Z', '2026-08-20T23:00:00Z',
+                  '2026-08-20T23:00:00Z', 'DERIVED_COMPLETED_FIXTURE_SETTLEMENT',
+                  'historical-availability-v1.0.0', '{}'::jsonb)
+        """,
+        (target_result, target_fixture_id),
+    )
+    connection.commit()
+
+    evidence = FeatureEngine(connection).evidence
+    before_prior = evidence.completed_matches(datetime(2026, 8, 10, 22, tzinfo=UTC))
+    at_target_cutoff = evidence.completed_matches(datetime(2026, 8, 20, 14, 59, tzinfo=UTC))
+    assert prior_fixture_id not in {match.fixture_id for match in before_prior}
+    prior = next(match for match in at_target_cutoff if match.fixture_id == prior_fixture_id)
+    assert prior.observed_at == datetime(2026, 8, 30, tzinfo=UTC)
+    assert prior.model_available_at == datetime(2026, 8, 10, 23, tzinfo=UTC)
+    assert target_fixture_id not in {match.fixture_id for match in at_target_cutoff}
+    assert connection.execute(
+        "SELECT observed_at FROM fixture_results WHERE id = %s", (result_id,)
+    ).fetchone()[0] == datetime(2026, 8, 30, tzinfo=UTC)
+
+
 def test_m2_acquisition_cache_and_ledger_are_durable_and_secret_safe(
     connection: DatabaseConnection,
 ) -> None:

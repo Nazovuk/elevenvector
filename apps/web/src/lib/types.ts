@@ -273,6 +273,16 @@ export interface SystemStatus {
     schedulerRuns: number;
     latestAcquisitionAt: string | null;
   };
+  research: {
+    samples: number;
+    eligibleSamples: number;
+    excludedSamples: number;
+    requiredThreshold: number;
+    gapRemaining: number;
+    temporalPolicyVersion: string;
+    state: string;
+    exclusions: { reason: string; count: number }[];
+  };
   storage: {
     bytes: number;
     budgetBytes: number;

@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import type { ReactNode } from "react";
 
 import { Badge } from "@/components/badge";
 import { PageHeader, Section } from "@/components/ui";
@@ -11,30 +12,59 @@ export const metadata: Metadata = { title: "System" };
 
 const versions = [
   ["Feature schema", foundationVersionManifest.feature_schema_version],
-  ["M10 feature schema", foundationVersionManifest.m10_feature_schema_version],
-  ["M11 feature schema", foundationVersionManifest.m11_feature_schema_version],
   ["Goal model", foundationVersionManifest.model_version],
   ["Research protocol", foundationVersionManifest.research_protocol_version],
-  ["Registry", foundationVersionManifest.model_registry_policy_version],
-  ["De-vig", foundationVersionManifest.devig_version],
-  ["Decision", foundationVersionManifest.decision_policy_version],
-  ["Daily funnel", foundationVersionManifest.daily_funnel_policy_version],
-  ["Cost planning", foundationVersionManifest.cost_planning_policy_version],
-  ["Player impact", foundationVersionManifest.player_impact_policy_version],
-  ["Expected XI", foundationVersionManifest.expected_xi_policy_version],
-  ["Delta XI", foundationVersionManifest.delta_xi_adjustment_version],
-  ["Context schema", foundationVersionManifest.context_schema_version],
-  ["Context policy", foundationVersionManifest.context_policy_version],
-  ["Context adjustment", foundationVersionManifest.context_adjustment_policy_version],
   ["Prospective protocol", foundationVersionManifest.prospective_protocol_version],
   ["Stage scheduler", foundationVersionManifest.stage_scheduler_policy_version],
   ["Evaluation schema", foundationVersionManifest.prospective_evaluation_schema_version],
-  ["Outcome join", foundationVersionManifest.outcome_join_policy_version],
-  ["Shadow comparison", foundationVersionManifest.shadow_comparison_policy_version],
 ] as const;
+
+function Row({ label, children }: { label: string; children: ReactNode }) {
+  return <div className="definition-row"><dt>{label}</dt><dd>{children}</dd></div>;
+}
 
 export default async function SystemPage() {
   const system = await getSystemStatus();
   const storageMb = system.storage.bytes / 1_000_000;
-  return <><PageHeader eyebrow="Operational provenance" title="System" description="Compact health and executable version state. Environment values and credentials are never displayed." /><div className="two-column"><Section title="Runtime health"><div className="panel-body"><dl className="definition-list"><div className="definition-row"><dt>Database</dt><dd><Badge value={system.databaseState} /></dd></div><div className="definition-row"><dt>Latest migration</dt><dd className="numeric">{system.latestMigration ?? "Not available"}</dd></div><div className="definition-row"><dt>Production champion</dt><dd><Badge value={system.champion.availability} /></dd></div><div className="definition-row"><dt>Champion reason</dt><dd>{system.champion.reason}</dd></div><div className="definition-row"><dt>Latest canonical fixture</dt><dd>{displayTimestamp(system.latestFixtureAt)}</dd></div><div className="definition-row"><dt>Latest historical evidence</dt><dd>{displayTimestamp(system.latestHistoricalEvidenceAt)}</dd></div><div className="definition-row"><dt>Latest quote evidence</dt><dd>{displayTimestamp(system.latestQuoteAt)}</dd></div><div className="definition-row"><dt>Provider requests / units</dt><dd className="numeric">{system.providerRequestCount} / {system.providerUsageUnits}</dd></div><div className="definition-row"><dt>Application timezone</dt><dd>Europe/London</dd></div><div className="definition-row"><dt>Mode</dt><dd><Badge value="PRODUCTION" /></dd></div></dl></div></Section><Section title="Canonical coverage"><div className="panel-body"><dl className="definition-list"><div className="definition-row"><dt>Competitions / teams</dt><dd className="numeric">{system.coverage.competitions} / {system.coverage.teams}</dd></div><div className="definition-row"><dt>Fixtures total</dt><dd>{system.coverage.fixtures}</dd></div><div className="definition-row"><dt>Upcoming / completed</dt><dd className="numeric">{system.coverage.upcomingFixtures} / {system.coverage.completedFixtures}</dd></div><div className="definition-row"><dt>Feature snapshots / fixtures</dt><dd className="numeric">{system.coverage.featureSnapshots} / {system.coverage.featureFixtures}</dd></div><div className="definition-row"><dt>Shadow predictions</dt><dd>{system.coverage.shadowPredictions}</dd></div><div className="definition-row"><dt>William Hill evidence</dt><dd>{system.coverage.williamHillEvidence}</dd></div><div className="definition-row"><dt>Scheduler runs</dt><dd>{system.coverage.schedulerRuns}</dd></div><div className="definition-row"><dt>Latest acquisition</dt><dd>{displayTimestamp(system.coverage.latestAcquisitionAt)}</dd></div></dl></div></Section><Section title="Prospective shadow"><div className="panel-body"><dl className="definition-list"><div className="definition-row"><dt>Scheduler</dt><dd><Badge value={system.prospective.schedulerStatus} /></dd></div><div className="definition-row"><dt>Last run</dt><dd>{displayTimestamp(system.prospective.lastRunAt)}</dd></div><div className="definition-row"><dt>Next expected run</dt><dd>{displayTimestamp(system.prospective.nextExpectedRun)}</dd></div><div className="definition-row"><dt>Registered shadow artifacts</dt><dd>{system.prospective.shadowArtifactCount}</dd></div><div className="definition-row"><dt>Active shadow artifact</dt><dd className="numeric">{system.prospective.activeShadowArtifactId ?? "None"}</dd></div><div className="definition-row"><dt>Shadow model version</dt><dd className="numeric">{system.prospective.activeShadowArtifactVersion ?? "None"}</dd></div><div className="definition-row"><dt>Observations / valid</dt><dd className="numeric">{system.prospective.observations} / {system.prospective.validObservations}</dd></div><div className="definition-row"><dt>Evaluated fixtures</dt><dd>{system.prospective.evaluated}</dd></div><div className="definition-row"><dt>Latest evaluation</dt><dd>{displayTimestamp(system.prospective.latestEvaluatedAt)}</dd></div></dl><p className="muted-copy">Shadow artifacts are raw, uncalibrated challengers and cannot become a production champion implicitly. Hobby Cron is daily and hourly-imprecise. Timely PRE_XI, CONFIRMED_XI and FINAL capture uses the controlled Python CLI.</p></div></Section><Section title="M10 Player / XI"><div className="panel-body"><dl className="definition-list"><div className="definition-row"><dt>Player impact snapshots</dt><dd>{system.m10.playerImpactSnapshots}</dd></div><div className="definition-row"><dt>Expected XI snapshots</dt><dd>{system.m10.expectedXiSnapshots}</dd></div><div className="definition-row"><dt>Confirmed XI snapshots</dt><dd>{system.m10.confirmedXiSnapshots}</dd></div><div className="definition-row"><dt>Latest XI evidence</dt><dd>{displayTimestamp(system.m10.latestXiEvidenceAt)}</dd></div></dl></div></Section><Section title="M11 Objective context"><div className="panel-body"><dl className="definition-list"><div className="definition-row"><dt>Context schema</dt><dd className="numeric">{system.m11.contextSchemaVersion}</dd></div><div className="definition-row"><dt>Context snapshots</dt><dd>{system.m11.contextSnapshots}</dd></div><div className="definition-row"><dt>Manager observations</dt><dd>{system.m11.managerRegimeObservations}</dd></div><div className="definition-row"><dt>Weather observations</dt><dd>{system.m11.weatherObservations}</dd></div><div className="definition-row"><dt>Latest context evidence</dt><dd>{displayTimestamp(system.m11.latestContextEvidenceAt)}</dd></div></dl></div></Section><Section title="Hosted storage"><div className="panel-body"><dl className="definition-list"><div className="definition-row"><dt>Current database size</dt><dd className="numeric">{storageMb.toFixed(2)} MB</dd></div><div className="definition-row"><dt>Free storage budget</dt><dd className="numeric">500 MB</dd></div><div className="definition-row"><dt>Budget used</dt><dd className="numeric">{system.storage.usedPercent.toFixed(3)}%</dd></div><div className="definition-row"><dt>Measured</dt><dd>{displayTimestamp(system.storage.measuredAt)}</dd></div><div className="definition-row"><dt>Largest tables</dt><dd>{system.storage.largestTables.length ? system.storage.largestTables.map((table) => `${table.table} ${(table.bytes / 1_000_000).toFixed(2)} MB`).join(" · ") : "Not available"}</dd></div></dl></div></Section><Section title="Version manifest"><div className="panel-body versions">{versions.map(([label, value]) => <dl className="definition-list" key={label}><div className="definition-row"><dt>{label}</dt><dd className="numeric">{value}</dd></div></dl>)}</div></Section></div></>;
+  return <>
+    <PageHeader eyebrow="Operational provenance" title="System" description="Compact health and executable version state. Environment values and credentials are never displayed." />
+    <div className="two-column">
+      <Section title="Runtime health"><div className="panel-body"><dl className="definition-list">
+        <Row label="Database"><Badge value={system.databaseState} /></Row>
+        <Row label="Latest migration"><span className="numeric">{system.latestMigration ?? "Not available"}</span></Row>
+        <Row label="Production champion"><Badge value={system.champion.availability} /></Row>
+        <Row label="Champion reason">{system.champion.reason}</Row>
+        <Row label="Latest historical evidence">{displayTimestamp(system.latestHistoricalEvidenceAt)}</Row>
+        <Row label="Provider requests / units"><span className="numeric">{system.providerRequestCount} / {system.providerUsageUnits}</span></Row>
+      </dl></div></Section>
+      <Section title="Canonical coverage"><div className="panel-body"><dl className="definition-list">
+        <Row label="Competitions / teams"><span className="numeric">{system.coverage.competitions} / {system.coverage.teams}</span></Row>
+        <Row label="Fixtures upcoming / completed"><span className="numeric">{system.coverage.upcomingFixtures} / {system.coverage.completedFixtures}</span></Row>
+        <Row label="Feature snapshots / fixtures"><span className="numeric">{system.coverage.featureSnapshots} / {system.coverage.featureFixtures}</span></Row>
+        <Row label="Shadow predictions">{system.coverage.shadowPredictions}</Row>
+        <Row label="William Hill evidence">{system.coverage.williamHillEvidence}</Row>
+      </dl></div></Section>
+      <Section title="Research readiness"><div className="panel-body"><dl className="definition-list">
+        <Row label="Historical samples / eligible"><span className="numeric">{system.research.samples} / {system.research.eligibleSamples}</span></Row>
+        <Row label="Excluded">{system.research.excludedSamples}</Row>
+        <Row label="Next threshold"><span className="numeric">{system.research.gapRemaining} to {system.research.requiredThreshold}</span></Row>
+        <Row label="Temporal policy"><span className="numeric">{system.research.temporalPolicyVersion}</span></Row>
+        <Row label="Readiness"><Badge value={system.research.state} /></Row>
+        <Row label="Exclusions">{system.research.exclusions.length ? system.research.exclusions.map((item) => `${item.reason}: ${item.count}`).join(" · ") : "None"}</Row>
+      </dl></div></Section>
+      <Section title="Prospective shadow"><div className="panel-body"><dl className="definition-list">
+        <Row label="Scheduler"><Badge value={system.prospective.schedulerStatus} /></Row>
+        <Row label="Last run">{displayTimestamp(system.prospective.lastRunAt)}</Row>
+        <Row label="Registered artifacts">{system.prospective.shadowArtifactCount}</Row>
+        <Row label="Observations / valid"><span className="numeric">{system.prospective.observations} / {system.prospective.validObservations}</span></Row>
+        <Row label="Evaluated fixtures">{system.prospective.evaluated}</Row>
+      </dl><p className="muted-copy">Shadow artifacts remain uncalibrated challengers and cannot become a production champion implicitly.</p></div></Section>
+      <Section title="Hosted storage"><div className="panel-body"><dl className="definition-list">
+        <Row label="Current database size"><span className="numeric">{storageMb.toFixed(2)} MB</span></Row>
+        <Row label="Budget used"><span className="numeric">{system.storage.usedPercent.toFixed(3)}%</span></Row>
+        <Row label="Largest tables">{system.storage.largestTables.length ? system.storage.largestTables.map((table) => `${table.table} ${(table.bytes / 1_000_000).toFixed(2)} MB`).join(" · ") : "Not available"}</Row>
+      </dl></div></Section>
+      <Section title="Version manifest"><div className="panel-body versions">{versions.map(([label, value]) => <dl className="definition-list" key={label}><Row label={label}><span className="numeric">{value}</span></Row></dl>)}</div></Section>
+    </div>
+  </>;
 }

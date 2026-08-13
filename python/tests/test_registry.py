@@ -277,7 +277,7 @@ def test_artifact_inference_requires_exact_feature_and_data_compatibility() -> N
     with pytest.raises(CompatibilityError, match="feature schema"):
         infer_with_artifact(
             artifact,
-            feature_snapshot(feature_version="features-v1.1.0"),
+            feature_snapshot(feature_version="features-v1.2.0"),
             competition_id=COMPETITION_ID,
             home_team_id=HOME_TEAM_ID,
             away_team_id=AWAY_TEAM_ID,

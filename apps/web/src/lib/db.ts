@@ -1069,7 +1069,7 @@ export const getChampionStatus = cache(async function getChampionStatus(): Promi
 });
 
 export const getSystemStatus = cache(async function getSystemStatus(): Promise<SystemStatus> {
-  const [migration, fixture, historical, quote, providerUsage, coverage, scheduler, storage, largestTables, champion, m10, m11, prospective, shadowRegistry] = await Promise.all([
+  const [migration, fixture, historical, quote, providerUsage, coverage, research, scheduler, storage, largestTables, champion, m10, m11, prospective, shadowRegistry] = await Promise.all([
     query<{ version: string }>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"),
     query<{ latest: Date | null }>("SELECT max(updated_at) AS latest FROM fixtures"),
     query<{ latest: Date | null }>(
@@ -1101,6 +1101,38 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
          (SELECT count(*)::text FROM william_hill_evidence_observations) AS wh_evidence,
          (SELECT count(*)::text FROM prospective_scheduler_runs) AS scheduler_runs,
          (SELECT max(completed_at) FROM provider_requests) AS latest_acquisition_at`,
+    ),
+    query<{ samples: string; eligible: string; excluded: string; exclusion_counts: Record<string, number> }>(
+      `WITH targets AS (
+         SELECT fixture.id, fixture.kickoff_at
+         FROM fixtures fixture
+         JOIN competition_seasons season ON season.id = fixture.competition_season_id
+         JOIN competitions competition ON competition.id = season.competition_id
+         JOIN fixture_current_results result ON result.fixture_id = fixture.id AND result.result_finality = 'FINAL'
+         WHERE fixture.fixture_status = 'COMPLETED' AND competition.is_official
+       ), snapshots AS (
+         SELECT target.id, feature.feature_payload
+         FROM targets target LEFT JOIN LATERAL (
+           SELECT * FROM feature_snapshots feature WHERE feature.fixture_id = target.id
+             AND feature.prediction_timestamp = target.kickoff_at - INTERVAL '1 minute'
+             AND feature.prediction_stage = 'EARLY' ORDER BY feature.created_at DESC LIMIT 1
+         ) feature ON TRUE
+       ), classified AS (
+         SELECT CASE
+           WHEN feature_payload IS NULL THEN 'FEATURE_SNAPSHOT_UNAVAILABLE'
+           WHEN feature_payload->'competition'->'competition.goal_rate_home'->>'value' IS NULL
+             OR feature_payload->'competition'->'competition.goal_rate_away'->>'value' IS NULL
+             OR feature_payload->'competition'->'competition.home_advantage_log'->>'value' IS NULL THEN 'COMPETITION_PRIOR_UNAVAILABLE'
+           WHEN feature_payload->'home'->'team.attack_state'->>'value' IS NULL
+             OR feature_payload->'home'->'team.defence_state'->>'value' IS NULL
+             OR feature_payload->'away'->'team.attack_state'->>'value' IS NULL
+             OR feature_payload->'away'->'team.defence_state'->>'value' IS NULL THEN 'TEAM_HISTORY_UNAVAILABLE'
+           ELSE 'ELIGIBLE' END AS reason FROM snapshots
+       ), grouped AS (SELECT reason, count(*)::int AS count FROM classified GROUP BY reason)
+       SELECT (SELECT count(*)::text FROM classified) AS samples,
+              (SELECT count(*) FILTER (WHERE reason = 'ELIGIBLE')::text FROM classified) AS eligible,
+              (SELECT count(*) FILTER (WHERE reason <> 'ELIGIBLE')::text FROM classified) AS excluded,
+              COALESCE((SELECT jsonb_object_agg(reason, count) FILTER (WHERE reason <> 'ELIGIBLE') FROM grouped), '{}'::jsonb) AS exclusion_counts`,
     ),
     query<{ last_run_at: Date | null; next_expected_run: Date | null }>(
       `SELECT max(started_at) AS last_run_at,
@@ -1163,7 +1195,7 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
        FROM model_artifacts`,
     ),
   ]);
-  const databaseState = [migration, fixture, historical, quote, providerUsage, coverage, scheduler, storage, largestTables, champion, m10, m11, prospective, shadowRegistry].find(
+  const databaseState = [migration, fixture, historical, quote, providerUsage, coverage, research, scheduler, storage, largestTables, champion, m10, m11, prospective, shadowRegistry].find(
     (item) => item.databaseState !== "CONNECTED",
   )?.databaseState ?? "CONNECTED";
   const storageBytes = Number(storage.data[0]?.bytes ?? 0);
@@ -1190,6 +1222,17 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
       schedulerRuns: Number(coverage.data[0]?.scheduler_runs ?? 0),
       latestAcquisitionAt: coverage.data[0]?.latest_acquisition_at ? iso(coverage.data[0].latest_acquisition_at) : null,
     },
+    research: (() => {
+      const row = research.data[0];
+      const eligibleSamples = Number(row?.eligible ?? 0);
+      return {
+        samples: Number(row?.samples ?? 0), eligibleSamples, excludedSamples: Number(row?.excluded ?? 0),
+        requiredThreshold: 120, gapRemaining: Math.max(0, 120 - eligibleSamples),
+        temporalPolicyVersion: "historical-availability-v1.0.0",
+        state: eligibleSamples >= 120 ? "READY_FOR_MODEL_RESEARCH_RERUN" : "INSUFFICIENT_REAL_HISTORY_FOR_MODEL_SELECTION",
+        exclusions: Object.entries(row?.exclusion_counts ?? {}).map(([reason, count]) => ({ reason, count: Number(count) })).sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason)),
+      };
+    })(),
     storage: {
       bytes: storageBytes,
       budgetBytes: 500_000_000,

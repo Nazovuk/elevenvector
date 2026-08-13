@@ -21,9 +21,10 @@ from uuid import UUID
 import psycopg
 from psycopg.rows import dict_row
 
-FEATURE_SCHEMA_VERSION = "features-v1.0.0"
-DATA_CONTRACT_VERSION = "data-v1.0.0"
+FEATURE_SCHEMA_VERSION = "features-v1.1.0"
+DATA_CONTRACT_VERSION = "data-v1.1.0-historical-availability"
 FEATURE_CONFIGURATION_VERSION = "feature-config-v1.0.0"
+HISTORICAL_AVAILABILITY_POLICY_VERSION = "historical-availability-v1.0.0"
 
 
 class PredictionStage(StrEnum):
@@ -221,6 +222,8 @@ class FixtureEvidence:
     home_score: int
     away_score: int
     observed_at: datetime
+    model_available_at: datetime
+    availability_basis: str
 
 
 def _aware(value: datetime) -> datetime:
@@ -293,11 +296,17 @@ class CutoffSafeEvidenceStore:
                 WITH cutoff_results AS (
                     SELECT result.*
                     FROM fixture_results AS result
-                    WHERE result.result_finality = 'FINAL' AND result.observed_at <= %s
+                    LEFT JOIN historical_evidence_availability AS availability
+                      ON availability.source_domain = 'RESULT' AND availability.source_record_id = result.id
+                    WHERE result.result_finality = 'FINAL'
+                      AND COALESCE(availability.model_available_at, result.observed_at) <= %s
                       AND NOT EXISTS (
                           SELECT 1 FROM fixture_results AS replacement
+                          LEFT JOIN historical_evidence_availability AS replacement_availability
+                            ON replacement_availability.source_domain = 'RESULT'
+                           AND replacement_availability.source_record_id = replacement.id
                           WHERE replacement.supersedes_result_id = result.id
-                            AND replacement.observed_at <= %s
+                            AND COALESCE(replacement_availability.model_available_at, replacement.observed_at) <= %s
                       )
                 ), resolved_fixtures AS (
                     SELECT fixture_id
@@ -308,12 +317,16 @@ class CutoffSafeEvidenceStore:
                 SELECT fixture.id AS fixture_id, fixture.kickoff_at, competition.id AS competition_id,
                        fixture.competition_season_id, competition.competition_type, fixture.stage_label,
                        fixture.home_team_id, fixture.away_team_id, result.home_score, result.away_score,
-                       result.observed_at
+                       result.observed_at,
+                       COALESCE(availability.model_available_at, result.observed_at) AS model_available_at,
+                       COALESCE(availability.availability_basis, 'OBSERVED_AT_FALLBACK') AS availability_basis
                 FROM fixtures AS fixture
                 JOIN competition_seasons AS season ON season.id = fixture.competition_season_id
                 JOIN competitions AS competition ON competition.id = season.competition_id
                 JOIN resolved_fixtures AS resolved ON resolved.fixture_id = fixture.id
                 JOIN cutoff_results AS result ON result.fixture_id = fixture.id
+                LEFT JOIN historical_evidence_availability AS availability
+                  ON availability.source_domain = 'RESULT' AND availability.source_record_id = result.id
                 WHERE fixture.fixture_status = 'COMPLETED' AND competition.is_official
                   AND fixture.kickoff_at < %s
                 ORDER BY fixture.kickoff_at ASC, fixture.id ASC
@@ -334,6 +347,8 @@ class CutoffSafeEvidenceStore:
                 home_score=row["home_score"],
                 away_score=row["away_score"],
                 observed_at=row["observed_at"],
+                model_available_at=row["model_available_at"],
+                availability_basis=row["availability_basis"],
             )
             for row in rows
         )
@@ -348,12 +363,19 @@ class CutoffSafeEvidenceStore:
         with self.connection.cursor(row_factory=dict_row) as cursor:
             cursor.execute(
                 """
-                SELECT fixture_id, team_id, canonical_stat_key, numeric_value, methodology_version,
-                       observed_at, id
-                FROM team_match_statistics
-                WHERE fixture_id = ANY(%s) AND observed_at <= %s
+                SELECT statistic.fixture_id, statistic.team_id, statistic.canonical_stat_key,
+                       statistic.numeric_value, statistic.methodology_version,
+                       statistic.observed_at, statistic.id
+                FROM team_match_statistics AS statistic
+                LEFT JOIN historical_evidence_availability AS availability
+                  ON availability.source_domain = 'TEAM_STATS'
+                 AND availability.source_record_id = statistic.id
+                WHERE statistic.fixture_id = ANY(%s)
+                  AND COALESCE(availability.model_available_at, statistic.observed_at) <= %s
                   AND canonical_stat_key IS NOT NULL AND numeric_value IS NOT NULL
-                ORDER BY fixture_id, team_id, canonical_stat_key, observed_at DESC, id DESC
+                ORDER BY statistic.fixture_id, statistic.team_id, statistic.canonical_stat_key,
+                         COALESCE(availability.model_available_at, statistic.observed_at) DESC,
+                         statistic.id DESC
                 """,
                 (list(fixture_ids), cutoff),
             )
@@ -464,6 +486,13 @@ class FeatureEngine:
             "history_fixture_count": len(history),
             "latest_result_observed_at": max(
                 (match.observed_at.isoformat() for match in history), default=None
+            ),
+            "latest_result_model_available_at": max(
+                (match.model_available_at.isoformat() for match in history), default=None
+            ),
+            "historical_availability_policy_version": HISTORICAL_AVAILABILITY_POLICY_VERSION,
+            "historical_availability_bases": sorted(
+                {match.availability_basis for match in history}
             ),
             "latest_statistics_observed_at": cutoff.isoformat() if stats else None,
             "sources": [

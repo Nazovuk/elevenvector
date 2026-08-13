@@ -11,7 +11,7 @@ import hashlib
 import json
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 from uuid import UUID
@@ -20,6 +20,8 @@ import psycopg
 
 HIGHLIGHTLY_NORMALIZER_VERSION = "highlightly-normalizer-v1.0.0"
 PLAYER_MAPPING_VERSION = "provider-player-mapping-v1.0.0"
+HISTORICAL_AVAILABILITY_POLICY_VERSION = "historical-availability-v1.0.0"
+HISTORICAL_SETTLEMENT_DELAY = timedelta(hours=8)
 
 
 class FixtureState(StrEnum):
@@ -690,12 +692,13 @@ class HistoricalIngestionService:
             """,
             (fixture_id, provider),
         ).fetchone()
-        self.connection.execute(
+        row = self.connection.execute(
             """
             INSERT INTO fixture_results (
                 fixture_id, home_score, away_score, result_finality, provider, provider_fixture_id,
                 provider_observed_at, observed_at, normalizer_version, content_hash, supersedes_result_id
             ) VALUES (%s, %s, %s, 'FINAL', %s, %s, %s, %s, %s, %s, %s)
+            RETURNING id
             """,
             (
                 fixture_id,
@@ -708,6 +711,72 @@ class HistoricalIngestionService:
                 HIGHLIGHTLY_NORMALIZER_VERSION,
                 content_hash,
                 predecessor[0] if predecessor else None,
+            ),
+        ).fetchone()
+        self._persist_historical_availability(
+            source_domain="RESULT",
+            source_record_id=row[0],
+            fixture_id=fixture_id,
+            ingested_at=observed_at,
+            source_observed_at=result.provider_observed_at,
+            correction=predecessor is not None,
+        )
+
+    def _persist_historical_availability(
+        self,
+        *,
+        source_domain: str,
+        source_record_id: UUID,
+        fixture_id: UUID,
+        ingested_at: datetime,
+        source_observed_at: datetime | None,
+        correction: bool,
+    ) -> None:
+        kickoff = self.connection.execute(
+            "SELECT kickoff_at FROM fixtures WHERE id = %s", (fixture_id,)
+        ).fetchone()[0]
+        settlement_at = kickoff + HISTORICAL_SETTLEMENT_DELAY
+        if correction:
+            effective_at = source_observed_at or ingested_at
+            basis = (
+                "SOURCE_OBSERVED_CORRECTION"
+                if source_observed_at
+                else "INGESTED_CORRECTION_FALLBACK"
+            )
+            detail = {
+                "source_fixture_id": str(fixture_id),
+                "derivation": "correction_source_or_ingestion_time",
+                "exact": source_observed_at is not None,
+            }
+        else:
+            effective_at = settlement_at
+            basis = "DERIVED_COMPLETED_FIXTURE_SETTLEMENT"
+            detail = {
+                "source_fixture_id": str(fixture_id),
+                "derivation": "completed_fixture_settlement_plus_8h",
+                "exact": False,
+            }
+        model_available_at = max(effective_at, source_observed_at or effective_at)
+        self.connection.execute(
+            """
+            INSERT INTO historical_evidence_availability (
+                source_domain, source_record_id, fixture_id, ingested_at, source_observed_at,
+                event_effective_at, model_available_at, availability_basis, temporal_policy_version,
+                derivation_detail
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb)
+            ON CONFLICT (source_domain, source_record_id) DO NOTHING
+            """,
+            (
+                source_domain,
+                source_record_id,
+                fixture_id,
+                ingested_at,
+                source_observed_at,
+                effective_at,
+                model_available_at,
+                basis,
+                HISTORICAL_AVAILABILITY_POLICY_VERSION,
+                json.dumps(detail, sort_keys=True),
             ),
         )
 
@@ -732,13 +801,14 @@ class HistoricalIngestionService:
                     "raw": stat.raw_display_value,
                 }
             )
-            self.connection.execute(
+            row = self.connection.execute(
                 """
                 INSERT INTO team_match_statistics (
                     fixture_id, team_id, canonical_stat_key, provider_stat_name, numeric_value, raw_display_value,
                     provider, provider_fixture_id, observed_at, methodology_version, content_hash
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (fixture_id, team_id, provider, provider_stat_name, content_hash) DO NOTHING
+                RETURNING id
                 """,
                 (
                     fixture_id,
@@ -753,7 +823,16 @@ class HistoricalIngestionService:
                     HIGHLIGHTLY_NORMALIZER_VERSION,
                     content_hash,
                 ),
-            )
+            ).fetchone()
+            if row is not None:
+                self._persist_historical_availability(
+                    source_domain="TEAM_STATS",
+                    source_record_id=row[0],
+                    fixture_id=fixture_id,
+                    ingested_at=observed_at,
+                    source_observed_at=None,
+                    correction=False,
+                )
 
     def _resolve_player(self, provider: str, provider_player_id: str, name: str) -> UUID | None:
         row = self.connection.execute(
@@ -873,7 +952,7 @@ class HistoricalIngestionService:
                     "metrics": player.metrics,
                 }
             )
-            self.connection.execute(
+            row = self.connection.execute(
                 """
                 INSERT INTO player_match_statistics (
                     fixture_id, team_id, player_id, provider_player_id, minutes_played, position, is_starter,
@@ -881,6 +960,7 @@ class HistoricalIngestionService:
                     methodology_version, content_hash
                 ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, %s, %s)
                 ON CONFLICT (fixture_id, team_id, provider, provider_player_id, content_hash) DO NOTHING
+                RETURNING id
                 """,
                 (
                     fixture_id,
@@ -899,7 +979,16 @@ class HistoricalIngestionService:
                     HIGHLIGHTLY_NORMALIZER_VERSION,
                     content_hash,
                 ),
-            )
+            ).fetchone()
+            if row is not None:
+                self._persist_historical_availability(
+                    source_domain="PLAYER_BOX",
+                    source_record_id=row[0],
+                    fixture_id=fixture_id,
+                    ingested_at=observed_at,
+                    source_observed_at=None,
+                    correction=False,
+                )
 
     def _write_state(
         self,

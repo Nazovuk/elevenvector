@@ -53,6 +53,22 @@ SHADOW_BASELINE_HALF_LIFE_DAYS = 180.0
 SHADOW_BASELINE_L2_PENALTY = 1.0
 
 
+def research_exclusion_reason(reason: str) -> str:
+    """Map raw M4/M5 gates to stable, audit-friendly M13.3 categories."""
+    lowered = reason.casefold()
+    if "competition.goal_rate" in lowered or "competition.home_advantage" in lowered:
+        return "COMPETITION_PRIOR_UNAVAILABLE"
+    if any(key in lowered for key in ("team.elo_state", "team.attack_state", "team.defence_state")):
+        return "TEAM_HISTORY_UNAVAILABLE"
+    if "observed" in lowered or "available" in lowered:
+        return "EVIDENCE_UNAVAILABLE_AT_CUTOFF"
+    if "identity" in lowered:
+        return "IDENTITY_ISSUE"
+    if "sample" in lowered:
+        return "MINIMUM_SAMPLE_FAILURE"
+    return "OTHER"
+
+
 class ResearchStatus(StrEnum):
     OK = "OK"
     INSUFFICIENT_FEATURES = "INSUFFICIENT_FEATURES"
@@ -458,9 +474,16 @@ class ResearchDatasetBuilder:
                        created_at
                 FROM feature_snapshots
                 WHERE fixture_id = %s AND prediction_timestamp = %s AND prediction_stage = %s
+                  AND feature_schema_version = %s AND data_contract_version = %s
                 ORDER BY created_at DESC LIMIT 1
                 """,
-                (fixture_id, prediction_cutoff, self.cutoff_policy.prediction_stage.value),
+                (
+                    fixture_id,
+                    prediction_cutoff,
+                    self.cutoff_policy.prediction_stage.value,
+                    FEATURE_SCHEMA_VERSION,
+                    DATA_CONTRACT_VERSION,
+                ),
             )
             row = cursor.fetchone()
         if row is None:
@@ -534,6 +557,73 @@ class ResearchDatasetBuilder:
             status=status,
             reason=bridge.eligibility.reason,
         )
+
+    @staticmethod
+    def eligibility_audit(samples: Sequence[ResearchSample]) -> dict[str, Any]:
+        exclusions: dict[str, int] = {
+            "COMPETITION_PRIOR_UNAVAILABLE": 0,
+            "TEAM_HISTORY_UNAVAILABLE": 0,
+            "EVIDENCE_UNAVAILABLE_AT_CUTOFF": 0,
+            "FEATURE_SNAPSHOT_UNAVAILABLE": 0,
+            "DATA_CLASS_INCOMPATIBLE": 0,
+            "MINIMUM_SAMPLE_FAILURE": 0,
+            "TARGET_LEAKAGE_GUARD": 0,
+            "TIMESTAMP_AMBIGUITY": 0,
+            "IDENTITY_ISSUE": 0,
+            "OTHER": 0,
+        }
+        raw_reasons: dict[str, int] = defaultdict(int)
+        for sample in samples:
+            if sample.eligible:
+                continue
+            exclusions[research_exclusion_reason(sample.reason)] += 1
+            raw_reasons[sample.reason] += 1
+        return {
+            "research_samples": len(samples),
+            "eligible_samples": sum(sample.eligible for sample in samples),
+            "excluded_samples": sum(not sample.eligible for sample in samples),
+            "exclusion_counts": exclusions,
+            "exact_reasons": dict(sorted(raw_reasons.items())),
+        }
+
+    def temporal_traces(
+        self, samples: Sequence[ResearchSample], *, limit: int = 10
+    ) -> list[dict[str, Any]]:
+        traces: list[dict[str, Any]] = []
+        for sample in samples[:limit]:
+            history = self.feature_engine.evidence.completed_matches(sample.prediction_cutoff)
+            relevant = [
+                match
+                for match in history
+                if match.kickoff_at < sample.kickoff
+                and {match.home_team_id, match.away_team_id}
+                & {sample.home_team_id, sample.away_team_id}
+            ]
+            prior = max(
+                relevant,
+                key=lambda match: (match.kickoff_at, str(match.fixture_id)),
+                default=None,
+            )
+            traces.append(
+                {
+                    "fixture_id": str(sample.fixture_id),
+                    "kickoff": sample.kickoff.isoformat(),
+                    "prediction_cutoff": sample.prediction_cutoff.isoformat(),
+                    "eligible": sample.eligible,
+                    "exclusion_reason": (
+                        None if sample.eligible else research_exclusion_reason(sample.reason)
+                    ),
+                    "exact_reason": sample.reason,
+                    "prior_fixture_id": str(prior.fixture_id) if prior else None,
+                    "prior_fixture_kickoff": prior.kickoff_at.isoformat() if prior else None,
+                    "prior_ingested_at": prior.observed_at.isoformat() if prior else None,
+                    "prior_model_available_at": (
+                        prior.model_available_at.isoformat() if prior else None
+                    ),
+                    "prior_availability_basis": prior.availability_basis if prior else None,
+                }
+            )
+        return traces
 
 
 def build_walk_forward_plan(
@@ -1663,6 +1753,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             from_date=_parse_datetime(args.from_date),
             to_date=_parse_datetime(args.to_date),
         )
+        audit = ResearchDatasetBuilder.eligibility_audit(samples)
+        traces = ResearchDatasetBuilder(
+            connection, persist_feature_snapshots=False
+        ).temporal_traces(samples)
         connection.commit()
     plan = build_walk_forward_plan(samples, configuration)
     candidates = (
@@ -1685,6 +1779,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     ],
                     "estimated_external_cost_gbp": 0.0,
                     "provider_calls": 0,
+                    "eligibility_audit": audit,
+                    "temporal_traces": traces,
                 },
                 indent=2,
                 sort_keys=True,
