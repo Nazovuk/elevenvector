@@ -130,6 +130,31 @@ export interface XiTeamView {
   players: XiPlayerView[];
 }
 
+export interface ContextView {
+  id: string;
+  predictionTimestamp: string;
+  stage: string;
+  schemaVersion: string;
+  policyVersion: string;
+  competitionState: string;
+  legNumber: number | null;
+  aggregateState: string;
+  aggregateHomeGoals: number | null;
+  aggregateAwayGoals: number | null;
+  aggregateHomeDifference: number | null;
+  aggregateAwayDifference: number | null;
+  awayGoalsRule: boolean | null;
+  qualificationState: string;
+  neutralVenueState: string;
+  rest: Record<string, unknown>;
+  adjacentPressure: { home?: Record<string, unknown>; away?: Record<string, unknown> };
+  homeManager: Record<string, unknown>;
+  awayManager: Record<string, unknown>;
+  weather: Record<string, unknown>;
+  quality: Record<string, unknown>;
+  missingness: Record<string, unknown>;
+}
+
 export interface FixtureDetail {
   fixture: DailyFixture & {
     homeTeamId: string;
@@ -145,6 +170,7 @@ export interface FixtureDetail {
   homeNext: HistoryFixture[];
   awayNext: HistoryFixture[];
   xi: { home: XiTeamView | null; away: XiTeamView | null };
+  context: ContextView | null;
 }
 
 export interface CostSummary {
@@ -184,5 +210,12 @@ export interface SystemStatus {
     expectedXiSnapshots: number;
     confirmedXiSnapshots: number;
     latestXiEvidenceAt: string | null;
+  };
+  m11: {
+    contextSchemaVersion: string;
+    contextSnapshots: number;
+    managerRegimeObservations: number;
+    weatherObservations: number;
+    latestContextEvidenceAt: string | null;
   };
 }

@@ -113,6 +113,18 @@ FEATURE_ALLOWLIST = frozenset(
         "xi.continuity",
         "xi.expected_minutes_retained",
         "xi.lineup_entropy",
+        "context.competition_state",
+        "context.aggregate_goal_diff",
+        "context.second_leg",
+        "context.rest_state",
+        "context.adjacent_fixture_pressure",
+        "manager_regime.state",
+        "manager_regime.tenure_days",
+        "weather.state",
+        "weather.temperature_c",
+        "weather.precip_mm_or_rate",
+        "weather.wind_kph",
+        "weather.severe_flag",
     }
 )
 

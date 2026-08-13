@@ -4,6 +4,7 @@
   "data_contract_version": "data-v1.0.0",
   "feature_schema_version": "features-v1.0.0",
   "m10_feature_schema_version": "features-v1.1.0-m10",
+  "m11_feature_schema_version": "features-v1.2.0-m11",
   "model_version": "goal-model-v1.0.0",
   "model_artifact_version": "UNASSIGNED",
   "calibration_version": "UNASSIGNED",
@@ -43,6 +44,11 @@
   "expected_xi_policy_version": "expected-xi-v1.0.0-reduced",
   "rotation_schema_version": "rotation-features-v1.0.0",
   "delta_xi_adjustment_version": "delta-xi-adjustment-v1.0.0-provisional",
+  "context_schema_version": "context-snapshot-v1.0.0",
+  "context_policy_version": "context-policy-v1.0.0-reduced",
+  "context_adjustment_policy_version": "context-adjustment-v1.0.0-reduced",
+  "manager_regime_schema_version": "manager-regime-v1.0.0",
+  "weather_schema_version": "weather-v1.0.0-interface",
   "provider_mapping_version": "provider-mapping-v1.0.0",
   "ai_extraction_schema_version": "UNASSIGNED"
 }

@@ -4,6 +4,7 @@ import { Pool, type PoolClient, type QueryResultRow } from "pg";
 
 import type {
   ChampionStatus,
+  ContextView,
   CostSummary,
   DailyFixture,
   DataEnvelope,
@@ -24,11 +25,21 @@ declare global {
 
 const databaseUrl = process.env.DATABASE_URL?.trim();
 
+function strictTlsDatabaseUrl(value: string): string {
+  const parsed = new URL(value);
+  const localHosts = new Set(["localhost", "127.0.0.1", "::1"]);
+  const legacyMode = parsed.searchParams.get("sslmode");
+  if (!localHosts.has(parsed.hostname) && ["prefer", "require", "verify-ca"].includes(legacyMode ?? "")) {
+    parsed.searchParams.set("sslmode", "verify-full");
+  }
+  return parsed.toString();
+}
+
 function getPool(): Pool | null {
   if (!databaseUrl) return null;
   if (!globalThis.elevenVectorPool) {
     globalThis.elevenVectorPool = new Pool({
-      connectionString: databaseUrl,
+      connectionString: strictTlsDatabaseUrl(databaseUrl),
       max: 3,
       idleTimeoutMillis: 10_000,
       connectionTimeoutMillis: 4_000,
@@ -456,6 +467,73 @@ async function getLatestXi(fixtureId: string) {
   return { ...result, data: result.data.map(mapXi) };
 }
 
+interface ContextRow extends QueryResultRow {
+  id: string;
+  prediction_timestamp: Date;
+  prediction_stage: string;
+  context_schema_version: string;
+  context_policy_version: string;
+  competition_state: string;
+  leg_number: number | null;
+  aggregate_state: string;
+  aggregate_home_goals: number | null;
+  aggregate_away_goals: number | null;
+  aggregate_home_difference: number | null;
+  aggregate_away_difference: number | null;
+  away_goals_rule: boolean | null;
+  qualification_state: string;
+  neutral_venue_state: string;
+  rest_context: Record<string, unknown>;
+  adjacent_fixture_pressure: { home?: Record<string, unknown>; away?: Record<string, unknown> };
+  home_manager_regime: Record<string, unknown>;
+  away_manager_regime: Record<string, unknown>;
+  weather_state: Record<string, unknown>;
+  context_quality: Record<string, unknown>;
+  missingness_metadata: Record<string, unknown>;
+}
+
+async function getLatestContext(fixtureId: string) {
+  const result = await query<ContextRow>(
+    `SELECT id, prediction_timestamp, prediction_stage, context_schema_version,
+            context_policy_version, competition_state, leg_number, aggregate_state,
+            aggregate_home_goals, aggregate_away_goals, aggregate_home_difference,
+            aggregate_away_difference, away_goals_rule, qualification_state,
+            neutral_venue_state, rest_context, adjacent_fixture_pressure,
+            home_manager_regime, away_manager_regime, weather_state, context_quality,
+            missingness_metadata
+     FROM fixture_context_snapshots
+     WHERE fixture_id = $1::uuid
+     ORDER BY prediction_timestamp DESC, created_at DESC LIMIT 1`,
+    [fixtureId],
+  );
+  const row = result.data[0];
+  const value: ContextView | null = row ? {
+    id: row.id,
+    predictionTimestamp: iso(row.prediction_timestamp),
+    stage: row.prediction_stage,
+    schemaVersion: row.context_schema_version,
+    policyVersion: row.context_policy_version,
+    competitionState: row.competition_state,
+    legNumber: row.leg_number,
+    aggregateState: row.aggregate_state,
+    aggregateHomeGoals: row.aggregate_home_goals,
+    aggregateAwayGoals: row.aggregate_away_goals,
+    aggregateHomeDifference: row.aggregate_home_difference,
+    aggregateAwayDifference: row.aggregate_away_difference,
+    awayGoalsRule: row.away_goals_rule,
+    qualificationState: row.qualification_state,
+    neutralVenueState: row.neutral_venue_state,
+    rest: row.rest_context,
+    adjacentPressure: row.adjacent_fixture_pressure,
+    homeManager: row.home_manager_regime,
+    awayManager: row.away_manager_regime,
+    weather: row.weather_state,
+    quality: row.context_quality,
+    missingness: row.missingness_metadata,
+  } : null;
+  return { ...result, data: value };
+}
+
 async function getHistory(teamId: string, asOf: string, future: boolean) {
   const result = await query<HistoryRow>(
     `SELECT fixture.id, fixture.kickoff_at, competition.canonical_name AS competition,
@@ -491,7 +569,7 @@ export async function getFixtureDetail(id: string): Promise<DataEnvelope<Fixture
   );
   const row = base.data[0];
   if (!row) return { ...base, data: null };
-  const [prediction, markets, intelligence, decisions, homeHistory, awayHistory, homeNext, awayNext, xi] =
+  const [prediction, markets, intelligence, decisions, homeHistory, awayHistory, homeNext, awayNext, xi, context] =
     await Promise.all([
       query<PredictionRow>(
         `SELECT id, prediction_timestamp, prediction_stage, registry_role,
@@ -520,6 +598,7 @@ export async function getFixtureDetail(id: string): Promise<DataEnvelope<Fixture
       getHistory(row.home_team_id, iso(row.kickoff_at), true),
       getHistory(row.away_team_id, iso(row.kickoff_at), true),
       getLatestXi(id),
+      getLatestContext(id),
     ]);
   const predictionRow = prediction.data[0];
   const predictionView: PredictionView | null = predictionRow
@@ -557,6 +636,7 @@ export async function getFixtureDetail(id: string): Promise<DataEnvelope<Fixture
         home: xi.data.find((item) => item.teamId === row.home_team_id) ?? null,
         away: xi.data.find((item) => item.teamId === row.away_team_id) ?? null,
       },
+      context: context.data,
     },
     databaseState: "CONNECTED",
     message: null,
@@ -629,7 +709,7 @@ export async function getChampionStatus(): Promise<DataEnvelope<ChampionStatus>>
 }
 
 export async function getSystemStatus(): Promise<SystemStatus> {
-  const [migration, fixture, historical, quote, storage, largestTables, champion, m10] = await Promise.all([
+  const [migration, fixture, historical, quote, storage, largestTables, champion, m10, m11] = await Promise.all([
     query<{ version: string }>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"),
     query<{ latest: Date | null }>("SELECT max(updated_at) AS latest FROM fixtures"),
     query<{ latest: Date | null }>(
@@ -661,8 +741,24 @@ export async function getSystemStatus(): Promise<SystemStatus> {
          max(evidence_observed_at) AS latest_xi_evidence_at
        FROM expected_xi_snapshots`,
     ),
+    query<{
+      context_count: string;
+      manager_count: string;
+      weather_count: string;
+      latest_context_evidence_at: Date | null;
+    }>(
+      `SELECT
+         (SELECT count(*)::text FROM fixture_context_snapshots) AS context_count,
+         (SELECT count(*)::text FROM manager_regime_observations) AS manager_count,
+         (SELECT count(*)::text FROM fixture_weather_observations) AS weather_count,
+         greatest(
+           (SELECT max(observed_at) FROM fixture_context_observations),
+           (SELECT max(observed_at) FROM manager_regime_observations),
+           (SELECT max(observed_at) FROM fixture_weather_observations)
+         ) AS latest_context_evidence_at`,
+    ),
   ]);
-  const databaseState = [migration, fixture, historical, quote, storage, largestTables, champion, m10].find(
+  const databaseState = [migration, fixture, historical, quote, storage, largestTables, champion, m10, m11].find(
     (item) => item.databaseState !== "CONNECTED",
   )?.databaseState ?? "CONNECTED";
   const storageBytes = Number(storage.data[0]?.bytes ?? 0);
@@ -691,6 +787,15 @@ export async function getSystemStatus(): Promise<SystemStatus> {
       confirmedXiSnapshots: Number(m10.data[0]?.confirmed_xi_count ?? 0),
       latestXiEvidenceAt: m10.data[0]?.latest_xi_evidence_at
         ? iso(m10.data[0].latest_xi_evidence_at)
+        : null,
+    },
+    m11: {
+      contextSchemaVersion: "context-snapshot-v1.0.0",
+      contextSnapshots: Number(m11.data[0]?.context_count ?? 0),
+      managerRegimeObservations: Number(m11.data[0]?.manager_count ?? 0),
+      weatherObservations: Number(m11.data[0]?.weather_count ?? 0),
+      latestContextEvidenceAt: m11.data[0]?.latest_context_evidence_at
+        ? iso(m11.data[0].latest_context_evidence_at)
         : null,
     },
   };

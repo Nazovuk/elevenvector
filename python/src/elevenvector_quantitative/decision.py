@@ -111,6 +111,9 @@ class ReasonCode(StrEnum):
     NEAR_TIE = "NEAR_TIE"
     LINEUP_EVIDENCE_REQUIRED = "LINEUP_EVIDENCE_REQUIRED"
     LINEUP_UNCERTAINTY_HIGH = "LINEUP_UNCERTAINTY_HIGH"
+    CONTEXT_EVIDENCE_REQUIRED = "CONTEXT_EVIDENCE_REQUIRED"
+    CONTEXT_INTEGRITY_FAILURE = "CONTEXT_INTEGRITY_FAILURE"
+    CONTEXT_UNCERTAINTY_HIGH = "CONTEXT_UNCERTAINTY_HIGH"
 
 
 class RobustnessTier(StrEnum):
@@ -512,6 +515,11 @@ class CandidateEvidence:
     lineup_required: bool = False
     xi_evidence_available: bool = True
     lineup_uncertainty: float | None = None
+    context_required: bool = False
+    context_evidence_available: bool = True
+    context_integrity_valid: bool = True
+    context_uncertainty: float | None = None
+    optional_weather_available: bool = False
 
 
 @dataclass(frozen=True)
@@ -569,6 +577,16 @@ def evaluate_candidate(
         state, reasons = DecisionState.PASS_DATA, [ReasonCode.UNSUPPORTED_MODEL_ROUTE]
     elif evidence.blocking_warning:
         state, reasons = DecisionState.PASS_DATA, [ReasonCode.BLOCKING_DATA_WARNING]
+    elif not evidence.context_integrity_valid:
+        state, reasons = DecisionState.PASS_DATA, [ReasonCode.CONTEXT_INTEGRITY_FAILURE]
+    elif evidence.context_required and not evidence.context_evidence_available:
+        state, reasons = DecisionState.WATCH, [ReasonCode.CONTEXT_EVIDENCE_REQUIRED]
+    elif (
+        evidence.context_required
+        and evidence.context_uncertainty is not None
+        and evidence.context_uncertainty > 0.5
+    ):
+        state, reasons = DecisionState.PASS_UNCERTAINTY, [ReasonCode.CONTEXT_UNCERTAINTY_HIGH]
     elif evidence.lineup_required and not evidence.xi_evidence_available:
         state, reasons = DecisionState.WATCH, [ReasonCode.LINEUP_EVIDENCE_REQUIRED]
     elif (

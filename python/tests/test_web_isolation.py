@@ -38,3 +38,20 @@ def test_m10_fixture_render_reads_persisted_xi_and_never_acquires() -> None:
     assert "Player/XI evidence not available" in fixture_source
     assert "acquisition" not in fixture_source.lower()
     assert "fetch(" not in fixture_source
+
+
+def test_m11_fixture_render_reads_persisted_context_and_never_acquires() -> None:
+    db_source = (WEB / "lib" / "db.ts").read_text(encoding="utf-8")
+    fixture_source = (WEB / "app" / "matches" / "[fixtureId]" / "page.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "FROM fixture_context_snapshots" in db_source
+    assert "Context evidence not available" in fixture_source
+    assert "fetch(" not in fixture_source
+    assert "acquisition" not in fixture_source.lower()
+
+
+def test_hosted_postgres_uses_verify_full_without_disabling_tls_verification() -> None:
+    source = (WEB / "lib" / "db.ts").read_text(encoding="utf-8")
+    assert 'parsed.searchParams.set("sslmode", "verify-full")' in source
+    assert "rejectUnauthorized: false" not in source
