@@ -140,7 +140,7 @@ function mapFixture(row: FixtureRow): DailyFixture {
     predictionRole: row.prediction_role,
     whState: row.wh_state ?? "WH_ASSUMED",
     marketFreshness: row.market_freshness,
-    decisionState: row.decision_state ?? "WATCH",
+    decisionState: row.decision_state ?? "NO_DECISION",
     decisionMode: row.decision_mode,
     reasonCodes: stringArray(row.reason_codes),
     feq: numberOrNull(row.feq),

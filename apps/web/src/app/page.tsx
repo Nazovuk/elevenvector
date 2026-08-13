@@ -52,7 +52,7 @@ export default async function TodayPage({ searchParams }: { searchParams: Search
     <FilterBar preserve={{date:selectedDate}} filters={[
       {name:"competition",label:"Competition",value:filters.competition,options:competitions.map((value)=>[value,value])},
       {name:"wh",label:"William Hill",value:filters.wh,options:[["WH_CONFIRMED","Confirmed"],["WH_ASSUMED","Assumed"],["WH_UNAVAILABLE","Unavailable"]]},
-      {name:"decision",label:"Decision",value:filters.decision,options:[["WATCH","Watch"],["CANDIDATE","Candidate"],["ACTIONABLE","Actionable"],["PASS","Pass"]]},
+      {name:"decision",label:"Decision",value:filters.decision,options:[["NO_DECISION","No decision"],["WATCH","Watch"],["CANDIDATE","Candidate"],["ACTIONABLE","Actionable"],["PASS","Pass"]]},
       {name:"prediction",label:"Prediction",value:filters.prediction,options:[["AVAILABLE","Available"],["MISSING","Missing"]]},
       {name:"market",label:"Market",value:filters.market,options:[["AVAILABLE","Available"],["MISSING","Missing"]]},
     ]}/>

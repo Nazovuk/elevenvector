@@ -12,11 +12,13 @@ def read(path: str) -> str:
 
 def test_today_is_real_data_filtered_product_screen() -> None:
     source = read("app/page.tsx")
+    db = read("lib/db.ts")
     assert "getDailyFixtures" in source
     assert all(name in source for name in ("competition", "wh", "decision", "prediction", "market"))
     assert "No production actionable selections" in source
     assert "No production champion is currently promoted" in source
     assert "FixtureRow" in source
+    assert 'decisionState: row.decision_state ?? "NO_DECISION"' in db
 
 
 def test_top_is_persisted_production_first_and_never_exceeds_five() -> None:
