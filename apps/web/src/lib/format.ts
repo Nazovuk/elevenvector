@@ -125,6 +125,59 @@ export function formatQuality(value: number | null, kind: "FEQ" | "BAQ"): string
   return `${Math.round(value)} · ${band}`;
 }
 
+export function qualityLabel(value: number | null, kind: "FEQ" | "BAQ"): string {
+  if (value === null) return "Unavailable";
+  if (kind === "FEQ") {
+    if (value >= 85) return "Very high";
+    if (value >= 70) return "High";
+    if (value >= 55) return "Moderate";
+    if (value >= 40) return "Low";
+    return "Very low";
+  }
+  if (value >= 85) return "Strong";
+  if (value >= 70) return "Good";
+  if (value >= 55) return "Watch only";
+  return "Not actionable";
+}
+
+export function decisionLabel(value: string | null): string {
+  if (!value || value === "NO_DECISION") return "Not assessed";
+  const labels: Record<string, string> = {
+    PASS_DATA: "Pass — evidence too weak",
+    PASS_MARKET: "Pass — market evidence incomplete",
+    PASS_NO_EDGE: "Pass — no qualifying disagreement",
+    PASS_UNCERTAINTY: "Wait — uncertainty too high",
+    WATCH: "Watch",
+    CANDIDATE: "Candidate",
+    ACTIONABLE: "Actionable",
+  };
+  return labels[value] ?? humanize(value);
+}
+
+export function probabilitySourceLabel(value: string | null): string {
+  return value === "RAW" ? "Uncalibrated" : value === "CALIBRATED" ? "Calibrated" : "Unavailable";
+}
+
+export function evidenceRouteLabel(value: string | null): string {
+  if (value === "MODEL_BASIC") return "Basic evidence route";
+  if (value === "MODEL_DEGRADED") return "Limited evidence route";
+  return humanize(value);
+}
+
+export function disagreementLabel(edgePp: number | null): string {
+  if (edgePp === null) return "No comparison";
+  const magnitude = Math.abs(edgePp);
+  if (magnitude < 3) return "Close to market";
+  if (magnitude < 8) return "Moderate disagreement";
+  if (magnitude < 15) return "Clear disagreement";
+  return "Large disagreement";
+}
+
+export function outcomeLabel(value: string | null): string {
+  const labels: Record<string, string> = { HOME: "Home", DRAW: "Draw", AWAY: "Away" };
+  return value ? labels[value] ?? humanize(value) : "Unavailable";
+}
+
 export function humanize(value: string | null): string {
   if (!value) return "Unavailable";
   return value.replaceAll("_", " ").toLowerCase().replace(/^./, (letter) => letter.toUpperCase());

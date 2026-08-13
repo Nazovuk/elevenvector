@@ -15,9 +15,9 @@ def test_today_is_real_data_filtered_product_screen() -> None:
     db = read("lib/db.ts")
     assert "getDailyFixtures" in source
     assert all(name in source for name in ("competition", "wh", "decision", "prediction", "market"))
-    assert "No production champion is promoted; this list stays empty." in source
-    assert "No shadow probability is substituted" in source
-    assert "FixtureRow" in source
+    assert "Production model not yet approved" in source
+    assert "No Shadow values are substituted" in source
+    assert "FixtureIntelligenceCard" in source
     assert 'decisionState: row.decision_state ?? "NO_DECISION"' in db
 
 
@@ -27,21 +27,19 @@ def test_top_is_persisted_production_first_and_never_exceeds_five() -> None:
     assert "decision.state = 'ACTIONABLE'" in db
     assert "decision.is_primary" in db
     assert "LIMIT 5" in db
-    assert "Five is a maximum, never a quota" in top
-    assert "ProductModeControl" in top
-    assert "not production picks" in top
+    assert "redirect" in top
+    assert 'query.set("view", "opportunities")' in top
 
 
 def test_fixture_detail_preserves_quality_and_missing_evidence_semantics() -> None:
-    source = read("app/matches/[fixtureId]/page.tsx")
-    assert "Football evidence quality (FEQ)" in source
-    assert "Betting actionability quality (BAQ)" in source
-    assert "Confidence model not yet validated" in source
-    assert "No production champion is promoted. Shadow values are never substituted." in source
-    assert "not production validated" in source
-    assert "Player/XI evidence not available" in source
-    assert "Context evidence not available" in source
-    assert "No canonical H2H history available" in source
+    source = read("components/match-intelligence.tsx")
+    assert 'label="Football evidence"' in source
+    assert 'label="Market evidence"' in source
+    assert "Separate evidence channels" in source
+    assert "Not production validated" in source
+    assert "<strong>XI</strong><span>Not available</span>" in source
+    assert "<strong>Context</strong><span>Not available</span>" in source
+    assert "No canonical meetings" in source
     assert "No model-market comparison" in source
 
 

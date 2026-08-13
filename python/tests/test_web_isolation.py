@@ -34,22 +34,18 @@ def test_db_adapter_enforces_read_only_transactions() -> None:
 
 def test_m10_fixture_render_reads_persisted_xi_and_never_acquires() -> None:
     db_source = (WEB / "lib" / "db.ts").read_text(encoding="utf-8")
-    fixture_source = (WEB / "app" / "matches" / "[fixtureId]" / "page.tsx").read_text(
-        encoding="utf-8"
-    )
+    fixture_source = (WEB / "components" / "match-intelligence.tsx").read_text(encoding="utf-8")
     assert "FROM expected_xi_snapshots" in db_source
-    assert "Player/XI evidence not available" in fixture_source
+    assert "<strong>XI</strong><span>Not available</span>" in fixture_source
     assert "acquisition" not in fixture_source.lower()
     assert "fetch(" not in fixture_source
 
 
 def test_m11_fixture_render_reads_persisted_context_and_never_acquires() -> None:
     db_source = (WEB / "lib" / "db.ts").read_text(encoding="utf-8")
-    fixture_source = (WEB / "app" / "matches" / "[fixtureId]" / "page.tsx").read_text(
-        encoding="utf-8"
-    )
+    fixture_source = (WEB / "components" / "match-intelligence.tsx").read_text(encoding="utf-8")
     assert "FROM fixture_context_snapshots" in db_source
-    assert "Context evidence not available" in fixture_source
+    assert "<strong>Context</strong><span>Not available</span>" in fixture_source
     assert "fetch(" not in fixture_source
     assert "acquisition" not in fixture_source.lower()
 

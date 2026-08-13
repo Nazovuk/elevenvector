@@ -5,7 +5,7 @@ import { Badge } from "@/components/badge";
 import { PageHeader, Section } from "@/components/ui";
 import { foundationVersionManifest } from "@/foundation-version";
 import { displayTimestamp } from "@/lib/format";
-import { getSystemStatus } from "@/lib/db";
+import { getProspectivePerformance, getSystemStatus } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "System" };
@@ -24,7 +24,7 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
 }
 
 export default async function SystemPage() {
-  const system = await getSystemStatus();
+  const [system, performance] = await Promise.all([getSystemStatus(), getProspectivePerformance()]);
   const storageMb = system.storage.bytes / 1_000_000;
   return <>
     <PageHeader eyebrow="Operational provenance" title="System" description="Compact health and executable version state. Environment values and credentials are never displayed." />
@@ -59,6 +59,8 @@ export default async function SystemPage() {
         <Row label="Observations / valid"><span className="numeric">{system.prospective.observations} / {system.prospective.validObservations}</span></Row>
         <Row label="Evaluated fixtures">{system.prospective.evaluated}</Row>
       </dl><p className="muted-copy">Shadow artifacts remain uncalibrated challengers and cannot become a production champion implicitly.</p></div></Section>
+      <Section title="Scheduler stage coverage"><div className="panel-body"><dl className="definition-list">{performance.data.stages.map((stage) => <Row label={stage.stage} key={stage.stage}><span className="numeric">{stage.observations} observed · {stage.valid} valid · {stage.skipped} skipped · {stage.quotaBlocked} quota-blocked</span></Row>)}</dl></div></Section>
+      <Section title="Latest scheduler terminal reasons"><div className="panel-body"><dl className="definition-list">{performance.data.skipReasons.length ? performance.data.skipReasons.map((item) => <Row label={item.funnelStep} key={`${item.funnelStep}-${item.reason}`}><span>{item.reason} · {item.count}</span></Row>) : <Row label="Latest run">No terminal skip or block reasons</Row>}</dl></div></Section>
       <Section title="Hosted storage"><div className="panel-body"><dl className="definition-list">
         <Row label="Current database size"><span className="numeric">{storageMb.toFixed(2)} MB</span></Row>
         <Row label="Budget used"><span className="numeric">{system.storage.usedPercent.toFixed(3)}%</span></Row>

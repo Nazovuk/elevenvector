@@ -1,25 +1,13 @@
-import type { Metadata } from "next";
-import Link from "next/link";
+import { redirect } from "next/navigation";
 
-import { Badge } from "@/components/badge";
-import { EmptyState, PageHeader, ProductModeControl, Section } from "@/components/ui";
-import { getChampionStatus, getTopSelections } from "@/lib/db";
-import { formatEdgePp, formatEv, formatPercent, humanize, reasonLabel } from "@/lib/format";
-import { one, productMode } from "@/lib/filters";
-
-export const dynamic = "force-dynamic";
-export const metadata: Metadata = { title: "Top" };
-
-export default async function TopPage({ searchParams }: { searchParams: Promise<Record<string,string|string[]|undefined>> }) {
+export default async function TopCompatibilityPage({ searchParams }: { searchParams: Promise<Record<string, string | string[] | undefined>> }) {
   const params = await searchParams;
-  const mode = productMode(one(params.mode));
-  const date = one(params.date);
-  const [result, champion] = await Promise.all([getTopSelections(mode, date), getChampionStatus()]);
-  const noProductionChampion = mode === "PRODUCTION" && champion.data.availability === "NO_CHAMPION";
-  return <>
-    <PageHeader eyebrow="Ranked opportunities" title="Top" description={mode === "SHADOW" ? "Up to five genuine persisted positive model-versus-William Hill comparisons. Observational only; not production picks." : "Production selections only. Five is a maximum, never a quota."} actions={<ProductModeControl mode={mode} preserve={{date}}/>} />
-    <div className="mode-banner"><Badge value={mode}/><div><strong>{humanize(mode)} opportunity view</strong><span>{mode === "PRODUCTION" ? "Only production-governed M9 selections are eligible." : "This evidence is non-production and cannot be presented as a live pick."}</span></div></div>
-    {result.data.length ? <Section title={`${humanize(mode)} ${mode === "SHADOW" ? "opportunities" : "selections"}`} meta={`${result.data.length} of 5`}><div className="selection-list">{result.data.map((item)=><Link href={`/matches/${item.fixtureId}?mode=${mode}`} key={item.id}><span className="rank">#{item.rank}</span><div><strong>{item.fixtureLabel}</strong><small>{item.competition} · {humanize(item.market)} · {humanize(item.outcome)}</small></div><div><Badge value={mode === "SHADOW" ? "OBSERVATIONAL" : item.robustnessTier}/><span>{mode === "SHADOW" ? humanize(item.state) : `FEQ ${item.feq === null ? "—" : Math.round(item.feq)} · BAQ ${Math.round(item.baq)}`}</span></div><div className="selection-numbers"><strong>{formatPercent(item.modelProbability)}</strong><span>{formatEdgePp(item.edge === null ? null : item.edge*100)} · EV {formatEv(item.expectedValue)}</span></div></Link>)}</div></Section> : <EmptyState title={noProductionChampion ? "No production actionable selections" : `No ${mode.toLowerCase()} opportunities`} body={noProductionChampion ? "No production champion is currently promoted. ElevenVector does not weaken policy gates or create picks to fill this view." : `No persisted positive ${mode.toLowerCase()} comparison is available.`} databaseState={result.databaseState}><div className="badge-row" style={{marginTop:16}}><Badge value={champion.data.availability}/><Badge value="TOP_MAX_5" label="Top ≤ 5"/></div></EmptyState>}
-    {!result.data.length && !noProductionChampion ? <p className="subtle-note">{reasonLabel("NO_DECISION_SNAPSHOT")}</p> : null}
-  </>;
+  const query = new URLSearchParams();
+  query.set("view", "opportunities");
+  for (const key of ["date", "mode", "competition", "wh", "decision", "prediction", "market"] as const) {
+    const value = params[key];
+    const first = Array.isArray(value) ? value[0] : value;
+    if (first) query.set(key, first);
+  }
+  redirect(`/?${query.toString()}`);
 }

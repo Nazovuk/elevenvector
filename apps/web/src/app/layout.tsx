@@ -13,12 +13,13 @@ export const metadata: Metadata = {
   robots: { index: false, follow: false },
 };
 
-export default async function RootLayout({ children }: { children: ReactNode }) {
+export default async function RootLayout({ children, match }: { children: ReactNode; match?: ReactNode }) {
   const system = await getSystemStatus();
   return (
     <html lang="en">
       <body>
         <ProductShell system={system}>{children}</ProductShell>
+        {match}
       </body>
     </html>
   );

@@ -125,6 +125,9 @@ interface FixtureRow extends QueryResultRow {
   opportunity_outcome: string | null;
   opportunity_edge_pp: unknown;
   opportunity_expected_value: unknown;
+  market_odds: Record<string, number> | null;
+  market_fair_probabilities: Record<string, number> | null;
+  market_observed_at: Date | null;
   xi_state: string | null;
   context_state: string | null;
   forecast_unavailable_reason: string | null;
@@ -153,12 +156,15 @@ function mapFixture(row: FixtureRow): DailyFixture {
     probabilities: row.probabilities,
     lambdas: row.raw_lambdas,
     marketAvailable: row.market_available,
-    bestOpportunity: row.opportunity_market && row.opportunity_outcome ? {
+    largestDisagreement: row.opportunity_market && row.opportunity_outcome ? {
       market: row.opportunity_market,
       outcome: row.opportunity_outcome,
       edgePp: numberOrNull(row.opportunity_edge_pp),
       expectedValue: numberOrNull(row.opportunity_expected_value),
     } : null,
+    marketOdds: row.market_odds,
+    marketFairProbabilities: row.market_fair_probabilities,
+    marketObservedAt: row.market_observed_at ? iso(row.market_observed_at) : null,
     xiState: row.xi_state ?? "UNAVAILABLE",
     contextState: row.context_state ?? "UNAVAILABLE",
     forecastUnavailableReason: row.forecast_unavailable_reason,
@@ -169,7 +175,8 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
   const role = mode === "PRODUCTION" ? "CHAMPION" : mode === "SHADOW" ? "CHALLENGER" : "RESEARCH";
   return `
   SELECT fixture.id, fixture.kickoff_at, fixture.fixture_status,
-         fixture.home_team_id, fixture.away_team_id, competition.competition_type,
+         fixture.home_team_id, fixture.away_team_id, competition.id AS competition_id,
+         competition.competition_type,
          competition.canonical_name AS competition, competition.association_code,
          home.canonical_name AS home_team, away.canonical_name AS away_team,
          COALESCE(prediction.data_class, feature.data_class) AS data_class,
@@ -178,6 +185,9 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
          prediction.probability_source, prediction.probabilities, prediction.raw_lambdas,
          COALESCE(wh.evidence_state, 'WH_ASSUMED') AS wh_state,
          market.freshness_state AS market_freshness,
+         market.odds AS market_odds,
+         market.fair_probabilities AS market_fair_probabilities,
+         market.observed_at AS market_observed_at,
          decision.state AS decision_state, decision.mode AS decision_mode,
          decision.reason_codes, decision.feq, decision.baq
          , market.freshness_state IS NOT NULL AS market_available
@@ -229,17 +239,25 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
     ORDER BY observed_at DESC, created_at DESC LIMIT 1
   ) AS wh ON TRUE
   LEFT JOIN LATERAL (
-    SELECT freshness_state
-    FROM market_snapshots
-    WHERE fixture_id = fixture.id
-    ORDER BY observed_at DESC, created_at DESC LIMIT 1
+    SELECT snapshot.freshness_state, snapshot.fair_probabilities, snapshot.observed_at,
+           jsonb_strip_nulls(jsonb_build_object(
+             'HOME', home_quote.decimal_odds,
+             'DRAW', draw_quote.decimal_odds,
+             'AWAY', away_quote.decimal_odds
+           )) AS odds
+    FROM market_snapshots AS snapshot
+    LEFT JOIN market_quote_observations AS home_quote ON home_quote.id = snapshot.home_quote_id
+    LEFT JOIN market_quote_observations AS draw_quote ON draw_quote.id = snapshot.draw_quote_id
+    LEFT JOIN market_quote_observations AS away_quote ON away_quote.id = snapshot.away_quote_id
+    WHERE snapshot.fixture_id = fixture.id AND snapshot.market = 'ONE_X_TWO'
+    ORDER BY snapshot.observed_at DESC, snapshot.created_at DESC LIMIT 1
   ) AS market ON TRUE
   LEFT JOIN LATERAL (
     SELECT market, outcome, edge_pp, expected_value
     FROM market_intelligence_snapshots
     WHERE fixture_id = fixture.id AND comparison_state = 'COMPARISON_AVAILABLE'
       AND comparison_scope = '${mode}'
-    ORDER BY edge_pp DESC NULLS LAST, created_at DESC LIMIT 1
+    ORDER BY abs(edge_pp) DESC NULLS LAST, created_at DESC LIMIT 1
   ) AS opportunity ON TRUE
   LEFT JOIN LATERAL (
     SELECT CASE WHEN confirmation_state = 'CONFIRMED' THEN 'CONFIRMED' ELSE 'EXPECTED' END AS confirmation_state
@@ -772,6 +790,12 @@ interface PredictionRow extends QueryResultRow {
   fit_sample_count: unknown;
   evidence_classification: string | null;
   selection_basis: string | null;
+  feature_snapshot_id: string;
+  model_variant: string;
+  fitted_parameters: Record<string, unknown>;
+  fitting_configuration: Record<string, unknown>;
+  xi_adjustments: Record<string, number> | null;
+  context_adjustments: Record<string, number> | null;
 }
 
 interface IntelligenceRow extends QueryResultRow {
@@ -1105,6 +1129,7 @@ export async function getFixtureDetail(
   const base = await query<FixtureRow & {
     home_team_id: string;
     away_team_id: string;
+    competition_id: string;
     competition_type: string;
   }>(
     `${fixtureSelect(mode)} WHERE fixture.id = $1::uuid`,
@@ -1124,9 +1149,15 @@ export async function getFixtureDetail(
                 prediction.model_artifact_id::text,
                 artifact.fitting_configuration->>'fit_sample_count' AS fit_sample_count,
                 artifact.fitting_configuration->>'evidence_classification' AS evidence_classification,
-                artifact.fitting_configuration->>'selection_basis' AS selection_basis
+                artifact.fitting_configuration->>'selection_basis' AS selection_basis,
+                prediction.feature_snapshot_id::text, artifact.model_variant,
+                artifact.fitted_parameters, artifact.fitting_configuration,
+                xi.log_intensity_adjustments AS xi_adjustments,
+                context.log_intensity_adjustments AS context_adjustments
          FROM prediction_snapshots AS prediction
          JOIN model_artifacts AS artifact ON artifact.id = prediction.model_artifact_id
+         LEFT JOIN prediction_xi_adjustments AS xi ON xi.prediction_snapshot_id = prediction.id
+         LEFT JOIN prediction_context_adjustments AS context ON context.prediction_snapshot_id = prediction.id
          WHERE prediction.fixture_id = $1::uuid AND prediction.registry_role = $2
          ORDER BY prediction.prediction_timestamp DESC, prediction.created_at DESC LIMIT 1`,
         [id, predictionRole],
@@ -1173,6 +1204,12 @@ export async function getFixtureDetail(
         fitSampleCount: numberOrNull(predictionRow.fit_sample_count),
         evidenceClassification: predictionRow.evidence_classification,
         selectionBasis: predictionRow.selection_basis,
+        featureSnapshotId: predictionRow.feature_snapshot_id,
+        artifactVariant: predictionRow.model_variant,
+        fittedParameters: predictionRow.fitted_parameters,
+        fittingConfiguration: predictionRow.fitting_configuration,
+        xiAdjustments: predictionRow.xi_adjustments,
+        contextAdjustments: predictionRow.context_adjustments,
       }
     : null;
   return {
@@ -1181,6 +1218,7 @@ export async function getFixtureDetail(
         ...mapFixture(row),
         homeTeamId: row.home_team_id,
         awayTeamId: row.away_team_id,
+        competitionId: row.competition_id,
         competitionType: row.competition_type,
       },
       prediction: predictionView,

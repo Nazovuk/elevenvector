@@ -28,12 +28,15 @@ export interface DailyFixture {
   probabilities: Record<string, Record<string, number>> | null;
   lambdas: Record<string, number> | null;
   marketAvailable: boolean;
-  bestOpportunity: {
+  largestDisagreement: {
     market: string;
     outcome: string;
     edgePp: number | null;
     expectedValue: number | null;
   } | null;
+  marketOdds: Record<string, number> | null;
+  marketFairProbabilities: Record<string, number> | null;
+  marketObservedAt: string | null;
   xiState: string;
   contextState: string;
   forecastUnavailableReason: string | null;
@@ -55,6 +58,31 @@ export interface PredictionView {
   fitSampleCount: number | null;
   evidenceClassification: string | null;
   selectionBasis: string | null;
+  featureSnapshotId: string;
+  artifactVariant: string;
+  fittedParameters: Record<string, unknown>;
+  fittingConfiguration: Record<string, unknown>;
+  xiAdjustments: Record<string, number> | null;
+  contextAdjustments: Record<string, number> | null;
+}
+
+export type WhyRole = "MODEL_DRIVER" | "CONTEXT_ONLY" | "UNAVAILABLE" | "NOT_APPLICABLE";
+
+export interface WhySignalView {
+  label: string;
+  state: string;
+  direction: "UP" | "DOWN" | "NEUTRAL" | "UNKNOWN";
+  role: WhyRole;
+  detail: string | null;
+}
+
+export interface WhyModelView {
+  version: "why-presentation-v1.0.0";
+  parityPassed: boolean;
+  lambdaDeltaHome: number | null;
+  lambdaDeltaAway: number | null;
+  diagnostic: string | null;
+  signals: WhySignalView[];
 }
 
 export interface MarketView {
@@ -224,6 +252,7 @@ export interface FixtureDetail {
   fixture: DailyFixture & {
     homeTeamId: string;
     awayTeamId: string;
+    competitionId: string;
     competitionType: string;
   };
   prediction: PredictionView | null;

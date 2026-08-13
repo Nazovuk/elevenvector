@@ -40,7 +40,7 @@ export function ProductModeControl({ mode, preserve = {} }: { mode: ProductMode;
 export function FixtureRow({ fixture, mode = "PRODUCTION" }: { fixture: DailyFixture; mode?: ProductMode }) {
   const reason = fixture.reasonCodes[0] ?? fixture.forecastUnavailableReason ?? (fixture.decisionState === "WATCH" ? "NO_PRODUCTION_CHAMPION" : "NO_DECISION_SNAPSHOT");
   const oneXTwo = fixture.probabilities?.ONE_X_TWO;
-  const opportunity = fixture.bestOpportunity;
+  const opportunity = fixture.largestDisagreement;
   return <Link className="fixture-row" href={`/matches/${fixture.id}?mode=${mode}`}><time dateTime={fixture.kickoffAt}>{displayTime(fixture.kickoffAt)}</time><div className="fixture-identity"><span className="competition-label">{fixture.competition}</span><strong>{fixture.homeTeam}<i>vs</i>{fixture.awayTeam}</strong></div><div className="fixture-stage"><span>{fixture.predictionStage ? `${humanize(fixture.predictionStage)} · ${humanize(fixture.probabilitySource)}` : `No ${mode.toLowerCase()} forecast`}</span><small>{oneXTwo ? `H ${formatPercent(oneXTwo.home,0)} · D ${formatPercent(oneXTwo.draw,0)} · A ${formatPercent(oneXTwo.away,0)}` : fixture.dataClass ? humanize(fixture.dataClass) : "Forecast unavailable"}</small></div><div className="fixture-quality"><span>{formatQuality(fixture.feq, "FEQ")}</span><small>{formatQuality(fixture.baq, "BAQ")}</small></div><div className="fixture-states"><Badge value={fixture.whState} /><Badge value={fixture.decisionState} /><Badge value={fixture.xiState} /><Badge value={fixture.contextState} /></div><div className="fixture-reason"><span>{opportunity ? `${formatEdgePp(opportunity.edgePp)} · EV ${formatEv(opportunity.expectedValue)}` : reasonLabel(reason)}</span><b aria-hidden="true">↗</b></div></Link>;
 }
 
