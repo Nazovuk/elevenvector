@@ -224,12 +224,14 @@ UI reads persisted/cached state and does not fan out provider calls on every car
 
 Deliver:
 - scheduled EARLY/PRE_XI/CONFIRMED_XI/FINAL snapshots;
+- an immutable non-production `SHADOW_ELIGIBLE` baseline for prospective collection;
 - outcome join;
 - live calibration/performance dashboards;
 - enrichment cost attribution;
 - champion/challenger shadow comparison.
 
 No claim of proven bookmaker-beating edge before sufficient prospective evidence.
+Shadow collection does not weaken M6/M7 production-promotion gates.
 
 ## Implementation order guard
 

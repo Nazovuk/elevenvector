@@ -285,6 +285,9 @@ export interface SystemStatus {
     schedulerStatus: string;
     lastRunAt: string | null;
     nextExpectedRun: string | null;
+    shadowArtifactCount: number;
+    activeShadowArtifactId: string | null;
+    activeShadowArtifactVersion: string | null;
     observations: number;
     validObservations: number;
     evaluated: number;

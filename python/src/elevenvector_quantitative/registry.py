@@ -14,6 +14,7 @@ import subprocess
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4, uuid5
 
@@ -21,7 +22,7 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
-from .features import DataClass, FeatureSnapshot, PredictionStage
+from .features import DataClass, FeatureEngine, FeatureSnapshot, PredictionStage
 from .goal_model import (
     GOAL_MODEL_CONFIGURATION_VERSION,
     GOAL_MODEL_SPECIFICATION_VERSION,
@@ -31,7 +32,16 @@ from .goal_model import (
     ModelDiagnosticCode,
     infer_goal_model,
 )
-from .research import FittedGoalParameters, PlattCalibrator, TemperatureCalibrator
+from .research import (
+    FittedGoalParameters,
+    GoalHyperparameterCandidate,
+    PlattCalibrator,
+    ResearchDatasetBuilder,
+    TemperatureCalibrator,
+    build_shadow_activation_report,
+    fit_provisional_shadow_goal_parameters,
+    write_evaluation_report,
+)
 
 MODEL_ARTIFACT_SCHEMA_VERSION = "model-artifact-v1.0.0"
 CALIBRATION_ARTIFACT_SCHEMA_VERSION = "calibration-artifact-v1.0.0"
@@ -566,8 +576,50 @@ def model_artifact_from_m6(
     )
     if requested_status is ArtifactStatus.PRODUCTION_ELIGIBLE and not sufficient:
         raise RegistryError(INSUFFICIENT_HISTORY_STATE)
-    if not sufficient and requested_status is not ArtifactStatus.RESEARCH_ONLY:
-        raise RegistryError("insufficient M6 evidence may only create RESEARCH_ONLY artifacts")
+    shadow_activation = report.get("shadow_activation")
+    if not sufficient and requested_status is ArtifactStatus.SHADOW_ELIGIBLE:
+        if not isinstance(shadow_activation, dict):
+            raise RegistryError(
+                "insufficient shadow eligibility requires a governed M6 activation report"
+            )
+        expected_candidate = shadow_activation.get("provisional_hyperparameters", {})
+        if (
+            shadow_activation.get("permission") != "SHADOW_ONLY"
+            or shadow_activation.get("production_promotion_allowed") is not False
+            or shadow_activation.get("evidence_classification")
+            != "INSUFFICIENT_EVIDENCE_FOR_PRODUCTION"
+            or shadow_activation.get("calibration_state") != CalibrationState.UNAVAILABLE.value
+            or shadow_activation.get("model_variant") != model_variant.value
+            or shadow_activation.get("prediction_stage") != prediction_stage.value
+            or shadow_activation.get("data_class") != data_class.value
+            or int(shadow_activation.get("fit_sample_count", 0)) <= 0
+            or float(expected_candidate.get("half_life_days", -1))
+            != fitted_parameters.half_life_days
+            or float(expected_candidate.get("l2_penalty", -1)) != fitted_parameters.l2_penalty
+        ):
+            raise RegistryError("M6 shadow activation report is not governance-compatible")
+    elif not sufficient and requested_status is not ArtifactStatus.RESEARCH_ONLY:
+        raise RegistryError("insufficient M6 evidence is not eligible for the requested status")
+    fitting_configuration: dict[str, Any] = {
+        "iterations": fitted_parameters.iterations,
+        "goal_model_configuration_version": GOAL_MODEL_CONFIGURATION_VERSION,
+    }
+    if requested_status is ArtifactStatus.SHADOW_ELIGIBLE and isinstance(shadow_activation, dict):
+        fitting_configuration.update(
+            {
+                "permission": shadow_activation["permission"],
+                "fit_source": shadow_activation["fit_source"],
+                "fit_sample_count": shadow_activation["fit_sample_count"],
+                "m6_eligible_sample_count": shadow_activation["m6_eligible_sample_count"],
+                "evidence_classification": shadow_activation["evidence_classification"],
+                "canonical_sufficiency_state": shadow_activation["canonical_sufficiency_state"],
+                "selection_basis": shadow_activation["selection_basis"],
+                "calibration_state": shadow_activation["calibration_state"],
+                "unseen_fixture_scope_policy": shadow_activation["unseen_fixture_scope_policy"],
+                "production_promotion_allowed": False,
+                "performance_claimed": False,
+            }
+        )
     return ModelArtifact.create(
         model_variant=model_variant,
         training_cutoff=fitted_parameters.training_cutoff,
@@ -576,7 +628,7 @@ def model_artifact_from_m6(
         data_contract_version=report["data_contract_version"],
         data_class=data_class,
         prediction_stage=prediction_stage,
-        fitting_configuration={"iterations": fitted_parameters.iterations},
+        fitting_configuration=fitting_configuration,
         hyperparameters={
             "half_life_days": fitted_parameters.half_life_days,
             "l2_penalty": fitted_parameters.l2_penalty,
@@ -1772,11 +1824,223 @@ def run_local_registry_smoke(database_url: str) -> dict[str, Any]:
             connection.rollback()
 
 
+def prepare_shadow_activation(
+    connection: psycopg.Connection[Any],
+    *,
+    code_commit: str,
+) -> tuple[dict[str, Any], FittedGoalParameters, ModelArtifact]:
+    """Build the first real-history, explicitly shadow-only model artifact."""
+
+    samples = ResearchDatasetBuilder(connection, persist_feature_snapshots=False).build()
+    candidate = GoalHyperparameterCandidate(180.0, 1.0)
+    report = build_shadow_activation_report(
+        samples=samples,
+        code_commit=code_commit,
+        candidate=candidate,
+    )
+    parameters = fit_provisional_shadow_goal_parameters(samples, candidate)
+    artifact = model_artifact_from_m6(
+        report,
+        parameters,
+        model_variant=GoalModelVariant.INDEPENDENT_POISSON,
+        data_class=DataClass.MODEL_BASIC,
+        prediction_stage=PredictionStage.EARLY,
+        requested_status=ArtifactStatus.SHADOW_ELIGIBLE,
+    )
+    return report, parameters, artifact
+
+
+def shadow_activation_inference_smoke(
+    connection: psycopg.Connection[Any],
+    artifact: ModelArtifact,
+    *,
+    as_of: datetime | None = None,
+) -> dict[str, Any]:
+    """Prove deterministic raw inference for an in-scope due fixture without writes."""
+
+    from .shadow import ShadowService
+
+    now = _utc(as_of or datetime.now(UTC))
+    due = ShadowService(connection).due_fixtures(now)
+    skipped: list[dict[str, str]] = []
+    for plan in due:
+        feature = FeatureEngine(connection).build_snapshot(
+            fixture_id=plan.fixture_id,
+            prediction_timestamp=now,
+            prediction_stage=plan.stage,
+        )
+        if (
+            feature.data_class is not artifact.data_class
+            or feature.prediction_stage is not artifact.prediction_stage
+        ):
+            skipped.append(
+                {
+                    "fixture_id": str(plan.fixture_id),
+                    "stage": plan.stage.value,
+                    "reason": (
+                        f"INCOMPATIBLE_ROUTE:{feature.data_class.value}:"
+                        f"{feature.prediction_stage.value}"
+                    ),
+                }
+            )
+            continue
+        row = connection.execute(
+            """SELECT season.competition_id, fixture.home_team_id, fixture.away_team_id
+               FROM fixtures AS fixture
+               JOIN competition_seasons AS season
+                 ON season.id = fixture.competition_season_id
+               WHERE fixture.id = %s""",
+            (plan.fixture_id,),
+        ).fetchone()
+        if row is None:
+            continue
+        try:
+            first = infer_with_artifact(
+                artifact,
+                feature,
+                competition_id=row[0],
+                home_team_id=row[1],
+                away_team_id=row[2],
+            )
+            second = infer_with_artifact(
+                artifact,
+                feature,
+                competition_id=row[0],
+                home_team_id=row[1],
+                away_team_id=row[2],
+            )
+        except CompatibilityError as error:
+            skipped.append(
+                {
+                    "fixture_id": str(plan.fixture_id),
+                    "stage": plan.stage.value,
+                    "reason": str(error),
+                }
+            )
+            continue
+        raw = apply_calibrators(first, artifact)
+        one_x_two = raw.raw_probabilities[CalibrationDomain.ONE_X_TWO.value]
+        btts = raw.raw_probabilities[CalibrationDomain.BTTS.value]
+        over_2_5 = raw.raw_probabilities[CalibrationDomain.OVER_2_5.value]
+        return {
+            "status": "RAW_SHADOW_FORECAST_READY",
+            "fixture_id": str(plan.fixture_id),
+            "stage": plan.stage.value,
+            "artifact_id": str(artifact.id),
+            "deterministic_repeatability": first == second,
+            "lambda_home": first.lambda_home,
+            "lambda_away": first.lambda_away,
+            "valid_lambdas": (
+                math.isfinite(first.lambda_home)
+                and math.isfinite(first.lambda_away)
+                and first.lambda_home > 0
+                and first.lambda_away > 0
+            ),
+            "one_x_two": one_x_two,
+            "one_x_two_simplex_valid": math.isclose(
+                math.fsum(one_x_two.values()), 1.0, abs_tol=PROBABILITY_TOLERANCE
+            ),
+            "btts": btts,
+            "btts_complementary": math.isclose(
+                math.fsum(btts.values()), 1.0, abs_tol=PROBABILITY_TOLERANCE
+            ),
+            "over_2_5": over_2_5,
+            "over_2_5_complementary": math.isclose(
+                math.fsum(over_2_5.values()), 1.0, abs_tol=PROBABILITY_TOLERANCE
+            ),
+            "calibration_state": raw.state.value,
+            "registry_role": RegistryRole.CHALLENGER.value,
+            "market_inputs": 0,
+            "provider_calls": 0,
+            "network_calls": 0,
+            "external_cost_gbp": 0.0,
+        }
+    return {
+        "status": "NO_COMPATIBLE_DUE_FIXTURE",
+        "due_stage_count": len(due),
+        "artifact_id": str(artifact.id),
+        "skipped": skipped,
+        "provider_calls": 0,
+        "network_calls": 0,
+        "external_cost_gbp": 0.0,
+    }
+
+
+def activate_shadow_artifact(
+    database_url: str,
+    *,
+    dry_run: bool,
+    output_directory: Path,
+) -> dict[str, Any]:
+    code_commit = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    with psycopg.connect(database_url) as connection:
+        report, parameters, artifact = prepare_shadow_activation(
+            connection,
+            code_commit=code_commit,
+        )
+        smoke = shadow_activation_inference_smoke(connection, artifact)
+        if dry_run:
+            connection.rollback()
+            registered = False
+        else:
+            write_evaluation_report(report, output_directory)
+            artifact = RegistryService(connection).register_challenger(artifact)
+            connection.commit()
+            registered = True
+        activation = report["shadow_activation"]
+        return {
+            "status": "SHADOW_ARTIFACT_REGISTERED" if registered else "SHADOW_ARTIFACT_READY",
+            "registered": registered,
+            "artifact_id": str(artifact.id),
+            "artifact_hash": artifact.artifact_hash,
+            "artifact_status": artifact.status.value,
+            "model_variant": artifact.model_variant.value,
+            "prediction_stage": artifact.prediction_stage.value,
+            "data_class": artifact.data_class.value,
+            "training_fixture_count": report["dataset_sample_count"],
+            "fit_sample_count": activation["fit_sample_count"],
+            "m6_eligible_sample_count": report["eligible_sample_count"],
+            "evidence_classification": activation["evidence_classification"],
+            "sample_sufficiency_status": report["sample_sufficiency_status"],
+            "training_cutoff": parameters.training_cutoff.isoformat(),
+            "dataset_fingerprint": report["dataset_fingerprint"],
+            "report_id": report["report_id"],
+            "selection_basis": activation["selection_basis"],
+            "calibration_state": activation["calibration_state"],
+            "inference_smoke": smoke,
+            "provider_calls": 0,
+            "network_calls": 0,
+            "ai_calls": 0,
+            "external_cost_gbp": 0.0,
+        }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="ElevenVector local M7 registry smoke")
     parser.add_argument("--database-url", required=True)
+    parser.add_argument("--activate-shadow", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--output-directory",
+        type=Path,
+        default=Path("data/research/reports"),
+    )
     args = parser.parse_args(argv)
-    print(json.dumps(run_local_registry_smoke(args.database_url), indent=2, sort_keys=True))
+    result = (
+        activate_shadow_artifact(
+            args.database_url,
+            dry_run=args.dry_run,
+            output_directory=args.output_directory,
+        )
+        if args.activate_shadow
+        else run_local_registry_smoke(args.database_url)
+    )
+    print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 
 

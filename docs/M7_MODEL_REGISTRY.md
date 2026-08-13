@@ -7,10 +7,13 @@ snapshots. It does not implement markets, odds, de-vig, edge, EV, decisions,
 providers, AI, deployment or scheduled training. M8 remains unstarted.
 
 The canonical M6 conclusion remains
-`INSUFFICIENT_REAL_HISTORY_FOR_MODEL_SELECTION`. Registration is therefore
-operational, but the production champion is intentionally `NO_CHAMPION` with
-reason `INSUFFICIENT_EVIDENCE`. Frozen tests may exercise production mechanics;
-they do not constitute model-performance evidence.
+`INSUFFICIENT_REAL_HISTORY_FOR_MODEL_SELECTION`. The production champion is
+therefore intentionally `NO_CHAMPION` with reason `INSUFFICIENT_EVIDENCE`.
+M13.1 permits a narrower `SHADOW_ELIGIBLE` artifact so real prospective
+evidence can begin accumulating. This is a collection permission, not a
+performance conclusion or production-promotion permission. Frozen tests may
+exercise production mechanics; they do not constitute model-performance
+evidence.
 
 ## Artifact lifecycle
 
@@ -39,9 +42,14 @@ promoted. Separate executable schema versions describe the new contracts.
 
 The model bridge validates M6 report identity, feature/data/model versions,
 selected hyperparameters, dataset fingerprint and final-holdout sufficiency.
-Insufficient reports may create only `RESEARCH_ONLY` artifacts. The calibration
-bridge requires a serialized OOF fitting-sample fingerprint and couples every
-calibrator to one raw model artifact.
+An ordinary insufficient report may create only `RESEARCH_ONLY` artifacts. A
+governed M13.1 activation report may additionally create a
+`SHADOW_ELIGIBLE` artifact only when it declares `SHADOW_ONLY`, retains
+`INSUFFICIENT_EVIDENCE_FOR_PRODUCTION`, uses the fixed provisional candidate,
+has no calibrator, rejects unseen fitted scope, makes no performance claim and
+explicitly forbids production promotion. The production eligibility gate is
+unchanged. The calibration bridge requires a serialized OOF fitting-sample
+fingerprint and couples every calibrator to one raw model artifact.
 
 Inference defaults to exact compatibility for feature schema, data contract,
 data class, prediction stage, model specification and fitted fixture scope.
@@ -114,3 +122,18 @@ The smoke registers research-only model/calibration artifacts, persists a
 raw-plus-calibrated research snapshot, rejects production promotion for
 insufficient evidence, reports `NO_CHAMPION`, performs no provider/network/AI
 operation and costs £0.00.
+
+Governed real-history shadow activation (dry-run first):
+
+```sh
+PYTHONPATH=python/src .venv/bin/python -m elevenvector_quantitative.registry \
+  --database-url "$ELEVENVECTOR_DATABASE_URL" --activate-shadow --dry-run
+PYTHONPATH=python/src .venv/bin/python -m elevenvector_quantitative.registry \
+  --database-url "$ELEVENVECTOR_DATABASE_URL" --activate-shadow
+```
+
+The activation fits the existing independent-Poisson M5 model to canonical
+completed fixture results with fixed conservative hyperparameters. It writes
+an immutable M6 source report and registers through `RegistryService`; it does
+not write a champion assignment or calibration artifact and performs zero
+provider, network or AI calls.

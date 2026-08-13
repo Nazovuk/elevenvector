@@ -49,6 +49,8 @@ RELIABILITY_BIN_COUNT = 10
 ISOTONIC_MINIMUM_SAMPLES = 1_000
 M10_ABLATION_MINIMUM_SAMPLES = 200
 M11_ABLATION_MINIMUM_SAMPLES = 200
+SHADOW_BASELINE_HALF_LIFE_DAYS = 180.0
+SHADOW_BASELINE_L2_PENALTY = 1.0
 
 
 class ResearchStatus(StrEnum):
@@ -609,14 +611,16 @@ def _sample_weights(samples: Sequence[ResearchSample], half_life_days: float) ->
     ]
 
 
-def fit_goal_parameters(
-    samples: Sequence[ResearchSample],
+def _fit_goal_parameters_from_samples(
+    eligible: Sequence[ResearchSample],
     candidate: GoalHyperparameterCandidate,
     *,
     iterations: int = 600,
     learning_rate: float = 0.18,
+    fit_dixon_coles_rho: bool = True,
+    training_cutoff: datetime | None = None,
 ) -> FittedGoalParameters:
-    eligible = tuple(sample for sample in samples if sample.eligible)
+    eligible = tuple(eligible)
     if not eligible:
         raise ValueError("goal fitting requires eligible historical samples")
     competition_samples: dict[UUID, list[ResearchSample]] = defaultdict(list)
@@ -685,7 +689,11 @@ def fit_goal_parameters(
         defence = {team: value - mean_defence for team, value in defence.items()}
         for competition_id in intercepts:
             intercepts[competition_id] += mean_attack - mean_defence
-    rho = _fit_rho(eligible, intercepts, advantages, attack, defence, weights)
+    rho = (
+        _fit_rho(eligible, intercepts, advantages, attack, defence, weights)
+        if fit_dixon_coles_rho
+        else 0.0
+    )
     return FittedGoalParameters(
         competition_intercepts=dict(intercepts),
         home_advantages=dict(advantages),
@@ -694,8 +702,70 @@ def fit_goal_parameters(
         rho=rho,
         half_life_days=candidate.half_life_days,
         l2_penalty=candidate.l2_penalty,
-        training_cutoff=max(sample.kickoff for sample in eligible),
+        training_cutoff=training_cutoff or max(sample.kickoff for sample in eligible),
         iterations=iterations,
+    )
+
+
+def fit_goal_parameters(
+    samples: Sequence[ResearchSample],
+    candidate: GoalHyperparameterCandidate,
+    *,
+    iterations: int = 600,
+    learning_rate: float = 0.18,
+) -> FittedGoalParameters:
+    return _fit_goal_parameters_from_samples(
+        tuple(sample for sample in samples if sample.eligible),
+        candidate,
+        iterations=iterations,
+        learning_rate=learning_rate,
+    )
+
+
+def provisional_shadow_fit_samples(
+    samples: Sequence[ResearchSample],
+) -> tuple[ResearchSample, ...]:
+    """Return real final-result rows usable by the provisional shadow baseline.
+
+    M4 ineligibility is retained in each sample and in the report.  This bridge
+    uses only canonical final scores for a deliberately unvalidated goal-model
+    fit; it never makes the rows eligible for M6 selection or promotion.
+    """
+
+    result = tuple(
+        sorted(
+            (
+                sample
+                for sample in samples
+                if sample.status in (ResearchStatus.OK, ResearchStatus.INSUFFICIENT_FEATURES)
+                and sample.target_observed_at > sample.kickoff
+            ),
+            key=lambda sample: (sample.kickoff, str(sample.fixture_id)),
+        )
+    )
+    if not result:
+        raise ValueError("provisional shadow fitting requires real completed fixtures")
+    return result
+
+
+def fit_provisional_shadow_goal_parameters(
+    samples: Sequence[ResearchSample],
+    candidate: GoalHyperparameterCandidate = GoalHyperparameterCandidate(
+        SHADOW_BASELINE_HALF_LIFE_DAYS,
+        SHADOW_BASELINE_L2_PENALTY,
+    ),
+    *,
+    iterations: int = 600,
+) -> FittedGoalParameters:
+    """Fit the simplest raw shadow benchmark without claiming M6 selection."""
+
+    fit_samples = provisional_shadow_fit_samples(samples)
+    return _fit_goal_parameters_from_samples(
+        fit_samples,
+        candidate,
+        iterations=iterations,
+        fit_dixon_coles_rho=False,
+        training_cutoff=max(sample.target_observed_at for sample in fit_samples),
     )
 
 
@@ -1458,6 +1528,65 @@ def build_evaluation_report(
         "report_id": report_id,
         "created_at": (created_at or datetime.now(UTC)).isoformat(),
         **base,
+    }
+
+
+def build_shadow_activation_report(
+    *,
+    samples: Sequence[ResearchSample],
+    code_commit: str,
+    data_class: DataClass = DataClass.MODEL_BASIC,
+    candidate: GoalHyperparameterCandidate = GoalHyperparameterCandidate(
+        SHADOW_BASELINE_HALF_LIFE_DAYS,
+        SHADOW_BASELINE_L2_PENALTY,
+    ),
+    created_at: datetime | None = None,
+) -> dict[str, Any]:
+    """Build an immutable M6 report for a provisional shadow-only baseline."""
+
+    plan = build_walk_forward_plan(samples)
+    if plan.status is ResearchStatus.OK:
+        raise ValueError("shadow activation is only for insufficient-evidence datasets")
+    fit_samples = provisional_shadow_fit_samples(samples)
+    report = build_evaluation_report(
+        samples=samples,
+        plan=plan,
+        code_commit=code_commit,
+        candidates=(candidate,),
+        created_at=created_at,
+    )
+    payload = {
+        key: value for key, value in report.items() if key not in {"report_id", "created_at"}
+    }
+    payload["shadow_activation"] = {
+        "permission": "SHADOW_ONLY",
+        "evidence_classification": "INSUFFICIENT_EVIDENCE_FOR_PRODUCTION",
+        "canonical_sufficiency_state": report["sample_sufficiency_status"],
+        "model_variant": GoalModelVariant.INDEPENDENT_POISSON.value,
+        "prediction_stage": PredictionStage.EARLY.value,
+        "data_class": data_class.value,
+        "fit_source": "CANONICAL_FINAL_RESULTS_PROVISIONAL",
+        "fit_sample_count": len(fit_samples),
+        "m6_eligible_sample_count": report["eligible_sample_count"],
+        "fit_sample_data_classes": sorted({sample.data_class.value for sample in fit_samples}),
+        "competition_ids": sorted({str(sample.competition_id) for sample in fit_samples}),
+        "competitions": sorted({sample.competition_name for sample in fit_samples}),
+        "training_cutoff": max(sample.target_observed_at for sample in fit_samples).isoformat(),
+        "provisional_hyperparameters": asdict(candidate),
+        "selection_basis": "CANONICAL_CONSERVATIVE_FIXED_CONFIG_NOT_PERFORMANCE_SELECTED",
+        "calibration_state": "UNAVAILABLE",
+        "unseen_fixture_scope_policy": "REJECT_INCOMPATIBLE_COMPETITION_OR_TEAM",
+        "production_promotion_allowed": False,
+        "performance_claimed": False,
+        "provider_calls": 0,
+        "network_calls": 0,
+        "external_cost_gbp": 0.0,
+    }
+    report_id = _hash(payload)
+    return {
+        "report_id": report_id,
+        "created_at": (created_at or datetime.now(UTC)).isoformat(),
+        **payload,
     }
 
 

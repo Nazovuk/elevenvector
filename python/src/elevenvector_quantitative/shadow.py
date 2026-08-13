@@ -517,16 +517,18 @@ class ShadowService:
         now = _aware(now or datetime.now(UTC))
         if plan.status is not ShadowStatus.DUE:
             return ()
+        if now >= plan.safety_cutoff or now >= plan.kickoff:
+            raise ValueError("STAGE_WINDOW_CLOSED")
         valid, reason = validate_prospective_prediction(
-            prediction_timestamp=plan.due_at,
+            prediction_timestamp=now,
             kickoff=plan.kickoff,
-            feature_cutoff=plan.due_at,
+            feature_cutoff=now,
         )
         if valid is not ProspectiveValidity.VALID:
             raise ValueError(reason or "prospective validity failed")
         feature = FeatureEngine(self.connection).build_snapshot(
             fixture_id=plan.fixture_id,
-            prediction_timestamp=plan.due_at,
+            prediction_timestamp=now,
             prediction_stage=plan.stage,
         )
         feature = FeatureEngine(self.connection).persist(feature)

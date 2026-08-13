@@ -1059,7 +1059,7 @@ export const getChampionStatus = cache(async function getChampionStatus(): Promi
 });
 
 export const getSystemStatus = cache(async function getSystemStatus(): Promise<SystemStatus> {
-  const [migration, fixture, historical, quote, providerUsage, storage, largestTables, champion, m10, m11, prospective] = await Promise.all([
+  const [migration, fixture, historical, quote, providerUsage, storage, largestTables, champion, m10, m11, prospective, shadowRegistry] = await Promise.all([
     query<{ version: string }>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"),
     query<{ latest: Date | null }>("SELECT max(updated_at) AS latest FROM fixtures"),
     query<{ latest: Date | null }>(
@@ -1112,8 +1112,23 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
        ) AS latest_context_evidence_at`,
     ),
     getProspectivePerformance(),
+    query<{
+      shadow_count: string;
+      active_artifact_id: string | null;
+      active_artifact_version: string | null;
+    }>(
+      `SELECT
+         count(*) FILTER (WHERE status = 'SHADOW_ELIGIBLE')::text AS shadow_count,
+         (SELECT id::text FROM model_artifacts
+          WHERE status = 'SHADOW_ELIGIBLE' AND prediction_stage = 'EARLY'
+          ORDER BY created_at, id LIMIT 1) AS active_artifact_id,
+         (SELECT model_specification_version FROM model_artifacts
+          WHERE status = 'SHADOW_ELIGIBLE' AND prediction_stage = 'EARLY'
+          ORDER BY created_at, id LIMIT 1) AS active_artifact_version
+       FROM model_artifacts`,
+    ),
   ]);
-  const databaseState = [migration, fixture, historical, quote, providerUsage, storage, largestTables, champion, m10, m11, prospective].find(
+  const databaseState = [migration, fixture, historical, quote, providerUsage, storage, largestTables, champion, m10, m11, prospective, shadowRegistry].find(
     (item) => item.databaseState !== "CONNECTED",
   )?.databaseState ?? "CONNECTED";
   const storageBytes = Number(storage.data[0]?.bytes ?? 0);
@@ -1159,6 +1174,9 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
       schedulerStatus: prospective.data && prospective.data.observations >= 0 ? "OBSERVABLE" : "UNAVAILABLE",
       lastRunAt: null,
       nextExpectedRun: null,
+      shadowArtifactCount: Number(shadowRegistry.data[0]?.shadow_count ?? 0),
+      activeShadowArtifactId: shadowRegistry.data[0]?.active_artifact_id ?? null,
+      activeShadowArtifactVersion: shadowRegistry.data[0]?.active_artifact_version ?? null,
       observations: prospective.data?.observations ?? 0,
       validObservations: prospective.data?.validObservations ?? 0,
       evaluated: prospective.data?.evaluatedObservations ?? 0,

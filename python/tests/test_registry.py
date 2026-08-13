@@ -205,6 +205,27 @@ def test_m6_bridge_preserves_insufficient_history_and_blocks_production() -> Non
         "status": "INSUFFICIENT_EVIDENCE",
         "final_holdout": {"sample_count": 0},
         "selected_candidate": None,
+        "eligible_sample_count": 0,
+        "shadow_activation": {
+            "permission": "SHADOW_ONLY",
+            "evidence_classification": "INSUFFICIENT_EVIDENCE_FOR_PRODUCTION",
+            "canonical_sufficiency_state": INSUFFICIENT_HISTORY_STATE,
+            "model_variant": GoalModelVariant.INDEPENDENT_POISSON.value,
+            "prediction_stage": "EARLY",
+            "data_class": DataClass.MODEL_DEGRADED.value,
+            "fit_source": "CANONICAL_FINAL_RESULTS_PROVISIONAL",
+            "fit_sample_count": 10,
+            "m6_eligible_sample_count": 0,
+            "provisional_hyperparameters": {
+                "half_life_days": 90,
+                "l2_penalty": 0.1,
+            },
+            "selection_basis": "CANONICAL_CONSERVATIVE_FIXED_CONFIG_NOT_PERFORMANCE_SELECTED",
+            "calibration_state": "UNAVAILABLE",
+            "unseen_fixture_scope_policy": "REJECT_INCOMPATIBLE_COMPETITION_OR_TEAM",
+            "production_promotion_allowed": False,
+            "performance_claimed": False,
+        },
     }
     research = model_artifact_from_m6(
         report,
@@ -213,6 +234,17 @@ def test_m6_bridge_preserves_insufficient_history_and_blocks_production() -> Non
         data_class=DataClass.MODEL_BASIC,
     )
     assert research.status is ArtifactStatus.RESEARCH_ONLY
+    shadow = model_artifact_from_m6(
+        report,
+        fitted,
+        model_variant=GoalModelVariant.INDEPENDENT_POISSON,
+        data_class=DataClass.MODEL_DEGRADED,
+        requested_status=ArtifactStatus.SHADOW_ELIGIBLE,
+    )
+    assert shadow.status is ArtifactStatus.SHADOW_ELIGIBLE
+    assert shadow.fitting_configuration["permission"] == "SHADOW_ONLY"
+    assert shadow.fitting_configuration["production_promotion_allowed"] is False
+    assert shadow.fitting_configuration["calibration_state"] == "UNAVAILABLE"
     with pytest.raises(RegistryError, match=INSUFFICIENT_HISTORY_STATE):
         model_artifact_from_m6(
             report,
@@ -220,6 +252,14 @@ def test_m6_bridge_preserves_insufficient_history_and_blocks_production() -> Non
             model_variant=GoalModelVariant.DIXON_COLES,
             data_class=DataClass.MODEL_BASIC,
             requested_status=ArtifactStatus.PRODUCTION_ELIGIBLE,
+        )
+    with pytest.raises(RegistryError, match="governed M6 activation report"):
+        model_artifact_from_m6(
+            {key: value for key, value in report.items() if key != "shadow_activation"},
+            fitted,
+            model_variant=GoalModelVariant.INDEPENDENT_POISSON,
+            data_class=DataClass.MODEL_DEGRADED,
+            requested_status=ArtifactStatus.SHADOW_ELIGIBLE,
         )
 
 
@@ -371,6 +411,43 @@ def test_prediction_snapshot_is_idempotent_raw_preserving_and_market_free() -> N
     serialized = str(asdict_without_created_at(first)).lower()
     for forbidden in ("odds", "market", "edge", "expected_value", "decision"):
         assert forbidden not in serialized
+
+
+def test_shadow_artifact_runs_raw_without_calibrator_and_cannot_be_champion() -> None:
+    artifact = model_artifact(status=ArtifactStatus.SHADOW_ELIGIBLE)
+    feature = feature_snapshot()
+    result = infer_with_artifact(
+        artifact,
+        feature,
+        competition_id=COMPETITION_ID,
+        home_team_id=HOME_TEAM_ID,
+        away_team_id=AWAY_TEAM_ID,
+    )
+    application = apply_calibrators(result, artifact)
+    assert application.state is CalibrationState.UNAVAILABLE
+    challenger = build_prediction_snapshot(
+        feature_snapshot_id=FEATURE_SNAPSHOT_ID,
+        feature_snapshot=feature,
+        model_artifact=artifact,
+        result=result,
+        calibration=application,
+        calibrators=CalibrationBundle(),
+        registry_role=RegistryRole.CHALLENGER,
+        code_commit="m13-1-test",
+    )
+    assert challenger.registry_role is RegistryRole.CHALLENGER
+    assert challenger.calibrated_probabilities is None
+    with pytest.raises(CompatibilityError, match="production-eligible"):
+        build_prediction_snapshot(
+            feature_snapshot_id=FEATURE_SNAPSHOT_ID,
+            feature_snapshot=feature,
+            model_artifact=artifact,
+            result=result,
+            calibration=application,
+            calibrators=CalibrationBundle(),
+            registry_role=RegistryRole.CHAMPION,
+            code_commit="m13-1-test",
+        )
 
 
 def asdict_without_created_at(snapshot) -> dict[str, object]:

@@ -26,9 +26,12 @@ The Python policy is centralized in
 | `CONFIRMED_XI` | from 2 hours before kickoff | requires genuinely persisted official confirmed-XI evidence |
 | `FINAL_PRE_KICKOFF` | 30 minutes before kickoff | latest admissible persisted evidence, with a 10-minute safety buffer |
 
-The due interval ends at `kickoff - safety_buffer`. A snapshot at or after
-kickoff is invalid and remains stored with an explicit invalidation reason. A
-future-observed evidence record is never accepted into an earlier cutoff.
+The due interval ends at `kickoff - safety_buffer`. Capture records the actual
+invocation timestamp as both prediction and feature cutoff; the nominal due
+time is never backdated into a prediction. A capture attempted after the stage
+safety cutoff or at/after kickoff is rejected before feature or prediction
+persistence. A future-observed evidence record is never accepted into an
+earlier cutoff.
 
 The defaults are configuration, not scattered constants. Any policy change
 starts a separately identifiable protocol cohort.
@@ -117,6 +120,26 @@ by fixture, stage, and data class. Unmatched cohorts are excluded and report
 `INSUFFICIENT_MATCHED_EVIDENCE`. `NO_CHAMPION` is valid: shadow artifacts can
 accumulate evidence while production remains blocked.
 
+## M13.1 first shadow artifact
+
+M13.1 activates one deliberately provisional route for `EARLY` /
+`MODEL_BASIC` collection. The immutable artifact uses the existing
+independent-Poisson specification, canonical final fixture results, a fixed
+180-day half-life and L2 penalty 1.0, and no fitted Dixon-Coles interaction.
+These hyperparameters are a conservative benchmark configuration; they were
+not selected from holdout performance.
+
+The source report preserves both facts at once: real completed fixtures can fit
+a raw baseline, while their historical M4 samples remain `MODEL_DEGRADED` and
+the canonical M6 sample remains insufficient for model selection, calibration
+or production. `MODEL_BASIC` is only the exact prospective inference route for
+currently adequate fixture features; it does not relabel the training rows.
+The artifact is therefore
+`SHADOW_ELIGIBLE`, always forecasts as `CHALLENGER`, carries
+`INSUFFICIENT_EVIDENCE_FOR_PRODUCTION`, and has calibration state
+`UNAVAILABLE`. Fixtures outside its fitted competition/team scope are skipped
+with an incompatibility reason rather than assigned fabricated priors.
+
 ## Market, decision, cost, and delta diagnostics
 
 M13 references M8 market intelligence at the prediction cutoff. Model
@@ -152,8 +175,8 @@ server-only `CRON_SECRET` and run the same internal plan.
 
 ## Honest current state
 
-The production registry remains `NO_CHAMPION / INSUFFICIENT_EVIDENCE`. No
+The production registry remains `NO_CHAMPION / INSUFFICIENT_EVIDENCE` while a
+non-production M13.1 artifact may collect raw prospective observations. No
 retrospective fixture is labeled prospective, no AI runtime is used, and no
-automatic betting or promotion exists. Empty performance state is a valid
-operational state: collection has started, but completed evaluable fixtures
-may still be zero.
+automatic betting or promotion exists. Empty or small-sample performance is a
+valid operational state and must remain visibly unvalidated.

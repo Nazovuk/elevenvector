@@ -9,6 +9,14 @@ import psycopg
 import pytest
 from psycopg.types.json import Jsonb
 
+from elevenvector_quantitative.features import (
+    DATA_CONTRACT_VERSION,
+    FEATURE_SCHEMA_VERSION,
+    DataClass,
+    PredictionStage,
+)
+from elevenvector_quantitative.goal_model import GoalModelVariant
+from elevenvector_quantitative.registry import ArtifactStatus, ModelArtifact, RegistryService
 from elevenvector_quantitative.shadow import ShadowService, StageSchedulePolicy, plan_fixture
 
 pytestmark = pytest.mark.database
@@ -47,6 +55,84 @@ def seed_shadow_fixture(connection: psycopg.Connection) -> tuple[object, object,
         (season, home, away, kickoff),
     ).fetchone()[0]
     return fixture, (home, away), kickoff
+
+
+def test_m13_selects_shadow_eligible_artifact_and_persists_raw_challenger(
+    connection: psycopg.Connection,
+) -> None:
+    fixture, teams, kickoff = seed_shadow_fixture(connection)
+    competition = connection.execute(
+        """SELECT season.competition_id FROM fixtures AS fixture
+           JOIN competition_seasons AS season
+             ON season.id = fixture.competition_season_id
+           WHERE fixture.id = %s""",
+        (fixture,),
+    ).fetchone()[0]
+    artifact = RegistryService(connection).register_challenger(
+        ModelArtifact.create(
+            model_variant=GoalModelVariant.INDEPENDENT_POISSON,
+            training_cutoff=kickoff - timedelta(days=2),
+            training_data_fingerprint=f"m13-1-{fixture}",
+            feature_schema_version=FEATURE_SCHEMA_VERSION,
+            data_contract_version=DATA_CONTRACT_VERSION,
+            data_class=DataClass.MODEL_DEGRADED,
+            prediction_stage=PredictionStage.EARLY,
+            fitting_configuration={
+                "permission": "SHADOW_ONLY",
+                "evidence_classification": "INSUFFICIENT_EVIDENCE_FOR_PRODUCTION",
+            },
+            hyperparameters={"half_life_days": 180.0, "l2_penalty": 1.0},
+            fitted_parameters={
+                "competition_intercepts": {str(competition): 0.0},
+                "home_advantages": {str(competition): 0.1},
+                "attack": {str(teams[0]): 0.1, str(teams[1]): -0.1},
+                "defence": {str(teams[0]): 0.0, str(teams[1]): 0.0},
+                "rho": 0.0,
+            },
+            source_evaluation_report_id=f"m13-1-report-{fixture}",
+            source_evaluation_report_hash=f"m13-1-report-{fixture}",
+            code_commit="m13-1-test",
+            status=ArtifactStatus.SHADOW_ELIGIBLE,
+        )
+    )
+    connection.commit()
+    now = kickoff - timedelta(hours=47)
+    plan = next(
+        item for item in plan_fixture(fixture, kickoff, now) if item.stage is PredictionStage.EARLY
+    )
+    provider_requests_before = connection.execute(
+        "SELECT count(*) FROM provider_requests"
+    ).fetchone()[0]
+    created = ShadowService(connection).capture_plan(plan, now=now, code_commit="m13-1-test")
+    connection.commit()
+    assert len(created) == 1
+    assert connection.execute(
+        """SELECT observation.registry_role, prediction.calibration_state,
+                  observation.prospective_valid, prediction.prediction_timestamp
+           FROM prospective_observations AS observation
+           JOIN prediction_snapshots AS prediction
+             ON prediction.id = observation.prediction_snapshot_id
+           WHERE observation.model_artifact_id = %s""",
+        (artifact.id,),
+    ).fetchone() == ("CHALLENGER", "UNAVAILABLE", True, now)
+    assert plan.due_at < now
+    assert (
+        connection.execute(
+            "SELECT count(*) FROM champion_assignments WHERE model_artifact_id = %s",
+            (artifact.id,),
+        ).fetchone()[0]
+        == 0
+    )
+    assert (
+        connection.execute("SELECT count(*) FROM provider_requests").fetchone()[0]
+        == provider_requests_before
+    )
+    with pytest.raises(ValueError, match="STAGE_WINDOW_CLOSED"):
+        ShadowService(connection).capture_plan(
+            plan,
+            now=kickoff,
+            code_commit="m13-1-test",
+        )
 
 
 def test_m13_run_persistence_and_outcome_join_are_append_only(

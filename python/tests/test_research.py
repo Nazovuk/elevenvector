@@ -27,10 +27,12 @@ from elevenvector_quantitative.research import (
     binary_brier,
     binary_log_loss,
     build_evaluation_report,
+    build_shadow_activation_report,
     build_walk_forward_plan,
     evaluate_predictions,
     fit_goal_parameters,
     fit_platt_calibrator,
+    fit_provisional_shadow_goal_parameters,
     fit_temperature_calibrator,
     isotonic_candidate_status,
     multiclass_brier,
@@ -124,6 +126,33 @@ def test_walk_forward_is_chronological_deterministic_and_isolates_holdout() -> N
         assert list(fold.training_samples) == sorted(
             fold.training_samples, key=lambda value: value.kickoff
         )
+
+
+def test_provisional_shadow_fit_uses_real_results_without_claiming_selection() -> None:
+    values = tuple(
+        replace(
+            sample(index),
+            m5_input=None,
+            data_class=DataClass.MODEL_DEGRADED,
+            status=ResearchStatus.INSUFFICIENT_FEATURES,
+            reason="competition history unavailable at historical cutoff",
+        )
+        for index in range(6)
+    )
+    report = build_shadow_activation_report(samples=values, code_commit="m13-1-test")
+    first = fit_provisional_shadow_goal_parameters(values)
+    second = fit_provisional_shadow_goal_parameters(tuple(reversed(values)))
+    activation = report["shadow_activation"]
+    assert first == second
+    assert first.rho == 0.0
+    assert first.training_cutoff == max(value.target_observed_at for value in values)
+    assert activation["fit_sample_count"] == 6
+    assert activation["m6_eligible_sample_count"] == 0
+    assert activation["model_variant"] == "INDEPENDENT_POISSON"
+    assert activation["permission"] == "SHADOW_ONLY"
+    assert activation["production_promotion_allowed"] is False
+    assert activation["performance_claimed"] is False
+    assert activation["calibration_state"] == "UNAVAILABLE"
 
 
 def test_walk_forward_never_splits_simultaneous_kickoffs_or_exposes_shuffle() -> None:
