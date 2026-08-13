@@ -1115,7 +1115,10 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
          FROM targets target LEFT JOIN LATERAL (
            SELECT * FROM feature_snapshots feature WHERE feature.fixture_id = target.id
              AND feature.prediction_timestamp = target.kickoff_at - INTERVAL '1 minute'
-             AND feature.prediction_stage = 'EARLY' ORDER BY feature.created_at DESC LIMIT 1
+             AND feature.prediction_stage = 'EARLY'
+             AND feature.feature_schema_version = 'features-v1.1.0'
+             AND feature.data_contract_version = 'data-v1.1.0-historical-availability'
+           ORDER BY feature.created_at DESC LIMIT 1
          ) feature ON TRUE
        ), classified AS (
          SELECT CASE

@@ -1732,11 +1732,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--from-date")
     parser.add_argument("--to-date")
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument(
+        "--persist-snapshots-only",
+        action="store_true",
+        help=(
+            "refresh immutable M4 cache entries for the active temporal contract "
+            "without model research"
+        ),
+    )
     parser.add_argument("--output-directory", type=Path, default=Path("data/research/reports"))
     parser.add_argument("--minimum-training-samples", type=int, default=60)
     parser.add_argument("--validation-samples", type=int, default=20)
     parser.add_argument("--final-holdout-samples", type=int, default=40)
     args = parser.parse_args(argv)
+    if args.dry_run and args.persist_snapshots_only:
+        parser.error("--dry-run and --persist-snapshots-only are mutually exclusive")
     if not args.database_url:
         parser.error("--database-url or ELEVENVECTOR_DATABASE_URL is required")
     configuration = WalkForwardConfiguration(
@@ -1747,7 +1757,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     with psycopg.connect(args.database_url) as connection:
         samples = ResearchDatasetBuilder(
-            connection, persist_feature_snapshots=not args.dry_run
+            connection, persist_feature_snapshots=args.persist_snapshots_only
         ).build(
             competition_id=args.competition_id,
             from_date=_parse_datetime(args.from_date),
@@ -1781,6 +1791,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "provider_calls": 0,
                     "eligibility_audit": audit,
                     "temporal_traces": traces,
+                },
+                indent=2,
+                sort_keys=True,
+            )
+        )
+        return 0
+    if args.persist_snapshots_only:
+        print(
+            json.dumps(
+                {
+                    "status": plan.status.value,
+                    "reason": plan.reason,
+                    "eligibility_audit": audit,
+                    "temporal_traces": traces,
+                    "provider_calls": 0,
+                    "estimated_external_cost_gbp": 0.0,
+                    "operation": "M4_SNAPSHOT_CACHE_REFRESH_ONLY",
                 },
                 indent=2,
                 sort_keys=True,
