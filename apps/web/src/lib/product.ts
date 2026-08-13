@@ -23,10 +23,14 @@ export function largestDisagreement(values: IntelligenceView[]): IntelligenceVie
     }, null);
 }
 
+export function isOneXTwoMarket(value: string): boolean {
+  return value === "MATCH_RESULT_1X2" || value === "1X2" || value === "ONE_X_TWO";
+}
+
 export function orderedOneXTwo(values: IntelligenceView[]): IntelligenceView[] {
   const order = new Map([["HOME", 0], ["DRAW", 1], ["AWAY", 2]]);
   return values
-    .filter((value) => (value.market === "1X2" || value.market === "ONE_X_TWO") && order.has(value.outcome))
+    .filter((value) => isOneXTwoMarket(value.market) && order.has(value.outcome))
     .toSorted((left, right) => (order.get(left.outcome) ?? 9) - (order.get(right.outcome) ?? 9));
 }
 

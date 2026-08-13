@@ -75,7 +75,8 @@ def test_difference_selection_human_terms_and_compact_missing_states() -> None:
     assert 'value === "RAW" ? "Uncalibrated"' in formatting
     assert "<strong>XI</strong><span>Not available</span>" in detail
     assert "No canonical meetings" in detail
-    assert 'value.market === "1X2" || value.market === "ONE_X_TWO"' in product
+    assert 'value === "MATCH_RESULT_1X2"' in product
+    assert "isOneXTwoMarket(value.market)" in product
 
 
 def test_why_is_deterministic_model_linked_and_parity_guarded() -> None:
