@@ -1053,22 +1053,20 @@ class BootstrapExecutor:
         limits = {"highlightly": (100, 20), "odds_api_io": (500, 100), "the_odds_api": (500, 250)}
         for name, provider in provider_map.items():
             used, cache_hits, requests = rows.get(name, (0, 0, 0))
-            limit, reserve = limits[name]
-            remaining = max(0, limit - used)
-            status = CostStatus.RESERVE_PRESSURE if remaining <= reserve else CostStatus.OK
+            _, reserve = limits[name]
             service.persist_cost_summary(
                 run.id,
                 ProviderCostSummary(
                     provider,
                     used,
                     planned[name],
-                    remaining,
+                    None,
                     reserve,
                     cache_hits,
                     requests,
                     0,
                     Decimal("0.00"),
-                    status,
+                    CostStatus.UNKNOWN_QUOTA,
                 ),
             )
 
