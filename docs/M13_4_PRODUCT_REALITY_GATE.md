@@ -123,3 +123,36 @@ Production acceptance additionally requires live read-only inspection of Today
 Production, Today Shadow, Top Shadow, Decisions Shadow, Markets Shadow, at least
 five Shadow fixture details and Performance. The gate fails if those Shadow
 surfaces do not show real persisted percentages, prices, edge and EV.
+
+## Production Reality Gate acceptance — 2026-08-13
+
+The governed artifact registered as
+`c63e9e8b-1546-525e-818e-63884b35e941` and the live scheduler/materializer
+improved the exact next-12 window from 1/12 to 9/12 Shadow forecasts. William
+Hill evidence remained 12/12; forecast-plus-William-Hill overlap,
+model-versus-market coverage and Shadow decision coverage each reached 9/12.
+The materializer persisted 27 outcome comparisons and 27 decisions, all
+`PASS_DATA` because FEQ is currently too low. No production champion was
+assigned and no Shadow decision became actionable.
+
+The forecasted fixtures were Reims–Dunkerque, Red Star–Sochaux, Annecy–Rodez,
+Grenoble–Metz, Nancy–Montpellier, Saint-Étienne–Clermont,
+Guingamp–Boulogne, Laval–Nantes and Dijon–Pau. Exact non-forecast reasons were:
+
+- Wolves–Blackburn — `TEAM_HISTORY_UNAVAILABLE`;
+- Cardiff–Wrexham — `TEAM_HISTORY_UNAVAILABLE`;
+- Kaiserslautern–Karlsruhe — `EARLY_WINDOW_NOT_OPEN`.
+
+The production Vercel deployment passed Chromium inspection on Today in both
+modes, Top Shadow, Decisions Shadow, Markets Shadow, Performance and five
+Shadow fixture details. Those details visibly exposed 1X2, BTTS, O/U, William
+Hill fair probability, offered/model fair odds, edge and EV. Today Production
+showed zero forecasts and no Shadow substitution. Browser console errors were
+zero. Persisted provider usage was 87 requests / 86 units both before and after
+the inspection, and Chromium observed no provider request from rendering.
+
+The final product answer to the Reality Gate question is **yes**: a user can
+open ElevenVector, select Shadow, understand the model's raw view of real
+upcoming matches, compare it with William Hill, and see why every current
+decision remains non-actionable. The result is provisional intelligence, not
+validated performance, calibration or a betting recommendation.
