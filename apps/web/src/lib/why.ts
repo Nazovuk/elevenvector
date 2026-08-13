@@ -47,7 +47,7 @@ export function buildWhyModel(args: {
       detail: context ? "Objective persisted context; causal only when linked to an adjustment." : null,
     },
   ];
-  if (!prediction) return { version: VERSION, parityPassed: false, lambdaDeltaHome: null, lambdaDeltaAway: null, diagnostic: "Driver breakdown unavailable · No forecast is persisted.", signals: contextSignals };
+  if (!prediction) return { version: VERSION, parityPassed: false, baselineHeavy: false, lambdaDeltaHome: null, lambdaDeltaAway: null, diagnostic: "Driver breakdown unavailable · No forecast is persisted.", signals: contextSignals };
 
   const intercepts = numberMap(prediction.fittedParameters.competition_intercepts);
   const advantages = numberMap(prediction.fittedParameters.home_advantages);
@@ -61,7 +61,7 @@ export function buildWhyModel(args: {
   const awayDefence = defences?.[awayTeamId];
   const required = [intercept, homeAdvantage, homeAttack, awayAttack, homeDefence, awayDefence];
   if (required.some((value) => value === undefined)) {
-    return { version: VERSION, parityPassed: false, lambdaDeltaHome: null, lambdaDeltaAway: null, diagnostic: "Driver breakdown unavailable · Forecast values remain valid.", signals: contextSignals };
+    return { version: VERSION, parityPassed: false, baselineHeavy: false, lambdaDeltaHome: null, lambdaDeltaAway: null, diagnostic: "Driver breakdown unavailable · Forecast values remain valid.", signals: contextSignals };
   }
   const xiHome = prediction.xiAdjustments?.home ?? 0;
   const xiAway = prediction.xiAdjustments?.away ?? 0;
@@ -76,17 +76,19 @@ export function buildWhyModel(args: {
   const deltaHome = Math.abs(reconstructedHome - persistedHome);
   const deltaAway = Math.abs(reconstructedAway - persistedAway);
   const parityPassed = deltaHome <= PARITY_TOLERANCE && deltaAway <= PARITY_TOLERANCE;
-  if (!parityPassed) return { version: VERSION, parityPassed, lambdaDeltaHome: deltaHome, lambdaDeltaAway: deltaAway, diagnostic: "Driver breakdown unavailable · Forecast values remain valid.", signals: contextSignals };
+  if (!parityPassed) return { version: VERSION, parityPassed, baselineHeavy: false, lambdaDeltaHome: deltaHome, lambdaDeltaAway: deltaAway, diagnostic: "Driver breakdown unavailable · Forecast values remain valid.", signals: contextSignals };
 
-  const signals: WhySignalView[] = [
-    contribution("Competition scoring environment", intercept!, "Above baseline", "Below baseline"),
-    contribution("Home advantage", homeAdvantage!, "Active", "Reduced"),
-    contribution("Home attack", homeAttack!, "Above baseline", "Below baseline"),
-    contribution("Away defence", -awayDefence!, "Raises home expectation", "Suppresses home expectation"),
-    contribution("Away attack", awayAttack!, "Above baseline", "Below baseline"),
-    contribution("Home defence", -homeDefence!, "Raises away expectation", "Suppresses away expectation"),
+  const drivers: Array<{ magnitude: number; signal: WhySignalView }> = [
+    { magnitude: Math.abs(intercept!), signal: contribution("Competition scoring environment", intercept!, "Above baseline", "Below baseline") },
+    { magnitude: Math.abs(homeAdvantage!), signal: contribution("Home advantage", homeAdvantage!, "Active", "Reduced") },
+    { magnitude: Math.abs(homeAttack!), signal: contribution("Home attack", homeAttack!, "Above baseline", "Below baseline") },
+    { magnitude: Math.abs(awayDefence!), signal: contribution("Away defence", -awayDefence!, "Raises home expectation", "Suppresses home expectation") },
+    { magnitude: Math.abs(awayAttack!), signal: contribution("Away attack", awayAttack!, "Above baseline", "Below baseline") },
+    { magnitude: Math.abs(homeDefence!), signal: contribution("Home defence", -homeDefence!, "Raises away expectation", "Suppresses away expectation") },
   ];
-  if (prediction.xiAdjustments) signals.push(contribution("XI adjustment", xiHome - xiAway, "Raises home balance", "Raises away balance"));
-  if (prediction.contextAdjustments) signals.push(contribution("Objective context adjustment", contextHome - contextAway, "Raises home balance", "Raises away balance"));
-  return { version: VERSION, parityPassed, lambdaDeltaHome: deltaHome, lambdaDeltaAway: deltaAway, diagnostic: null, signals: [...signals, ...contextSignals] };
+  if (prediction.xiAdjustments) drivers.push({ magnitude: Math.abs(xiHome - xiAway), signal: contribution("XI adjustment", xiHome - xiAway, "Raises home balance", "Raises away balance") });
+  if (prediction.contextAdjustments) drivers.push({ magnitude: Math.abs(contextHome - contextAway), signal: contribution("Objective context adjustment", contextHome - contextAway, "Raises home balance", "Raises away balance") });
+  const baselineHeavy = [homeAttack!, awayAttack!, homeDefence!, awayDefence!].every((value) => Math.abs(value) <= 1e-10);
+  const signals = drivers.toSorted((left, right) => right.magnitude - left.magnitude).map((item) => item.signal);
+  return { version: VERSION, parityPassed, baselineHeavy, lambdaDeltaHome: deltaHome, lambdaDeltaAway: deltaAway, diagnostic: null, signals: [...signals, ...contextSignals] };
 }

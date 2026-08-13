@@ -38,10 +38,55 @@ def test_today_integrates_opportunities_and_starts_with_fixture_board() -> None:
 
 def test_card_keeps_core_mobile_decision_hierarchy_and_ev_is_not_hero() -> None:
     source = read("components/fixture-intelligence-card.tsx")
-    for marker in ("card-probabilities", "card-disagreement", "card-trust", "card-decision"):
+    markers = (
+        "fixture-card-teams",
+        "card-model-market",
+        "card-disagreement",
+        "card-trust",
+        "card-decision",
+    )
+    for marker in markers:
         assert marker in source
-    assert "formatEv" not in source
+    positions = [source.index(marker) for marker in markers]
+    assert positions == sorted(positions)
+    assert "ranked && comparison?.expectedValue" in source
+    assert 'className="card-ev"' in source
     assert "Football evidence" in source and "Market evidence" in source
+
+
+def test_card_v2_compares_probability_to_probability_and_synthesizes_decision() -> None:
+    card = read("components/fixture-intelligence-card.tsx")
+    assert "ElevenVector and William Hill fair probabilities" in card
+    assert "marketFairProbabilities" in card
+    assert ">WH fair<" in card
+    assert "Largest disagreement" in card and "Ranked opportunity" in card
+    assert "decisionHeading" in card and "decisionDetail" in card
+    assert "decisionReasonSentence" in card
+    assert "combined confidence" not in card.lower()
+
+
+def test_evidence_is_separate_numeric_and_market_quality_is_not_actionability() -> None:
+    card = read("components/fixture-intelligence-card.tsx")
+    formatting = read("lib/format.ts")
+    ui = read("components/ui.tsx")
+    assert 'label="Football evidence" value={fixture.feq} kind="FEQ"' in card
+    assert 'label="Market evidence" value={fixture.baq} kind="BAQ"' in card
+    assert "`${Math.round(value)} / 100 · ${qualityLabel(value, kind)}`" in formatting
+    assert 'return "Not actionable"' not in formatting
+    assert 'return "Watch only"' not in formatting
+    assert 'role="meter"' in ui
+
+
+def test_governance_copy_is_page_level_and_opportunity_rank_is_observational() -> None:
+    page = read("app/page.tsx")
+    card = read("components/fixture-intelligence-card.tsx")
+    assert "No production model is approved yet." in page
+    assert "Shadow intelligence" in page and "Unvalidated" in page
+    assert "NO_PRODUCTION_CHAMPION" not in card
+    assert "Not production validated" not in card
+    assert "by Shadow ranking" in card
+    assert "decisionReadinessLabel" in card
+    assert "No decision-ready matches" in page
 
 
 def test_drawer_uses_intercepted_route_and_replace_navigation() -> None:
@@ -88,8 +133,23 @@ def test_why_is_deterministic_model_linked_and_parity_guarded() -> None:
     assert "intercept! + homeAdvantage! + homeAttack! - awayDefence!" in why
     assert "intercept! + awayAttack! - homeDefence!" in why
     assert "Driver breakdown unavailable · Forecast values remain valid." in why
+    assert "baselineHeavy" in why
+    assert ".every((value) => Math.abs(value) <= 1e-10)" in why
+    assert "toSorted((left, right) => right.magnitude - left.magnitude)" in why
+    assert "Baseline-heavy forecast" in read("components/match-intelligence.tsx")
     assert "artifact.fitted_parameters" in db
     assert "prediction.feature_snapshot_id" in db
+
+
+def test_drawer_top_is_one_decision_cockpit_with_one_action_to_why() -> None:
+    detail = read("components/match-intelligence.tsx")
+    assert 'className="decision-cockpit"' in detail
+    assert "cockpit-decision" in detail
+    assert "cockpit-comparison" in detail
+    assert "cockpit-difference" in detail
+    assert "cockpit-evidence" in detail
+    assert 'href="#why-model"' in detail
+    assert 'id="why-model"' in detail
 
 
 def test_rendering_has_no_provider_acquisition_or_client_secret() -> None:

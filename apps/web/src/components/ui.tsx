@@ -3,7 +3,7 @@ import type { Route } from "next";
 import type { ReactNode } from "react";
 
 import { Badge } from "@/components/badge";
-import { displayTime, formatEdgePp, formatEv, formatPercent, formatQuality, humanize, reasonLabel } from "@/lib/format";
+import { displayTime, formatEdgePp, formatEv, formatPercent, formatQuality, humanize, qualityLabel, qualityScore, reasonLabel } from "@/lib/format";
 import type { DailyFixture, DatabaseState } from "@/lib/types";
 import type { ProductMode } from "@/lib/filters";
 
@@ -46,5 +46,14 @@ export function FixtureRow({ fixture, mode = "PRODUCTION" }: { fixture: DailyFix
 
 export function QualityBar({ label, value, kind }: { label: string; value: number | null; kind: "FEQ" | "BAQ" }) {
   const normalized = value === null ? 0 : Math.max(0, Math.min(100, value));
-  return <div className="quality-block"><div><span>{label}</span><strong>{formatQuality(value, kind)}</strong></div><div className="quality-track" role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={value ?? undefined}><i style={{ width: `${normalized}%` }} /></div></div>;
+  return <div className="quality-block"><div><span>{label}</span><strong>{qualityScore(value, kind)}</strong></div><div className={`quality-track quality-${kind.toLowerCase()}`} role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={value ?? undefined}><i style={{ width: `${normalized}%` }} /></div></div>;
+}
+
+export function CompactEvidenceMeter({ label, value, kind }: { label: string; value: number | null; kind: "FEQ" | "BAQ" }) {
+  const normalized = value === null ? 0 : Math.max(0, Math.min(100, value));
+  return <div className="compact-evidence-meter">
+    <span>{label}</span>
+    <strong>{value === null ? "—" : Math.round(value)} <small>{qualityLabel(value, kind)}</small></strong>
+    <i className={`quality-track quality-${kind.toLowerCase()}`} role="meter" aria-label={label} aria-valuemin={0} aria-valuemax={100} aria-valuenow={value ?? undefined}><b style={{ width: `${normalized}%` }} /></i>
+  </div>;
 }

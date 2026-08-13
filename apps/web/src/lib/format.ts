@@ -116,12 +116,12 @@ export function formatQuality(value: number | null, kind: "FEQ" | "BAQ"): string
               ? "Low"
               : "Very low"
       : value >= 85
-        ? "Execution ready"
+        ? "Strong"
         : value >= 70
           ? "Good"
           : value >= 55
-            ? "Watch only"
-            : "Not actionable";
+            ? "Fair"
+            : "Weak";
   return `${Math.round(value)} · ${band}`;
 }
 
@@ -136,8 +136,12 @@ export function qualityLabel(value: number | null, kind: "FEQ" | "BAQ"): string 
   }
   if (value >= 85) return "Strong";
   if (value >= 70) return "Good";
-  if (value >= 55) return "Watch only";
-  return "Not actionable";
+  if (value >= 55) return "Fair";
+  return "Weak";
+}
+
+export function qualityScore(value: number | null, kind: "FEQ" | "BAQ"): string {
+  return value === null ? "Unavailable" : `${Math.round(value)} / 100 · ${qualityLabel(value, kind)}`;
 }
 
 export function decisionLabel(value: string | null): string {
@@ -152,6 +156,57 @@ export function decisionLabel(value: string | null): string {
     ACTIONABLE: "Actionable",
   };
   return labels[value] ?? humanize(value);
+}
+
+export function decisionHeading(value: string | null): string {
+  if (value?.startsWith("PASS")) return "PASS";
+  if (value === "WATCH") return "WATCH";
+  if (value === "CANDIDATE") return "CANDIDATE";
+  if (value === "ACTIONABLE") return "ACTIONABLE";
+  return "NOT ASSESSED";
+}
+
+export function decisionDetail(value: string | null): string {
+  const labels: Record<string, string> = {
+    PASS_DATA: "Evidence too weak",
+    PASS_MARKET: "Market evidence incomplete",
+    PASS_NO_EDGE: "No qualifying disagreement",
+    PASS_UNCERTAINTY: "Uncertainty too high",
+    WATCH: "Monitor for stronger evidence",
+    CANDIDATE: "Meets current candidate semantics",
+    ACTIONABLE: "Production policy gates passed",
+  };
+  return labels[value ?? ""] ?? "No decision snapshot";
+}
+
+export function decisionReadinessLabel(value: string | null): string {
+  if (value?.startsWith("PASS") || !value || value === "NO_DECISION") return "Not decision-ready";
+  if (value === "WATCH") return "Monitor";
+  if (value === "CANDIDATE") return "Candidate only";
+  return value === "ACTIONABLE" ? "Decision-ready" : "Not decision-ready";
+}
+
+export function decisionReasonSentence(args: {
+  decisionState: string | null;
+  edgePp: number | null;
+  feq: number | null;
+  baq: number | null;
+  forecastUnavailableReason?: string | null;
+}): string {
+  const { decisionState, edgePp, feq, baq, forecastUnavailableReason } = args;
+  if (forecastUnavailableReason) return `Forecast unavailable because ${reasonLabel(forecastUnavailableReason).toLowerCase()}.`;
+  const magnitude = disagreementLabel(edgePp);
+  if (decisionState === "PASS_DATA") {
+    if (edgePp !== null && Math.abs(edgePp) < 3) return `Model is close to William Hill; football evidence is ${qualityLabel(feq, "FEQ").toLowerCase()}.`;
+    if (edgePp !== null) return `${magnitude}, but football evidence is ${qualityLabel(feq, "FEQ").toLowerCase()}.`;
+    return "Football evidence is insufficient for a decision.";
+  }
+  if (decisionState === "PASS_MARKET") return `${magnitude}; market evidence is ${qualityLabel(baq, "BAQ").toLowerCase()}.`;
+  if (decisionState === "PASS_NO_EDGE") return "Model is close to William Hill; no qualifying disagreement.";
+  if (decisionState === "PASS_UNCERTAINTY") return "The discrepancy is observational because forecast uncertainty is not validated.";
+  if (decisionState === "WATCH") return `${magnitude}; monitor for stronger or fresher evidence.`;
+  if (decisionState === "CANDIDATE") return `${magnitude}; current persisted policy marks this as a candidate.`;
+  return "No persisted decision assessment is available.";
 }
 
 export function probabilitySourceLabel(value: string | null): string {

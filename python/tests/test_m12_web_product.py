@@ -15,8 +15,8 @@ def test_today_is_real_data_filtered_product_screen() -> None:
     db = read("lib/db.ts")
     assert "getDailyFixtures" in source
     assert all(name in source for name in ("competition", "wh", "decision", "prediction", "market"))
-    assert "Production model not yet approved" in source
-    assert "No Shadow values are substituted" in source
+    assert "No production model is approved yet." in source
+    assert "William Hill prices remain available." in source
     assert "FixtureIntelligenceCard" in source
     assert 'decisionState: row.decision_state ?? "NO_DECISION"' in db
 

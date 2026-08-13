@@ -54,6 +54,26 @@ More menu. `/top` is a compatibility redirect to Today Opportunities.
 - There is no schema migration and no dependency change.
 - External monetary cost is `£0.00`.
 
+## Decision UX refinement
+
+The canonical card now presents ElevenVector and de-vigged William Hill fair
+probabilities as the primary comparison, followed by an explicitly labelled
+largest disagreement or persisted ranked opportunity. FEQ and BAQ use separate
+numeric meters; BAQ describes market-data quality rather than actionability.
+The persisted decision remains the only readiness conclusion, with one
+deterministic reason sentence and EV rendered only as secondary opportunity
+detail.
+
+Production governance copy appears once at page level. Production fixture
+cards retain William Hill and context state with one compact unavailable-model
+conclusion. Shadow cards rely on the persistent page treatment instead of
+repeating mode warnings.
+
+The drawer begins with one Decision Cockpit and an anchor to deterministic
+Why. Active model drivers are ordered by absolute linked contribution. A
+`Baseline-heavy forecast` note appears only when lambda parity passes and all
+linked team attack/defence effects are mathematically neutral.
+
 ## Executable verification
 
 The milestone adds source-contract tests for navigation, Today ordering,

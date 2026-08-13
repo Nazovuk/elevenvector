@@ -2,11 +2,15 @@ import type { Route } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 
-import { QualityBar } from "@/components/ui";
+import { CompactEvidenceMeter, QualityBar } from "@/components/ui";
 import { getDailyFixtures, getFixtureDetail, getTopSelections } from "@/lib/db";
 import { filterFixtures, one, productMode } from "@/lib/filters";
 import {
+  decisionDetail,
+  decisionHeading,
   decisionLabel,
+  decisionReadinessLabel,
+  decisionReasonSentence,
   disagreementLabel,
   displayTime,
   displayTimestamp,
@@ -16,7 +20,6 @@ import {
   formatPercent,
   outcomeLabel,
   probabilitySourceLabel,
-  qualityLabel,
   reasonLabel,
   resultLabel,
 } from "@/lib/format";
@@ -67,17 +70,17 @@ export async function MatchIntelligence({ fixtureId, searchParams, embedded = fa
   const universe = board ? fixtureUniverse(filterFixtures(board[0].data, filters), boardView(one(searchParams.view)), board[1].data) : [];
   const neighbours = neighbourFixtures(universe, fixtureId);
   const wh = markets.find((market) => isOneXTwoMarket(market.market)) ?? null;
-  const reason = latestDecision?.reasonCodes[0] ?? fixture.forecastUnavailableReason ?? "NO_DECISION_SNAPSHOT";
   const why = buildWhyModel({ prediction, competitionId: fixture.competitionId, homeTeamId: fixture.homeTeamId, awayTeamId: fixture.awayTeamId, schedule, context });
   const expectedTotal = prediction ? (prediction.lambdas.home ?? 0) + (prediction.lambdas.away ?? 0) : null;
   const closeHref = todayHref(query, fixtureId);
   const productionQuery = new URLSearchParams(query); productionQuery.delete("mode");
   const shadowQuery = new URLSearchParams(query); shadowQuery.set("mode", "SHADOW");
+  const decisionReason = decisionReasonSentence({ decisionState: fixture.decisionState, edgePp: largest?.edgePp ?? null, feq: fixture.feq, baq: fixture.baq, forecastUnavailableReason: prediction ? null : fixture.forecastUnavailableReason });
 
   return <article className={`match-intelligence ${embedded ? "match-intelligence-embedded" : "match-intelligence-page"}`}>
     <header className="intelligence-header">
       <div className="intelligence-kicker"><span>{fixture.competition}</span><time>{displayTime(fixture.kickoffAt)}</time><nav className="drawer-mode-control" aria-label="Fixture product mode"><Link href={matchHref(fixtureId, productionQuery) as Route} replace scroll={false} aria-current={mode === "PRODUCTION" ? "page" : undefined}>Production</Link><Link href={matchHref(fixtureId, shadowQuery) as Route} replace scroll={false} aria-current={mode === "SHADOW" ? "page" : undefined}>Shadow</Link></nav>{mode === "SHADOW" ? <span className="mode-shadow">Not production validated</span> : null}</div>
-      <div className="intelligence-title-row"><div><h1>{fixture.homeTeam} <span>—</span> {fixture.awayTeam}</h1><p>{decisionLabel(fixture.decisionState)} · Football evidence {qualityLabel(fixture.feq, "FEQ")}</p></div>{!embedded ? <Link href={closeHref as Route}>← Today</Link> : null}</div>
+      <div className="intelligence-title-row"><div><h1>{fixture.homeTeam} <span>—</span> {fixture.awayTeam}</h1><p>{decisionHeading(fixture.decisionState)} · {decisionDetail(fixture.decisionState)}</p></div>{!embedded ? <Link href={closeHref as Route}>← Today</Link> : null}</div>
       <nav className="fixture-neighbours" aria-label="Fixture navigation">
         {neighbours.previous ? <Link href={matchHref(neighbours.previous.id, query) as Route} replace scroll={false} aria-label={`Previous match, ${neighbours.previous.homeTeam} versus ${neighbours.previous.awayTeam}`}>← Previous</Link> : <span aria-disabled="true">← Previous</span>}
         <span>{universe.length ? `${universe.findIndex((item) => item.id === fixtureId) + 1} / ${universe.length}` : "Direct view"}</span>
@@ -85,19 +88,19 @@ export async function MatchIntelligence({ fixtureId, searchParams, embedded = fa
       </nav>
     </header>
 
-    <section className="decision-strip" aria-label="Match decision summary">
-      <div className="decision-strip-main"><span className="section-label">Decision</span><strong>{decisionLabel(fixture.decisionState)}</strong><p>{reasonLabel(reason)}</p></div>
-      <div><span className="section-label">ElevenVector</span><div className="strip-values">{(["HOME", "DRAW", "AWAY"] as const).map((outcome) => <span key={outcome}>{outcome[0]} <strong>{prediction ? formatPercent(outcomeProbability(prediction.probabilities, outcome), 0) : "—"}</strong></span>)}</div><small>{prediction ? probabilitySourceLabel(prediction.probabilitySource) : reasonLabel(fixture.forecastUnavailableReason)}</small></div>
-      <div><span className="section-label">William Hill fair</span><div className="strip-values">{(["HOME", "DRAW", "AWAY"] as const).map((outcome) => <span key={outcome}>{outcome[0]} <strong>{formatPercent(wh?.fairProbabilities?.[outcome] ?? null, 0)}</strong></span>)}</div><small>Offered H {formatDecimal(wh?.odds.HOME ?? null)} · D {formatDecimal(wh?.odds.DRAW ?? null)} · A {formatDecimal(wh?.odds.AWAY ?? null)}</small></div>
-      <div className="strip-difference"><span className="section-label">Largest disagreement</span><strong>{largest ? `${outcomeLabel(largest.outcome)} ${formatEdgePp(largest.edgePp)}` : "Unavailable"}</strong><p>{largest ? disagreementLabel(largest.edgePp) : "No model-market comparison"}</p>{largest?.expectedValue !== null && largest ? <small>Raw EV {formatEv(largest.expectedValue)} · secondary arithmetic</small> : null}</div>
-      <div><span className="section-label">Evidence</span><strong>Football {qualityLabel(fixture.feq, "FEQ")}</strong><p>Market {qualityLabel(fixture.baq, "BAQ")}</p></div>
+    <section className="decision-cockpit" aria-label="Match decision cockpit">
+      <div className="cockpit-decision"><div><span className="section-label">Decision</span><strong>{decisionHeading(fixture.decisionState)}</strong><span>{decisionDetail(fixture.decisionState)}</span></div><p>{decisionReason}</p><a href="#why-model">Why ↓</a></div>
+      <div className="cockpit-comparison"><span className="section-label">Model vs market</span><div className="cockpit-probabilities"><strong>ElevenVector</strong>{(["HOME", "DRAW", "AWAY"] as const).map((outcome) => <span key={outcome}>{outcome[0]} <b>{prediction ? formatPercent(outcomeProbability(prediction.probabilities, outcome), 0) : "—"}</b></span>)}</div><div className="cockpit-probabilities"><strong>WH fair</strong>{(["HOME", "DRAW", "AWAY"] as const).map((outcome) => <span key={outcome}>{outcome[0]} <b>{formatPercent(wh?.fairProbabilities?.[outcome] ?? null, 0)}</b></span>)}</div><small>WH odds {formatDecimal(wh?.odds.HOME ?? null)} · {formatDecimal(wh?.odds.DRAW ?? null)} · {formatDecimal(wh?.odds.AWAY ?? null)}</small></div>
+      <div className="cockpit-difference"><span className="section-label">Primary disagreement</span><strong>{largest ? `${outcomeLabel(largest.outcome)} ${formatEdgePp(largest.edgePp)}` : "Unavailable"}</strong><span>{largest ? disagreementLabel(largest.edgePp) : "No model-market comparison"}</span>{rankedComparison && largest && rankedComparison.id !== largest.id ? <small>Ranked: {outcomeLabel(rankedComparison.outcome)} {formatEdgePp(rankedComparison.edgePp)}</small> : null}{largest?.expectedValue !== null && largest ? <small className="cockpit-ev">Raw EV {formatEv(largest.expectedValue)} · secondary</small> : null}</div>
+      <div className="cockpit-evidence"><span className="section-label">Evidence and readiness</span><CompactEvidenceMeter label="Football" value={fixture.feq} kind="FEQ"/><CompactEvidenceMeter label="Market" value={fixture.baq} kind="BAQ"/><strong>{decisionReadinessLabel(fixture.decisionState)}</strong></div>
     </section>
 
     {!prediction ? <div className="compact-unavailable"><strong>Forecast · {reasonLabel(fixture.forecastUnavailableReason)}</strong><span>William Hill and objective context remain available below.</span></div> : null}
 
-    <section className="intelligence-section why-section">
+    <section className="intelligence-section why-section" id="why-model">
       <div className="intelligence-section-heading"><div><span className="section-label">Deterministic explanation</span><h2>Why ElevenVector sees it this way</h2></div><span className={why.parityPassed ? "parity-pass" : "parity-limited"}>{why.parityPassed ? "Model parity verified" : "Causal detail limited"}</span></div>
       {why.diagnostic ? <p className="compact-unavailable">{why.diagnostic}</p> : null}
+      {why.baselineHeavy ? <div className="baseline-heavy-note"><strong>Baseline-heavy forecast</strong><span>Team attack and defence contributions are neutral in the linked artifact; pooled competition and home effects dominate.</span></div> : null}
       <div className="why-grid">{why.signals.map((signal) => <div className="why-signal" key={`${signal.label}-${signal.role}`}><span className={`direction direction-${signal.direction.toLowerCase()}`} aria-hidden="true">{signal.direction === "UP" ? "↑" : signal.direction === "DOWN" ? "↓" : signal.direction === "NEUTRAL" ? "→" : "·"}</span><div><strong>{signal.label}</strong><span>{signal.state}</span>{signal.detail ? <small>{signal.detail}</small> : null}</div><em>{signal.role === "MODEL_DRIVER" ? "Model driver" : signal.role === "CONTEXT_ONLY" ? "Context only" : signal.role === "UNAVAILABLE" ? "Unavailable" : "Not applicable"}</em></div>)}</div>
     </section>
 

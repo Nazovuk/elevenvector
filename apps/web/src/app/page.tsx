@@ -50,15 +50,16 @@ export default async function TodayPage({ searchParams }: { searchParams: Search
   const competitions = unique(fixtures.data.map((fixture) => fixture.competition));
   const forecastCount = fixtures.data.filter((fixture) => fixture.predictionStage).length;
   const whCount = fixtures.data.filter((fixture) => fixture.marketAvailable).length;
+  const decisionReadyOpportunity = opportunities.data.some((item) => item.state === "WATCH" || item.state === "CANDIDATE" || item.state === "ACTIONABLE");
 
   return <div className="decision-board">
     <TodayControls selectedDate={selectedDate} mode={mode} view={view} competitions={competitions} query={query} filters={filters} />
-    {mode === "SHADOW" ? <div className="shadow-notice"><strong>Shadow</strong><span>Not production validated · Uncalibrated challenger forecasts</span></div> : champion.data.availability === "NO_CHAMPION" ? <div className="production-notice"><strong>Production model not yet approved</strong><span>No Shadow values are substituted.</span></div> : null}
+    {mode === "SHADOW" ? <div className="shadow-notice"><strong>Shadow intelligence</strong><span>Unvalidated</span></div> : champion.data.availability === "NO_CHAMPION" ? <div className="production-notice"><strong>No production model is approved yet.</strong><span>William Hill prices remain available.</span></div> : null}
     <div className="board-summary" aria-label="Today summary">
       <span>{fixtures.data.length} matches</span><i>·</i><span>{forecastCount} forecasts</span><i>·</i><span>{whCount} WH prices</span><i>·</i><span>{opportunities.data.length} {mode.toLowerCase()} opportunities</span><i>·</i><span>£0.00</span>
     </div>
     {visible.length ? <section className="fixture-board" aria-label={view === "opportunities" ? "Opportunities" : "All matches"}>
-      <div className="fixture-board-heading"><h1>{view === "opportunities" ? "Opportunities" : "Today’s matches"}</h1><span>{visible.length} shown</span></div>
+      <div className="fixture-board-heading"><div><h1>{view === "opportunities" ? "Opportunities" : "Today’s matches"}</h1>{view === "opportunities" ? <p>{decisionReadyOpportunity ? "Persisted policy ranking; decision state remains authoritative." : "No decision-ready matches · Persisted Shadow rankings shown as observational disagreements."}</p> : null}</div><span>{visible.length} shown</span></div>
       <div className="fixture-card-list">{visible.map((fixture) => { const ranks = rankedByFixture.get(fixture.id) ?? []; return <FixtureIntelligenceCard fixture={fixture} mode={mode} query={query} ranked={view === "opportunities" ? ranks[0] : undefined} alternates={view === "opportunities" ? ranks.slice(1) : undefined} key={fixture.id} />; })}</div>
     </section> : fixtures.data.length ? <div className="compact-board-empty"><strong>{view === "opportunities" ? "No matches pass the current opportunity policy." : "No matches match these filters."}</strong><span>{view === "opportunities" && mode === "PRODUCTION" ? "Production remains empty until a model is independently approved." : "Adjust the current Today controls to widen the fixture universe."}</span></div> : <EmptyState title="No canonical fixtures are loaded for this date." body={fixtures.databaseState === "CONNECTED" ? "Use the date controls to inspect another persisted fixture day." : fixtures.message ?? "Persisted fixture state is unavailable."} databaseState={fixtures.databaseState} />}
   </div>;

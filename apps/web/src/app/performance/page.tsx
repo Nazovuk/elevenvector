@@ -13,12 +13,13 @@ export default async function PerformancePage() {
   const data = performance.data;
   const tooEarly = data.evaluatedObservations < data.calibrationMinimum;
   return <div className="performance-page">
-    <header className="performance-hero"><span className="eyebrow">Prospective evidence</span><h1>{tooEarly ? "Too early to judge" : "Performance evidence"}</h1><p>{data.observations} real prospective forecasts captured · {data.evaluatedObservations} completed forecasts evaluated · {data.calibrationMinimum} required before calibration assessment.</p><strong>No production model is approved. Shadow evidence cannot promote itself.</strong></header>
+    <header className="performance-hero"><span className="eyebrow">Prospective evidence</span><h1>{tooEarly ? "Too early to judge" : "Performance evidence"}</h1><p>{data.observations} real prospective forecasts captured · {data.evaluatedObservations} completed forecasts evaluated · {data.calibrationMinimum} required before calibration assessment.</p><strong>Current Shadow model · {system.prospective.activeShadowArtifactVersion ?? "Available"} · Uncalibrated and not production validated</strong></header>
     <div className="performance-headline">
-      <Metric label="Captured" value={data.observations} detail={`${data.validObservations} prospective-valid`} />
+      <Metric label="Prospective evidence" value={data.observations} detail={`${data.validObservations} prospective-valid`} />
       <Metric label="Evaluated" value={data.evaluatedObservations} detail={`${data.headlineEvaluations} headline-valid`} />
-      <Metric label="Evidence sufficiency" value={tooEarly ? "Insufficient" : "Sufficient"} detail={`${Math.max(0, data.calibrationMinimum - data.evaluatedObservations)} evaluations to floor`} tone="quiet" />
-      <Metric label="Current Shadow model" value={system.prospective.activeShadowArtifactVersion ?? "Available"} detail="Uncalibrated · not production validated" />
+      <Metric label="Calibration" value={tooEarly ? "Unavailable" : data.calibration.state} detail="No claim before the evidence floor" tone="quiet" />
+      <Metric label="Current coverage" value={`${coverage.data.shadowForecasts}/${coverage.data.upcomingFixtures}`} detail={`${coverage.data.williamHillPriced}/${coverage.data.upcomingFixtures} William Hill priced`} />
+      <Metric label="Validation gap" value={Math.max(0, data.calibrationMinimum - data.evaluatedObservations)} detail={`evaluations to ${data.calibrationMinimum}-sample floor`} tone="quiet" />
     </div>
     <Section title="Evidence progress" meta="next 12 persisted fixtures"><div className="coverage-strip"><span><strong>{coverage.data.shadowForecasts}/{coverage.data.upcomingFixtures}</strong> forecasts</span><span><strong>{coverage.data.williamHillPriced}/{coverage.data.upcomingFixtures}</strong> WH priced</span><span><strong>{coverage.data.shadowComparisons}/{coverage.data.upcomingFixtures}</strong> compared</span></div></Section>
     {data.evaluatedObservations === 0 ? <div className="compact-board-empty performance-empty"><strong>Performance · No completed evaluations yet</strong><span>Scores and calibration remain hidden until a genuine pre-kickoff forecast is joined to an official final result.</span></div> : <>

@@ -79,6 +79,7 @@ export interface WhySignalView {
 export interface WhyModelView {
   version: "why-presentation-v1.0.0";
   parityPassed: boolean;
+  baselineHeavy: boolean;
   lambdaDeltaHome: number | null;
   lambdaDeltaAway: number | null;
   diagnostic: string | null;
