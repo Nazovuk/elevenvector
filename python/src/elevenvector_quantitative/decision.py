@@ -114,6 +114,7 @@ class ReasonCode(StrEnum):
     CONTEXT_EVIDENCE_REQUIRED = "CONTEXT_EVIDENCE_REQUIRED"
     CONTEXT_INTEGRITY_FAILURE = "CONTEXT_INTEGRITY_FAILURE"
     CONTEXT_UNCERTAINTY_HIGH = "CONTEXT_UNCERTAINTY_HIGH"
+    SHADOW_OBSERVATIONAL_ONLY = "SHADOW_OBSERVATIONAL_ONLY"
 
 
 class RobustnessTier(StrEnum):
@@ -627,6 +628,8 @@ def evaluate_candidate(
         state, reasons = DecisionState.CANDIDATE, [ReasonCode.INSUFFICIENT_UNCERTAINTY_EVIDENCE]
     elif mode is RunMode.PRODUCTION and not evidence.production_champion_available:
         state, reasons = DecisionState.WATCH, [ReasonCode.NO_PRODUCTION_CHAMPION]
+    elif mode is RunMode.SHADOW:
+        state, reasons = DecisionState.CANDIDATE, [ReasonCode.SHADOW_OBSERVATIONAL_ONLY]
     else:
         state, reasons = DecisionState.ACTIONABLE, [ReasonCode.ELIGIBLE]
     robustness = RobustnessTier.R0

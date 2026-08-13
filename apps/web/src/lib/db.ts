@@ -16,7 +16,9 @@ import type {
   HistoryFixture,
   IntelligenceView,
   MarketView,
+  MarketComparisonView,
   PredictionView,
+  ProductCoverage,
   ProspectivePerformance,
   ScheduleView,
   SystemStatus,
@@ -125,6 +127,7 @@ interface FixtureRow extends QueryResultRow {
   opportunity_expected_value: unknown;
   xi_state: string | null;
   context_state: string | null;
+  forecast_unavailable_reason: string | null;
 }
 
 function mapFixture(row: FixtureRow): DailyFixture {
@@ -158,15 +161,19 @@ function mapFixture(row: FixtureRow): DailyFixture {
     } : null,
     xiState: row.xi_state ?? "UNAVAILABLE",
     contextState: row.context_state ?? "UNAVAILABLE",
+    forecastUnavailableReason: row.forecast_unavailable_reason,
   };
 }
 
-const FIXTURE_SELECT = `
+function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
+  const role = mode === "PRODUCTION" ? "CHAMPION" : mode === "SHADOW" ? "CHALLENGER" : "RESEARCH";
+  return `
   SELECT fixture.id, fixture.kickoff_at, fixture.fixture_status,
          fixture.home_team_id, fixture.away_team_id, competition.competition_type,
          competition.canonical_name AS competition, competition.association_code,
          home.canonical_name AS home_team, away.canonical_name AS away_team,
-         prediction.data_class, prediction.prediction_stage,
+         COALESCE(prediction.data_class, feature.data_class) AS data_class,
+         prediction.prediction_stage,
          prediction.registry_role AS prediction_role,
          prediction.probability_source, prediction.probabilities, prediction.raw_lambdas,
          COALESCE(wh.evidence_state, 'WH_ASSUMED') AS wh_state,
@@ -180,6 +187,21 @@ const FIXTURE_SELECT = `
          , opportunity.expected_value AS opportunity_expected_value
          , xi.confirmation_state AS xi_state
          , context.context_state AS context_state
+         , CASE
+             WHEN prediction.registry_role IS NOT NULL THEN NULL
+             WHEN '${mode}' = 'PRODUCTION' THEN 'NO_PRODUCTION_CHAMPION'
+             WHEN feature.data_class = 'MODEL_DEGRADED' THEN 'TEAM_HISTORY_UNAVAILABLE'
+             WHEN fixture.kickoff_at > CURRENT_TIMESTAMP + INTERVAL '48 hours'
+               THEN 'EARLY_WINDOW_NOT_OPEN'
+             WHEN feature.id IS NULL THEN 'FEATURE_SNAPSHOT_UNAVAILABLE'
+             WHEN NOT EXISTS (
+               SELECT 1 FROM model_artifacts artifact
+               WHERE artifact.status IN ('SHADOW_ELIGIBLE','PRODUCTION_ELIGIBLE')
+                 AND artifact.data_class = feature.data_class
+                 AND artifact.prediction_stage = 'EARLY'
+             ) THEN 'NO_COMPATIBLE_SHADOW_ARTIFACT'
+             ELSE 'FORECAST_NOT_CAPTURED'
+           END AS forecast_unavailable_reason
   FROM fixtures AS fixture
   JOIN competition_seasons AS season ON season.id = fixture.competition_season_id
   JOIN competitions AS competition ON competition.id = season.competition_id
@@ -191,9 +213,15 @@ const FIXTURE_SELECT = `
            COALESCE(calibrated_probabilities, raw_probabilities) AS probabilities,
            raw_lambdas
     FROM prediction_snapshots
-    WHERE fixture_id = fixture.id AND registry_role = 'CHAMPION'
+    WHERE fixture_id = fixture.id AND registry_role = '${role}'
     ORDER BY prediction_timestamp DESC, created_at DESC LIMIT 1
   ) AS prediction ON TRUE
+  LEFT JOIN LATERAL (
+    SELECT id, data_class
+    FROM feature_snapshots
+    WHERE fixture_id = fixture.id
+    ORDER BY prediction_timestamp DESC, created_at DESC LIMIT 1
+  ) AS feature ON TRUE
   LEFT JOIN LATERAL (
     SELECT evidence_state
     FROM william_hill_evidence_observations
@@ -210,7 +238,7 @@ const FIXTURE_SELECT = `
     SELECT market, outcome, edge_pp, expected_value
     FROM market_intelligence_snapshots
     WHERE fixture_id = fixture.id AND comparison_state = 'COMPARISON_AVAILABLE'
-      AND comparison_scope = 'PRODUCTION'
+      AND comparison_scope = '${mode}'
     ORDER BY edge_pp DESC NULLS LAST, created_at DESC LIMIT 1
   ) AS opportunity ON TRUE
   LEFT JOIN LATERAL (
@@ -228,18 +256,31 @@ const FIXTURE_SELECT = `
   LEFT JOIN LATERAL (
     SELECT state, mode, reason_codes, feq, baq
     FROM decision_snapshots
-    WHERE fixture_id = fixture.id AND mode = 'PRODUCTION'
+    WHERE fixture_id = fixture.id AND mode = '${mode}'
     ORDER BY decided_at DESC, created_at DESC LIMIT 1
   ) AS decision ON TRUE`;
+}
 
-export async function getDailyFixtures(day: string): Promise<DataEnvelope<DailyFixture[]>> {
+export async function getDailyFixtures(
+  day: string,
+  mode: "PRODUCTION" | "SHADOW" | "RESEARCH" = "PRODUCTION",
+): Promise<DataEnvelope<DailyFixture[]>> {
   const result = await query<FixtureRow>(
-    `${FIXTURE_SELECT}
+    `${fixtureSelect(mode)}
      WHERE (fixture.kickoff_at AT TIME ZONE 'Europe/London')::date = $1::date
      ORDER BY fixture.kickoff_at, competition.canonical_name, home.canonical_name`,
     [day],
   );
   return { ...result, data: result.data.map(mapFixture) };
+}
+
+export async function getNextFixtureDate(): Promise<DataEnvelope<string | null>> {
+  const result = await query<{ fixture_date: string | null }>(
+    `SELECT min((kickoff_at AT TIME ZONE 'Europe/London')::date)::text AS fixture_date
+     FROM fixtures
+     WHERE fixture_status IN ('SCHEDULED','POSTPONED') AND kickoff_at > CURRENT_TIMESTAMP`,
+  );
+  return { ...result, data: result.data[0]?.fixture_date ?? null };
 }
 
 interface MarketRow extends QueryResultRow {
@@ -416,6 +457,59 @@ export async function getTopSelections(
   mode = "PRODUCTION",
   day?: string,
 ): Promise<DataEnvelope<DecisionView[]>> {
+  if (mode === "SHADOW") {
+    const result = await query<DecisionRow>(
+      `WITH latest AS (
+         SELECT DISTINCT ON (intelligence.fixture_id, intelligence.market, intelligence.outcome)
+                intelligence.*
+         FROM market_intelligence_snapshots AS intelligence
+         JOIN fixtures AS fixture ON fixture.id = intelligence.fixture_id
+         WHERE intelligence.comparison_scope = 'SHADOW'
+           AND intelligence.comparison_state = 'COMPARISON_AVAILABLE'
+           AND intelligence.edge > 0 AND intelligence.expected_value > 0
+           AND fixture.kickoff_at > CURRENT_TIMESTAMP
+           AND ($1::date IS NULL OR
+                (fixture.kickoff_at AT TIME ZONE 'Europe/London')::date = $1::date)
+         ORDER BY intelligence.fixture_id, intelligence.market, intelligence.outcome,
+                  intelligence.created_at DESC
+       ), ranked AS (
+         SELECT latest.*, row_number() OVER (
+           ORDER BY edge DESC, expected_value DESC, fixture_id, market, outcome
+         ) AS opportunity_rank
+         FROM latest
+       )
+       SELECT ranked.id, ranked.fixture_id,
+              home.canonical_name || ' · ' || away.canonical_name AS fixture_label,
+              fixture.kickoff_at, competition.canonical_name AS competition,
+              ranked.market, ranked.outcome, 'SHADOW' AS mode,
+              COALESCE(decision.state, 'WATCH') AS state,
+              COALESCE(decision.reason_codes, '["INSUFFICIENT_UNCERTAINTY_EVIDENCE"]'::jsonb) AS reason_codes,
+              COALESCE(decision.robustness_tier, 'R1') AS robustness_tier,
+              decision.feq, COALESCE(decision.baq, 0) AS baq,
+              TRUE AS is_primary, ranked.opportunity_rank::int AS rank,
+              COALESCE(decision.decision_policy_version, 'decision-v1.0.0-provisional-research') AS decision_policy_version,
+              ranked.created_at AS decided_at, NULL::text AS previous_decision_id,
+              ranked.model_probability, ranked.market_fair_probability,
+              ranked.offered_decimal_odds AS offered_odds, ranked.edge,
+              ranked.expected_value,
+              'fixture:' || ranked.fixture_id::text AS correlation_group,
+              'OBSERVATIONAL' AS rank_tier, FALSE AS near_tie
+       FROM ranked
+       JOIN fixtures AS fixture ON fixture.id = ranked.fixture_id
+       JOIN competition_seasons AS season ON season.id = fixture.competition_season_id
+       JOIN competitions AS competition ON competition.id = season.competition_id
+       JOIN teams AS home ON home.id = fixture.home_team_id
+       JOIN teams AS away ON away.id = fixture.away_team_id
+       LEFT JOIN LATERAL (
+         SELECT * FROM decision_snapshots
+         WHERE market_intelligence_snapshot_id = ranked.id AND mode = 'SHADOW'
+         ORDER BY decided_at DESC LIMIT 1
+       ) AS decision ON TRUE
+       ORDER BY ranked.opportunity_rank LIMIT 5`,
+      [day ?? null],
+    );
+    return { ...result, data: result.data.map(mapDecision) };
+  }
   const result = await query<DecisionRow>(
     `${DECISION_SELECT}
      WHERE decision.mode = $1
@@ -592,6 +686,76 @@ export const getProspectivePerformance = cache(async function getProspectivePerf
   return { data, databaseState: aggregate.databaseState, message: aggregate.message };
 });
 
+export async function getProductCoverage(): Promise<DataEnvelope<ProductCoverage>> {
+  const result = await query<{
+    upcoming_fixtures: string;
+    shadow_forecasts: string;
+    shadow_comparisons: string;
+    william_hill_priced: string;
+    unavailable: unknown;
+  }>(
+    `WITH upcoming AS (
+       SELECT fixture.* FROM fixtures AS fixture
+       WHERE fixture.fixture_status IN ('SCHEDULED','POSTPONED')
+         AND fixture.kickoff_at > CURRENT_TIMESTAMP
+       ORDER BY fixture.kickoff_at, fixture.id LIMIT 12
+     ), matrix AS (
+       SELECT fixture.id, prediction.id AS prediction_id, feature.data_class,
+              EXISTS (SELECT 1 FROM market_snapshots market
+                      WHERE market.fixture_id = fixture.id) AS priced,
+              EXISTS (SELECT 1 FROM market_intelligence_snapshots intelligence
+                      WHERE intelligence.fixture_id = fixture.id
+                        AND intelligence.comparison_scope = 'SHADOW'
+                        AND intelligence.comparison_state = 'COMPARISON_AVAILABLE') AS compared,
+              CASE
+                WHEN prediction.id IS NOT NULL THEN NULL
+                WHEN feature.data_class = 'MODEL_DEGRADED' THEN 'TEAM_HISTORY_UNAVAILABLE'
+                WHEN fixture.kickoff_at > CURRENT_TIMESTAMP + INTERVAL '48 hours'
+                  THEN 'EARLY_WINDOW_NOT_OPEN'
+                WHEN feature.id IS NULL THEN 'FEATURE_SNAPSHOT_UNAVAILABLE'
+                ELSE 'FORECAST_NOT_CAPTURED'
+              END AS unavailable_reason
+       FROM upcoming AS fixture
+       LEFT JOIN LATERAL (
+         SELECT id FROM prediction_snapshots
+         WHERE fixture_id = fixture.id AND registry_role = 'CHALLENGER'
+         ORDER BY prediction_timestamp DESC, created_at DESC LIMIT 1
+       ) AS prediction ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT id, data_class FROM feature_snapshots
+         WHERE fixture_id = fixture.id
+         ORDER BY prediction_timestamp DESC, created_at DESC LIMIT 1
+       ) AS feature ON TRUE
+     )
+     SELECT count(*)::text AS upcoming_fixtures,
+            count(prediction_id)::text AS shadow_forecasts,
+            count(*) FILTER (WHERE compared)::text AS shadow_comparisons,
+            count(*) FILTER (WHERE priced)::text AS william_hill_priced,
+            COALESCE((SELECT jsonb_agg(jsonb_build_object('reason', reason, 'count', count)
+                                      ORDER BY reason)
+                      FROM (SELECT unavailable_reason AS reason, count(*) AS count
+                            FROM matrix WHERE unavailable_reason IS NOT NULL
+                            GROUP BY unavailable_reason) reasons), '[]'::jsonb) AS unavailable
+     FROM matrix`,
+  );
+  const row = result.data[0];
+  const unavailable = Array.isArray(row?.unavailable) ? row.unavailable : [];
+  return {
+    data: {
+      upcomingFixtures: Number(row?.upcoming_fixtures ?? 0),
+      shadowForecasts: Number(row?.shadow_forecasts ?? 0),
+      shadowComparisons: Number(row?.shadow_comparisons ?? 0),
+      williamHillPriced: Number(row?.william_hill_priced ?? 0),
+      unavailable: unavailable.map((item) => {
+        const value = item as { reason?: unknown; count?: unknown };
+        return { reason: String(value.reason ?? "UNKNOWN"), count: Number(value.count ?? 0) };
+      }),
+    },
+    databaseState: result.databaseState,
+    message: result.message,
+  };
+}
+
 interface PredictionRow extends QueryResultRow {
   id: string;
   prediction_timestamp: Date;
@@ -604,10 +768,15 @@ interface PredictionRow extends QueryResultRow {
   data_class: string;
   feq_snapshot: Record<string, unknown>;
   model_specification_version: string;
+  model_artifact_id: string;
+  fit_sample_count: unknown;
+  evidence_classification: string | null;
+  selection_basis: string | null;
 }
 
 interface IntelligenceRow extends QueryResultRow {
   id: string;
+  fixture_id?: string;
   market: string;
   outcome: string;
   comparison_scope: string;
@@ -620,6 +789,26 @@ interface IntelligenceRow extends QueryResultRow {
   edge_pp: unknown;
   expected_value: unknown;
   freshness_state: string;
+}
+
+export async function getLatestMarketComparisons(
+  mode: "PRODUCTION" | "SHADOW" | "RESEARCH",
+): Promise<DataEnvelope<MarketComparisonView[]>> {
+  const result = await query<IntelligenceRow & { fixture_id: string }>(
+    `SELECT DISTINCT ON (fixture_id, market, outcome)
+            id, fixture_id::text, market, outcome, comparison_scope,
+            comparison_state, probability_source, model_probability,
+            market_fair_probability, offered_decimal_odds, model_fair_odds,
+            edge_pp, expected_value, freshness_state
+     FROM market_intelligence_snapshots
+     WHERE comparison_scope = $1
+     ORDER BY fixture_id, market, outcome, created_at DESC`,
+    [mode],
+  );
+  return {
+    ...result,
+    data: result.data.map((row) => ({ ...mapIntelligence(row), fixtureId: row.fixture_id })),
+  };
 }
 
 function mapIntelligence(row: IntelligenceRow): IntelligenceView {
@@ -918,7 +1107,7 @@ export async function getFixtureDetail(
     away_team_id: string;
     competition_type: string;
   }>(
-    `${FIXTURE_SELECT} WHERE fixture.id = $1::uuid`,
+    `${fixtureSelect(mode)} WHERE fixture.id = $1::uuid`,
     [id],
   );
   const row = base.data[0];
@@ -927,11 +1116,19 @@ export async function getFixtureDetail(
   const [prediction, markets, intelligence, decisions, homeHistory, awayHistory, homeNext, awayNext, h2h, schedule, xi, context] =
     await Promise.all([
       query<PredictionRow>(
-        `SELECT id, prediction_timestamp, prediction_stage, registry_role,
+        `SELECT prediction.id, prediction.prediction_timestamp,
+                prediction.prediction_stage, prediction.registry_role,
                 calibration_state, raw_probabilities, calibrated_probabilities,
-                raw_lambdas, data_class, feq_snapshot, model_specification_version
-         FROM prediction_snapshots WHERE fixture_id = $1::uuid AND registry_role = $2
-         ORDER BY prediction_timestamp DESC, created_at DESC LIMIT 1`,
+                raw_lambdas, prediction.data_class, feq_snapshot,
+                prediction.model_specification_version,
+                prediction.model_artifact_id::text,
+                artifact.fitting_configuration->>'fit_sample_count' AS fit_sample_count,
+                artifact.fitting_configuration->>'evidence_classification' AS evidence_classification,
+                artifact.fitting_configuration->>'selection_basis' AS selection_basis
+         FROM prediction_snapshots AS prediction
+         JOIN model_artifacts AS artifact ON artifact.id = prediction.model_artifact_id
+         WHERE prediction.fixture_id = $1::uuid AND prediction.registry_role = $2
+         ORDER BY prediction.prediction_timestamp DESC, prediction.created_at DESC LIMIT 1`,
         [id, predictionRole],
       ),
       query<MarketRow>(
@@ -972,6 +1169,10 @@ export async function getFixtureDetail(
         dataClass: predictionRow.data_class,
         feq: predictionRow.feq_snapshot,
         modelVersion: predictionRow.model_specification_version,
+        artifactId: predictionRow.model_artifact_id,
+        fitSampleCount: numberOrNull(predictionRow.fit_sample_count),
+        evidenceClassification: predictionRow.evidence_classification,
+        selectionBasis: predictionRow.selection_basis,
       }
     : null;
   return {

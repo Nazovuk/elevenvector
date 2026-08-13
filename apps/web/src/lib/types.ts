@@ -36,6 +36,7 @@ export interface DailyFixture {
   } | null;
   xiState: string;
   contextState: string;
+  forecastUnavailableReason: string | null;
 }
 
 export interface PredictionView {
@@ -50,6 +51,10 @@ export interface PredictionView {
   dataClass: string;
   feq: Record<string, unknown>;
   modelVersion: string;
+  artifactId: string;
+  fitSampleCount: number | null;
+  evidenceClassification: string | null;
+  selectionBasis: string | null;
 }
 
 export interface MarketView {
@@ -85,6 +90,18 @@ export interface IntelligenceView {
   edgePp: number | null;
   expectedValue: number | null;
   freshnessState: string;
+}
+
+export interface MarketComparisonView extends IntelligenceView {
+  fixtureId: string;
+}
+
+export interface ProductCoverage {
+  upcomingFixtures: number;
+  shadowForecasts: number;
+  shadowComparisons: number;
+  williamHillPriced: number;
+  unavailable: { reason: string; count: number }[];
 }
 
 export interface DecisionView {

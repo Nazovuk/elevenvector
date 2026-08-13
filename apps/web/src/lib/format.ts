@@ -84,6 +84,12 @@ const REASON_LABELS: Record<string, string> = {
   QUOTA_BLOCKED: "Provider reserve protects this request",
   FIXTURE_EXPIRED: "Fixture has expired",
   NO_DECISION_SNAPSHOT: "No decision snapshot",
+  TEAM_HISTORY_UNAVAILABLE: "Required team history is not yet available",
+  EARLY_WINDOW_NOT_OPEN: "Shadow forecast window has not opened",
+  FEATURE_SNAPSHOT_UNAVAILABLE: "Football feature snapshot is unavailable",
+  NO_COMPATIBLE_SHADOW_ARTIFACT: "No compatible shadow model route",
+  FORECAST_NOT_CAPTURED: "Shadow forecast has not been captured",
+  SHADOW_OBSERVATIONAL_ONLY: "Shadow opportunity is observational only",
 };
 
 export function reasonLabel(value: string | null): string {

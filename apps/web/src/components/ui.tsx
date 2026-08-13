@@ -1,9 +1,11 @@
 import Link from "next/link";
+import type { Route } from "next";
 import type { ReactNode } from "react";
 
 import { Badge } from "@/components/badge";
 import { displayTime, formatEdgePp, formatEv, formatPercent, formatQuality, humanize, reasonLabel } from "@/lib/format";
 import type { DailyFixture, DatabaseState } from "@/lib/types";
+import type { ProductMode } from "@/lib/filters";
 
 export function PageHeader({ eyebrow, title, description, actions }: { eyebrow: string; title: string; description: string; actions?: ReactNode }) {
   return <div className="page-header"><div><p className="eyebrow">{eyebrow}</p><h1>{title}</h1><p className="page-description">{description}</p></div>{actions ? <div className="page-actions">{actions}</div> : null}</div>;
@@ -25,11 +27,21 @@ export function Metric({ label, value, detail, tone = "default" }: { label: stri
   return <div className={`metric metric-${tone}`}><span className="metric-label">{label}</span><strong>{value}</strong>{detail ? <small>{detail}</small> : null}</div>;
 }
 
-export function FixtureRow({ fixture }: { fixture: DailyFixture }) {
-  const reason = fixture.reasonCodes[0] ?? (fixture.decisionState === "WATCH" ? "NO_PRODUCTION_CHAMPION" : "NO_DECISION_SNAPSHOT");
+export function ProductModeControl({ mode, preserve = {} }: { mode: ProductMode; preserve?: Record<string,string|undefined> }) {
+  const href = (value: "PRODUCTION" | "SHADOW"): Route => {
+    const query = new URLSearchParams();
+    if (value === "SHADOW") query.set("mode", value);
+    for (const [key, item] of Object.entries(preserve)) if (item) query.set(key, item);
+    return `?${query.toString()}` as Route;
+  };
+  return <div className="product-mode-control" aria-label="Product mode"><span>Product mode</span><Link href={href("PRODUCTION")} className={mode === "PRODUCTION" ? "active" : ""}>Production</Link><Link href={href("SHADOW")} className={mode === "SHADOW" ? "active" : ""}>Shadow</Link></div>;
+}
+
+export function FixtureRow({ fixture, mode = "PRODUCTION" }: { fixture: DailyFixture; mode?: ProductMode }) {
+  const reason = fixture.reasonCodes[0] ?? fixture.forecastUnavailableReason ?? (fixture.decisionState === "WATCH" ? "NO_PRODUCTION_CHAMPION" : "NO_DECISION_SNAPSHOT");
   const oneXTwo = fixture.probabilities?.ONE_X_TWO;
   const opportunity = fixture.bestOpportunity;
-  return <Link className="fixture-row" href={`/matches/${fixture.id}`}><time dateTime={fixture.kickoffAt}>{displayTime(fixture.kickoffAt)}</time><div className="fixture-identity"><span className="competition-label">{fixture.competition}</span><strong>{fixture.homeTeam}<i>vs</i>{fixture.awayTeam}</strong></div><div className="fixture-stage"><span>{fixture.predictionStage ? `${humanize(fixture.predictionStage)} · ${humanize(fixture.probabilitySource)}` : "No production prediction"}</span><small>{oneXTwo ? `H ${formatPercent(oneXTwo.home,0)} · D ${formatPercent(oneXTwo.draw,0)} · A ${formatPercent(oneXTwo.away,0)}` : fixture.dataClass ? humanize(fixture.dataClass) : "No production champion"}</small></div><div className="fixture-quality"><span>{formatQuality(fixture.feq, "FEQ")}</span><small>{formatQuality(fixture.baq, "BAQ")}</small></div><div className="fixture-states"><Badge value={fixture.whState} /><Badge value={fixture.decisionState} /><Badge value={fixture.xiState} /><Badge value={fixture.contextState} /></div><div className="fixture-reason"><span>{opportunity ? `${formatEdgePp(opportunity.edgePp)} · EV ${formatEv(opportunity.expectedValue)}` : reasonLabel(reason)}</span><b aria-hidden="true">↗</b></div></Link>;
+  return <Link className="fixture-row" href={`/matches/${fixture.id}?mode=${mode}`}><time dateTime={fixture.kickoffAt}>{displayTime(fixture.kickoffAt)}</time><div className="fixture-identity"><span className="competition-label">{fixture.competition}</span><strong>{fixture.homeTeam}<i>vs</i>{fixture.awayTeam}</strong></div><div className="fixture-stage"><span>{fixture.predictionStage ? `${humanize(fixture.predictionStage)} · ${humanize(fixture.probabilitySource)}` : `No ${mode.toLowerCase()} forecast`}</span><small>{oneXTwo ? `H ${formatPercent(oneXTwo.home,0)} · D ${formatPercent(oneXTwo.draw,0)} · A ${formatPercent(oneXTwo.away,0)}` : fixture.dataClass ? humanize(fixture.dataClass) : "Forecast unavailable"}</small></div><div className="fixture-quality"><span>{formatQuality(fixture.feq, "FEQ")}</span><small>{formatQuality(fixture.baq, "BAQ")}</small></div><div className="fixture-states"><Badge value={fixture.whState} /><Badge value={fixture.decisionState} /><Badge value={fixture.xiState} /><Badge value={fixture.contextState} /></div><div className="fixture-reason"><span>{opportunity ? `${formatEdgePp(opportunity.edgePp)} · EV ${formatEv(opportunity.expectedValue)}` : reasonLabel(reason)}</span><b aria-hidden="true">↗</b></div></Link>;
 }
 
 export function QualityBar({ label, value, kind }: { label: string; value: number | null; kind: "FEQ" | "BAQ" }) {

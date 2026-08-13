@@ -3,7 +3,7 @@ import Link from "next/link";
 
 import { Badge } from "@/components/badge";
 import { FilterBar } from "@/components/filters";
-import { EmptyState, PageHeader, Section } from "@/components/ui";
+import { EmptyState, PageHeader, ProductModeControl, Section } from "@/components/ui";
 import { getChampionStatus, getDecisions } from "@/lib/db";
 import { displayTimestamp, formatEdgePp, formatEv, formatQuality, humanize, reasonLabel } from "@/lib/format";
 import { filterDecisions, one, productMode, unique } from "@/lib/filters";
@@ -22,9 +22,8 @@ export default async function DecisionsPage({ searchParams }: { searchParams: Pr
   const actionable = visible.filter((item) => item.state === "ACTIONABLE" && item.primary).length;
   const noChampion = mode === "PRODUCTION" && champion.data.availability === "NO_CHAMPION";
   return <>
-    <PageHeader eyebrow="Decision audit" title="Decisions" description="Immutable M9 lifecycle evidence. PASS records remain visible; production, research and shadow state never share an unlabeled view." />
-    <FilterBar filters={[
-      {name:"mode",label:"Mode",value:mode,options:[["PRODUCTION","Production"],["SHADOW","Shadow"],["RESEARCH","Research"]]},
+    <PageHeader eyebrow="Decision audit" title="Decisions" description={mode === "SHADOW" ? "Immutable observational WATCH, CANDIDATE and PASS states. Shadow is never styled as production actionability." : "Immutable production decision evidence. No shadow state is substituted."} actions={<ProductModeControl mode={mode}/>} />
+    <FilterBar preserve={{mode:mode === "SHADOW" ? mode : undefined}} filters={[
       {name:"state",label:"State",value:filters.state,options:[["ACTIONABLE","Actionable"],["CANDIDATE","Candidate"],["WATCH","Watch"],["PASS","Pass"],["WITHDRAWN","Withdrawn"],["EXPIRED","Expired"]]},
       {name:"competition",label:"Competition",value:filters.competition,options:unique(result.data.map(i=>i.competition)).map(v=>[v,v])},
       {name:"market",label:"Market",value:filters.market,options:unique(result.data.map(i=>i.market)).map(v=>[v,humanize(v)])},

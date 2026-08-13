@@ -616,6 +616,8 @@ def model_artifact_from_m6(
                 "selection_basis": shadow_activation["selection_basis"],
                 "calibration_state": shadow_activation["calibration_state"],
                 "unseen_fixture_scope_policy": shadow_activation["unseen_fixture_scope_policy"],
+                "fit_dataset_fingerprint": shadow_activation.get("fit_dataset_fingerprint"),
+                "inference_scope": shadow_activation.get("inference_scope", {}),
                 "production_promotion_allowed": False,
                 "performance_claimed": False,
             }
@@ -623,7 +625,11 @@ def model_artifact_from_m6(
     return ModelArtifact.create(
         model_variant=model_variant,
         training_cutoff=fitted_parameters.training_cutoff,
-        training_data_fingerprint=report["dataset_fingerprint"],
+        training_data_fingerprint=(
+            shadow_activation.get("fit_dataset_fingerprint", report["dataset_fingerprint"])
+            if isinstance(shadow_activation, dict)
+            else report["dataset_fingerprint"]
+        ),
         feature_schema_version=report["feature_schema_version"],
         data_contract_version=report["data_contract_version"],
         data_class=data_class,
@@ -1833,12 +1839,60 @@ def prepare_shadow_activation(
 
     samples = ResearchDatasetBuilder(connection, persist_feature_snapshots=False).build()
     candidate = GoalHyperparameterCandidate(180.0, 1.0)
+    competition_rows = connection.execute(
+        """SELECT id FROM competitions
+           WHERE coverage_status IN ('ACTIVE', 'SPECIAL_CASE')
+             AND competition_type = 'DOMESTIC_LEAGUE'
+           ORDER BY id"""
+    ).fetchall()
+    team_rows = connection.execute(
+        """SELECT id FROM teams WHERE is_active AND team_class = 'SENIOR_MEN' ORDER BY id"""
+    ).fetchall()
+    scope_competitions = tuple(row[0] for row in competition_rows)
+    scope_teams = tuple(row[0] for row in team_rows)
     report = build_shadow_activation_report(
         samples=samples,
         code_commit=code_commit,
         candidate=candidate,
+        inference_scope={
+            "policy": "POOLED_B2_COMPLETE_SHRINKAGE_WITHIN_ACTIVE_SCOPE",
+            "competition_ids": [str(value) for value in scope_competitions],
+            "team_ids": [str(value) for value in scope_teams],
+            "competition_count": len(scope_competitions),
+            "team_count": len(scope_teams),
+            "data_classes": [DataClass.MODEL_BASIC.value],
+            "prediction_stages": [PredictionStage.EARLY.value],
+        },
     )
-    parameters = fit_provisional_shadow_goal_parameters(samples, candidate)
+    fitted = fit_provisional_shadow_goal_parameters(samples, candidate)
+    fit_samples = tuple(sample for sample in samples if sample.eligible)
+    competition_counts: dict[UUID, int] = {}
+    for sample in fit_samples:
+        competition_counts[sample.competition_id] = (
+            competition_counts.get(sample.competition_id, 0) + 1
+        )
+    weight = sum(competition_counts.values())
+    pooled_intercept = (
+        math.fsum(
+            fitted.competition_intercepts[key] * count for key, count in competition_counts.items()
+        )
+        / weight
+    )
+    pooled_advantage = (
+        math.fsum(fitted.home_advantages[key] * count for key, count in competition_counts.items())
+        / weight
+    )
+    parameters = FittedGoalParameters(
+        competition_intercepts={key: pooled_intercept for key in scope_competitions},
+        home_advantages={key: pooled_advantage for key in scope_competitions},
+        attack={key: 0.0 for key in scope_teams},
+        defence={key: 0.0 for key in scope_teams},
+        rho=0.0,
+        half_life_days=fitted.half_life_days,
+        l2_penalty=fitted.l2_penalty,
+        training_cutoff=fitted.training_cutoff,
+        iterations=fitted.iterations,
+    )
     artifact = model_artifact_from_m6(
         report,
         parameters,
@@ -2002,13 +2056,16 @@ def activate_shadow_artifact(
             "model_variant": artifact.model_variant.value,
             "prediction_stage": artifact.prediction_stage.value,
             "data_class": artifact.data_class.value,
-            "training_fixture_count": report["dataset_sample_count"],
+            "canonical_dataset_sample_count": report["dataset_sample_count"],
+            "training_fixture_count": activation["fit_sample_count"],
             "fit_sample_count": activation["fit_sample_count"],
             "m6_eligible_sample_count": report["eligible_sample_count"],
             "evidence_classification": activation["evidence_classification"],
             "sample_sufficiency_status": report["sample_sufficiency_status"],
             "training_cutoff": parameters.training_cutoff.isoformat(),
-            "dataset_fingerprint": report["dataset_fingerprint"],
+            "dataset_fingerprint": artifact.training_data_fingerprint,
+            "canonical_dataset_fingerprint": report["dataset_fingerprint"],
+            "inference_scope": activation["inference_scope"],
             "report_id": report["report_id"],
             "selection_basis": activation["selection_basis"],
             "calibration_state": activation["calibration_state"],

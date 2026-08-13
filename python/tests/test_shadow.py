@@ -174,3 +174,17 @@ def test_invalid_cost_values_are_rejected() -> None:
             known_remaining=None,
             reserve=0,
         )
+
+
+def test_product_feq_uses_only_structured_basic_route_dimensions() -> None:
+    inputs = {
+        side: {
+            "history": {"value": 12.5},
+            "team_process": {"value": 0.0},
+            "schedule": {"value": 50.0},
+            "advanced": {"value": 100.0},
+        }
+        for side in ("home", "away")
+    }
+    assert ShadowService._product_feq(inputs) == pytest.approx(15.131579, abs=1e-6)
+    assert ShadowService._product_feq({}) is None

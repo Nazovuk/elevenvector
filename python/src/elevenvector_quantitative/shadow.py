@@ -10,8 +10,10 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import subprocess
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -23,11 +25,28 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from .decision import (
+    CandidateEvidence,
+    DailyDecisionRun,
+    DecisionService,
+    PoolMode,
+    RunMode,
+    assess_baq,
+    evaluate_candidate,
+)
 from .features import FeatureEngine, PredictionStage
+from .market import (
+    ComparisonScope,
+    ComparisonState,
+    MarketService,
+    build_market_intelligence,
+    expected_outcomes,
+)
 from .registry import (
     ArtifactStatus,
     CalibrationBundle,
     CalibrationDomain,
+    CompatibilityError,
     RegistryRole,
     RegistryService,
     apply_calibrators,
@@ -476,6 +495,145 @@ class ShadowService:
     def __init__(self, connection: psycopg.Connection[Any]):
         self.connection = connection
 
+    @staticmethod
+    def _product_feq(feq_inputs: dict[str, Any]) -> float | None:
+        """Aggregate the M4 basic-route evidence without calling it confidence."""
+
+        weights = {"history": 0.14, "team_process": 0.16, "schedule": 0.08}
+        values: dict[str, float] = {}
+        for dimension in weights:
+            sides = [
+                feq_inputs.get(side, {}).get(dimension, {}).get("value")
+                for side in ("home", "away")
+            ]
+            numeric = [float(value) for value in sides if isinstance(value, (int, float))]
+            if numeric:
+                values[dimension] = math.fsum(numeric) / len(numeric)
+        if not values:
+            return None
+        denominator = math.fsum(weights[key] for key in values)
+        return round(math.fsum(weights[key] * values[key] for key in values) / denominator, 6)
+
+    def materialize_product_evidence(self, *, as_of: datetime) -> dict[str, Any]:
+        """Persist zero-acquisition SHADOW comparisons and observational decisions."""
+
+        now = _aware(as_of)
+        prediction_rows = self.connection.execute(
+            """WITH upcoming AS (
+                   SELECT id FROM fixtures
+                   WHERE fixture_status IN ('SCHEDULED', 'POSTPONED')
+                     AND kickoff_at > %s
+                   ORDER BY kickoff_at, id LIMIT 12
+               )
+               SELECT DISTINCT ON (prediction.fixture_id)
+                      prediction.id, fixture.kickoff_at
+               FROM prediction_snapshots AS prediction
+               JOIN upcoming ON upcoming.id = prediction.fixture_id
+               JOIN fixtures AS fixture ON fixture.id = prediction.fixture_id
+               WHERE prediction.registry_role = 'CHALLENGER'
+               ORDER BY prediction.fixture_id, prediction.prediction_timestamp DESC,
+                        prediction.created_at DESC, prediction.id DESC""",
+            (now,),
+        ).fetchall()
+        registry = RegistryService(self.connection)
+        market_service = MarketService(self.connection)
+        decision_service = DecisionService(self.connection)
+        decisions = []
+        comparison_count = 0
+        compared_fixtures: set[UUID] = set()
+        for prediction_id, kickoff in prediction_rows:
+            prediction = registry.get_prediction_snapshot(prediction_id)
+            feq = self._product_feq(prediction.feq_snapshot)
+            for market_snapshot in market_service.latest_snapshots_for_fixture(
+                prediction.fixture_id
+            ):
+                for outcome in expected_outcomes(market_snapshot.market):
+                    comparison_at = max(
+                        prediction.created_at or prediction.prediction_timestamp,
+                        market_snapshot.retrieved_at,
+                    )
+                    intelligence = build_market_intelligence(
+                        market_snapshot=market_snapshot,
+                        outcome=outcome,
+                        scope=ComparisonScope.SHADOW,
+                        created_at=comparison_at,
+                        prediction=prediction,
+                        allow_raw_fallback=True,
+                        consistency_state=market_snapshot.evidence_quality_state,
+                    )
+                    intelligence = market_service.persist_intelligence(intelligence)
+                    comparison_count += 1
+                    compared_fixtures.add(prediction.fixture_id)
+                    baq = assess_baq(
+                        evidence_state=market_snapshot.evidence_state,
+                        freshness_state=market_snapshot.freshness_state,
+                        completion_state=market_snapshot.completion_state,
+                        identity_valid=True,
+                        consistency_state=market_snapshot.evidence_quality_state,
+                        timestamp_integrity=(
+                            market_snapshot.observed_at <= comparison_at
+                            and prediction.prediction_timestamp < kickoff
+                        ),
+                        overround_valid=market_snapshot.overround_state.value == "NORMAL",
+                    )
+                    available = intelligence.comparison_state is ComparisonState.AVAILABLE
+                    decisions.append(
+                        evaluate_candidate(
+                            CandidateEvidence(
+                                fixture_id=prediction.fixture_id,
+                                kickoff_at=kickoff,
+                                market=market_snapshot.market,
+                                outcome=outcome,
+                                prediction_snapshot_id=prediction.id,
+                                market_intelligence_snapshot_id=(
+                                    intelligence.id if available else None
+                                ),
+                                model_probability=intelligence.model_probability,
+                                market_fair_probability=intelligence.market_fair_probability,
+                                offered_odds=intelligence.offered_decimal_odds,
+                                edge=intelligence.edge,
+                                expected_value=intelligence.expected_value,
+                                feq=feq,
+                                baq=baq,
+                                prediction_stage=prediction.prediction_stage,
+                                calibrated=False,
+                                production_champion_available=False,
+                            ),
+                            mode=RunMode.SHADOW,
+                            as_of=comparison_at,
+                        )
+                    )
+        run = DailyDecisionRun.create(
+            report_date=now.date(),
+            as_of=now,
+            mode=RunMode.SHADOW,
+            pool_mode=PoolMode.AUTOMATIC,
+            s0_count=len(prediction_rows),
+            s1_retained_count=len(prediction_rows),
+            s2_candidate_count=0,
+            candidate_count=len(decisions),
+            actionable_count=0,
+            primary_count=0,
+            production_status="NON_PRODUCTION",
+        )
+        decision_service.persist_run(run)
+        for decision in decisions:
+            decision_service.persist_decision(run.id, decision)
+        return {
+            "status": "SHADOW_PRODUCT_EVIDENCE_READY",
+            "forecast_fixtures": len(prediction_rows),
+            "comparison_fixtures": len(compared_fixtures),
+            "comparisons": comparison_count,
+            "decisions": len(decisions),
+            "decision_states": dict(
+                sorted(Counter(item.state.value for item in decisions).items())
+            ),
+            "provider_calls": 0,
+            "network_calls": 0,
+            "ai_calls": 0,
+            "external_cost_gbp": 0.0,
+        }
+
     def due_fixtures(
         self, now: datetime, policy: StageSchedulePolicy = StageSchedulePolicy()
     ) -> tuple[StagePlan, ...]:
@@ -721,13 +879,16 @@ class ShadowService:
         created: list[UUID] = []
         for artifact_id in artifact_ids:
             artifact = registry.get_model_artifact(artifact_id)
-            result = infer_with_artifact(
-                artifact,
-                feature,
-                competition_id=fixture_row["competition_id"],
-                home_team_id=fixture_row["home_team_id"],
-                away_team_id=fixture_row["away_team_id"],
-            )
+            try:
+                result = infer_with_artifact(
+                    artifact,
+                    feature,
+                    competition_id=fixture_row["competition_id"],
+                    home_team_id=fixture_row["home_team_id"],
+                    away_team_id=fixture_row["away_team_id"],
+                )
+            except CompatibilityError:
+                continue
             calibrators = CalibrationBundle(
                 one_x_two=_first_calibrator(registry, artifact.id, CalibrationDomain.ONE_X_TWO),
                 btts=_first_calibrator(registry, artifact.id, CalibrationDomain.BTTS),
@@ -1110,12 +1271,16 @@ def _first_calibrator(
 
 
 def _database_url() -> str | None:
-    return os.environ.get("ELEVENVECTOR_DATABASE_URL") or os.environ.get("DATABASE_URL")
+    return (
+        os.environ.get("ELEVENVECTOR_DATABASE_URL")
+        or os.environ.get("DATABASE_URL_UNPOOLED")
+        or os.environ.get("DATABASE_URL")
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="ElevenVector M13 prospective shadow dispatcher")
-    parser.add_argument("command", choices=("plan", "run", "outcomes"))
+    parser.add_argument("command", choices=("plan", "run", "outcomes", "product"))
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--live", action="store_true")
     parser.add_argument("--as-of")
@@ -1132,6 +1297,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     with psycopg.connect(url) as connection:
         service = ShadowService(connection)
+        if args.command == "product":
+            result = service.materialize_product_evidence(as_of=now)
+            if args.dry_run or not args.live:
+                connection.rollback()
+                result["persisted"] = False
+            else:
+                connection.commit()
+                result["persisted"] = True
+            print(json.dumps(result, sort_keys=True))
+            return 0
         if args.command == "outcomes":
             joined = service.join_outcomes(as_of=now)
             evaluated = service.evaluate_completed(as_of=now)

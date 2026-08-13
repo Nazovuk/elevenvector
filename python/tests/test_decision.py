@@ -371,6 +371,13 @@ def test_forecast_and_betting_rankings_are_separate() -> None:
     ] == [value.fixture_id]
 
 
+def test_shadow_never_emits_production_actionability() -> None:
+    decision = evaluate_candidate(candidate(), mode=RunMode.SHADOW, as_of=NOW)
+    assert decision.state is DecisionState.CANDIDATE
+    assert decision.reason_codes == (ReasonCode.SHADOW_OBSERVATIONAL_ONLY,)
+    assert not rank_betting_opportunities([decision]).primary
+
+
 def test_withdrawal_creates_new_immutable_lifecycle_record() -> None:
     initial = evaluate_candidate(candidate(), mode=RunMode.PRODUCTION, as_of=NOW)
     withdrawn = withdraw_decision(

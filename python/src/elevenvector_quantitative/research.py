@@ -815,26 +815,20 @@ def fit_goal_parameters(
 def provisional_shadow_fit_samples(
     samples: Sequence[ResearchSample],
 ) -> tuple[ResearchSample, ...]:
-    """Return real final-result rows usable by the provisional shadow baseline.
-
-    M4 ineligibility is retained in each sample and in the report.  This bridge
-    uses only canonical final scores for a deliberately unvalidated goal-model
-    fit; it never makes the rows eligible for M6 selection or promotion.
-    """
+    """Return the legitimate M6 rows usable by the provisional shadow baseline."""
 
     result = tuple(
         sorted(
             (
                 sample
                 for sample in samples
-                if sample.status in (ResearchStatus.OK, ResearchStatus.INSUFFICIENT_FEATURES)
-                and sample.target_observed_at > sample.kickoff
+                if sample.eligible and sample.target_observed_at > sample.kickoff
             ),
             key=lambda sample: (sample.kickoff, str(sample.fixture_id)),
         )
     )
     if not result:
-        raise ValueError("provisional shadow fitting requires real completed fixtures")
+        raise ValueError("provisional shadow fitting requires eligible completed fixtures")
     return result
 
 
@@ -1630,6 +1624,7 @@ def build_shadow_activation_report(
         SHADOW_BASELINE_HALF_LIFE_DAYS,
         SHADOW_BASELINE_L2_PENALTY,
     ),
+    inference_scope: dict[str, Any] | None = None,
     created_at: datetime | None = None,
 ) -> dict[str, Any]:
     """Build an immutable M6 report for a provisional shadow-only baseline."""
@@ -1655,17 +1650,19 @@ def build_shadow_activation_report(
         "model_variant": GoalModelVariant.INDEPENDENT_POISSON.value,
         "prediction_stage": PredictionStage.EARLY.value,
         "data_class": data_class.value,
-        "fit_source": "CANONICAL_FINAL_RESULTS_PROVISIONAL",
+        "fit_source": "M6_ELIGIBLE_SAMPLES_POOLED_B2_PROVISIONAL",
         "fit_sample_count": len(fit_samples),
         "m6_eligible_sample_count": report["eligible_sample_count"],
+        "fit_dataset_fingerprint": dataset_fingerprint(fit_samples),
         "fit_sample_data_classes": sorted({sample.data_class.value for sample in fit_samples}),
         "competition_ids": sorted({str(sample.competition_id) for sample in fit_samples}),
         "competitions": sorted({sample.competition_name for sample in fit_samples}),
+        "inference_scope": inference_scope or {},
         "training_cutoff": max(sample.target_observed_at for sample in fit_samples).isoformat(),
         "provisional_hyperparameters": asdict(candidate),
         "selection_basis": "CANONICAL_CONSERVATIVE_FIXED_CONFIG_NOT_PERFORMANCE_SELECTED",
         "calibration_state": "UNAVAILABLE",
-        "unseen_fixture_scope_policy": "REJECT_INCOMPATIBLE_COMPETITION_OR_TEAM",
+        "unseen_fixture_scope_policy": "POOLED_B2_COMPLETE_SHRINKAGE_WITHIN_ACTIVE_SCOPE",
         "production_promotion_allowed": False,
         "performance_claimed": False,
         "provider_calls": 0,

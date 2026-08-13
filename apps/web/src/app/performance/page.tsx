@@ -2,8 +2,8 @@ import type { Metadata } from "next";
 
 import { Badge } from "@/components/badge";
 import { EmptyState, Metric, PageHeader, Section } from "@/components/ui";
-import { getProspectivePerformance, getSystemStatus } from "@/lib/db";
-import { displayTimestamp } from "@/lib/format";
+import { getProductCoverage, getProspectivePerformance, getSystemStatus } from "@/lib/db";
+import { displayTimestamp, reasonLabel } from "@/lib/format";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Performance" };
@@ -13,7 +13,7 @@ function metric(value: number | null): string {
 }
 
 export default async function PerformancePage() {
-  const [performance, system] = await Promise.all([getProspectivePerformance(), getSystemStatus()]);
+  const [performance, system, coverage] = await Promise.all([getProspectivePerformance(), getSystemStatus(), getProductCoverage()]);
   const data = performance.data;
   const empty = data.evaluatedObservations === 0;
   return <>
@@ -27,6 +27,7 @@ export default async function PerformancePage() {
       <Metric label="Next cycle" value={displayTimestamp(system.prospective.nextExpectedRun)} detail="UTC Hobby Cron window" />
     </div>
     <div className="no-champion-note"><div><Badge value="NO_CHAMPION" /><strong>No production champion promoted</strong><span>Shadow artifacts may accumulate evidence without affecting production decisions.</span></div><Badge value="SHADOW" /></div>
+    <Section title="Current product coverage" meta="next 12 persisted fixtures"><div className="summary-grid summary-grid-four"><Metric label="Shadow forecasts" value={`${coverage.data.shadowForecasts}/${coverage.data.upcomingFixtures}`} detail="Immutable challenger snapshots" /><Metric label="WH priced" value={`${coverage.data.williamHillPriced}/${coverage.data.upcomingFixtures}`} detail="Persisted William Hill 1X2" /><Metric label="Compared" value={`${coverage.data.shadowComparisons}/${coverage.data.upcomingFixtures}`} detail="Model versus market" /><Metric label="Unavailable" value={coverage.data.upcomingFixtures-coverage.data.shadowForecasts} detail="Exact reasons below" tone="quiet" /></div>{coverage.data.unavailable.length?<div className="coverage-reasons">{coverage.data.unavailable.map(item=><div key={item.reason}><Badge value={item.reason}/><span>{reasonLabel(item.reason)}</span><strong>{item.count}</strong></div>)}</div>:<p className="subtle-note no-border">Every fixture in the current 12-fixture window has a shadow forecast.</p>}</Section>
     <Section title="Stage coverage" meta="valid, skipped, missing evidence, quota blocked"><div className="table-wrap"><table className="data-table"><thead><tr><th>Stage</th><th>Observed</th><th>Valid</th><th>Evaluated</th><th>Skipped</th><th>Missing evidence</th><th>Quota blocked</th></tr></thead><tbody>{data.stages.map((stage) => <tr key={stage.stage}><td>{stage.stage}</td><td>{stage.observations}</td><td>{stage.valid}</td><td>{stage.evaluated}</td><td>{stage.skipped}</td><td>{stage.missingEvidence}</td><td>{stage.quotaBlocked}</td></tr>)}</tbody></table></div></Section>
     <Section title="Latest scheduler funnel" meta="exact terminal reasons"><div className="table-wrap"><table className="data-table"><thead><tr><th>Funnel step</th><th>Reason</th><th>Fixtures</th></tr></thead><tbody>{data.skipReasons.length ? data.skipReasons.map((item) => <tr key={`${item.funnelStep}-${item.reason}`}><td>{item.funnelStep}</td><td><Badge value={item.reason} /></td><td>{item.count}</td></tr>) : <tr><td colSpan={3}>No skipped, blocked or failed stages in the latest scheduler run.</td></tr>}</tbody></table></div></Section>
     {empty ? <EmptyState title="Prospective evaluation has started. No completed evaluable fixtures yet." body="The dashboard is intentionally empty until a genuinely pre-kickoff prediction is joined to an official final outcome. No demo metrics are seeded." databaseState={performance.databaseState} /> : <>

@@ -1365,6 +1365,105 @@ class MarketService:
     def __init__(self, connection: psycopg.Connection[Any]) -> None:
         self.connection = connection
 
+    def get_market_snapshot(self, snapshot_id: UUID) -> MarketSnapshot:
+        """Load one immutable snapshot with its exact persisted quote observations."""
+
+        from psycopg.rows import dict_row
+
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute("SELECT * FROM market_snapshots WHERE id = %s", (snapshot_id,))
+            row = cursor.fetchone()
+            if row is None:
+                raise MarketError(f"unknown market snapshot {snapshot_id}")
+            quote_ids = tuple(
+                value
+                for key in (
+                    "home_quote_id",
+                    "draw_quote_id",
+                    "away_quote_id",
+                    "yes_quote_id",
+                    "no_quote_id",
+                    "over_quote_id",
+                    "under_quote_id",
+                )
+                if (value := row[key]) is not None
+            )
+            cursor.execute(
+                "SELECT * FROM market_quote_observations WHERE id = ANY(%s)",
+                (list(quote_ids),),
+            )
+            quote_rows = cursor.fetchall()
+        quotes = {
+            Outcome(value["outcome"]): MarketQuoteObservation(
+                id=value["id"],
+                fixture_id=value["fixture_id"],
+                market=Market(value["market"]),
+                line=float(value["line"]) if value["line"] is not None else None,
+                outcome=Outcome(value["outcome"]),
+                decimal_odds=float(value["decimal_odds"]),
+                raw_implied_probability=float(value["raw_implied_probability"]),
+                source_provider=SourceProvider(value["source_provider"]),
+                provider_event_id=value["provider_event_id"],
+                provider_bookmaker_id=value["provider_bookmaker_id"],
+                provider_market_key=value["provider_market_key"],
+                provider_fixture_mapping_id=value["provider_fixture_mapping_id"],
+                provider_updated_at=value["provider_updated_at"],
+                provider_timestamp_state=ProviderTimestampState(value["provider_timestamp_state"]),
+                observed_at=value["observed_at"],
+                retrieved_at=value["retrieved_at"],
+                evidence_observation_id=value["evidence_observation_id"],
+                evidence_state=WilliamHillEvidenceState(value["evidence_state"]),
+                quote_hash=value["quote_hash"],
+                provider_request_id=value["provider_request_id"],
+                usage_operation_id=value["usage_operation_id"],
+                bookmaker=value["bookmaker"],
+                quote_schema_version=value["quote_schema_version"],
+                normalization_policy_version=value["normalization_policy_version"],
+            )
+            for value in quote_rows
+        }
+        raw = row["raw_implied_probabilities"]
+        fair = row["fair_probabilities"]
+        return MarketSnapshot(
+            id=row["id"],
+            fixture_id=row["fixture_id"],
+            market=Market(row["market"]),
+            line=float(row["line"]) if row["line"] is not None else None,
+            source_provider=SourceProvider(row["source_provider"]),
+            provider_event_id=row["provider_event_id"],
+            quotes=quotes,
+            completion_state=CompletionState(row["completion_state"]),
+            evidence_state=WilliamHillEvidenceState(row["evidence_state"]),
+            raw_implied_probabilities=(
+                {Outcome(key): float(value) for key, value in raw.items()} if raw else None
+            ),
+            overround=float(row["overround"]) if row["overround"] is not None else None,
+            fair_probabilities=(
+                {Outcome(key): float(value) for key, value in fair.items()} if fair else None
+            ),
+            devig_method=row["devig_method"],
+            devig_version=row["devig_version"],
+            overround_state=OverroundState(row["overround_state"]),
+            freshness_state=FreshnessState(row["freshness_state"]),
+            evidence_quality_state=EvidenceQualityState(row["evidence_quality_state"]),
+            provider_updated_at=row["provider_updated_at"],
+            observed_at=row["observed_at"],
+            retrieved_at=row["retrieved_at"],
+            content_hash=row["content_hash"],
+            bookmaker=row["bookmaker"],
+            market_snapshot_schema_version=row["market_snapshot_schema_version"],
+            freshness_policy_version=row["freshness_policy_version"],
+        )
+
+    def latest_snapshots_for_fixture(self, fixture_id: UUID) -> tuple[MarketSnapshot, ...]:
+        rows = self.connection.execute(
+            """SELECT DISTINCT ON (market) id FROM market_snapshots
+               WHERE fixture_id = %s
+               ORDER BY market, observed_at DESC, created_at DESC, id DESC""",
+            (fixture_id,),
+        ).fetchall()
+        return tuple(self.get_market_snapshot(row[0]) for row in rows)
+
     def persist_evidence(
         self, observation: WilliamHillEvidenceObservation
     ) -> WilliamHillEvidenceObservation:
