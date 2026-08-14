@@ -1868,7 +1868,7 @@ def _environment() -> dict[str, str]:
     if not (values.get("DATABASE_URL_UNPOOLED") or values.get("DATABASE_URL")):
         production = Path.cwd() / ".vercel" / ".env.production.local"
         if production.is_file():
-            values = load_local_environment(production)
+            values = {**load_local_environment(production), **values}
     return values
 
 

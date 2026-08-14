@@ -23,6 +23,7 @@ from elevenvector_quantitative.product_refresh import (
     PRODUCT_HORIZON_DAYS,
     PRODUCT_REFRESH_POLICY_VERSION,
     _artifact_scope,
+    _environment,
     _json_safe,
     _market_decision_value_priority,
     _market_due_rows,
@@ -243,6 +244,22 @@ def test_free_daily_product_cron_and_manual_intraday_command_are_explicit() -> N
     assert 'choices=("plan", "live")' in module
     assert "RegistryRole.CHALLENGER" in module
     assert '"production_champion_promotions": 0' in module
+
+
+def test_product_refresh_environment_merges_local_provider_and_hosted_database(
+    monkeypatch: Any, tmp_path: Path
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / ".env.local").write_text("THE_ODDS_API_KEY=local-provider\n")
+    (tmp_path / ".vercel").mkdir()
+    (tmp_path / ".vercel" / ".env.production.local").write_text(
+        "DATABASE_URL=hosted-database\nTHE_ODDS_API_KEY=stale-hosted-provider\n"
+    )
+    monkeypatch.delenv("THE_ODDS_API_KEY", raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    values = _environment()
+    assert values["DATABASE_URL"] == "hosted-database"
+    assert values["THE_ODDS_API_KEY"] == "local-provider"
 
 
 def test_forecast_gap_targeting_rejects_history_when_current_artifact_scope_cannot_convert() -> (
