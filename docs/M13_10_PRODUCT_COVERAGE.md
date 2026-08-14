@@ -28,6 +28,11 @@ the same protected ceiling. Every provider row is checked against exact
 governed league ID and exact canonical league name. No substring or fuzzy
 competition matching is permitted.
 
+A completed fixture refresh is reused for six hours, including a six-hour
+tolerance at the rolling horizon boundary. This makes unchanged intraday runs
+consume zero fixture units while bounding the only possible far-edge staleness
+to the same schedule TTL.
+
 The latest append-only `product_refresh_runs` and `product_refresh_items` rows
 retain the provider-visible denominator, canonical fixture link, exact identity
 state and missing reason. A competition with no source fixture in the horizon

@@ -89,6 +89,17 @@ def test_completed_refresh_reuses_schedule_but_league_scoped_discovery_is_explic
     assert "league_id=target.highlightly_league_id" in source
     assert "FIXTURE_COMPETITION_DATE_BOUND_EXCEEDED" in source
 
+    near_boundary = build_product_refresh_plan(
+        _PlanConnection(recent=(now - timedelta(hours=1), now + timedelta(days=7, hours=-5))),  # type: ignore[arg-type]
+        as_of=now,
+    )
+    expired_boundary = build_product_refresh_plan(
+        _PlanConnection(recent=(now - timedelta(hours=1), now + timedelta(days=7, hours=-7))),  # type: ignore[arg-type]
+        as_of=now,
+    )
+    assert near_boundary.fixture_requests_max == 0
+    assert expired_boundary.fixture_requests_max == 40
+
 
 def test_fresh_market_needs_no_request_but_aging_market_is_selectively_due() -> None:
     now = datetime(2026, 8, 14, 9, tzinfo=UTC)

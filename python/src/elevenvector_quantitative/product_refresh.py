@@ -207,7 +207,7 @@ def _recent_product_refresh(
     return bool(
         row
         and row[0] >= as_of - SCHEDULE_REFRESH_TTL
-        and row[1] >= horizon_end - timedelta(minutes=1)
+        and row[1] >= horizon_end - SCHEDULE_REFRESH_TTL
     )
 
 
