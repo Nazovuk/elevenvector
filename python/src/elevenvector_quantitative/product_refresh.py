@@ -38,6 +38,7 @@ from .bootstrap import (
     TARGETS,
     THE_ODDS_API_SPORT_KEYS,
     BootstrapExecutor,
+    _active_verified_odds_api_io_fixture_mappings,
     _exact_odds_api_io_alias,
     _fixture_status,
     _league_name_from_event,
@@ -76,7 +77,7 @@ from .universe_population import (
     schedule_refresh_ttl,
 )
 
-PRODUCT_REFRESH_POLICY_VERSION = "product-refresh-v1.6.0"
+PRODUCT_REFRESH_POLICY_VERSION = "product-refresh-v1.7.0"
 PRODUCT_HORIZON_DAYS = 7
 SCHEDULE_REFRESH_TTL = timedelta(hours=6)
 MAX_FIXTURE_PAGES_PER_DATE = 10
@@ -994,7 +995,21 @@ def build_product_refresh_plan(
         provider_routes["odds_api_io"] = oio_targets
         wh_plan["provider_routes"] = provider_routes
         market_targets = len(oio_targets)
-    oio_requests = 0 if not oio_targets else 1 + min(MAX_ODDS_BATCHES, ceil(len(oio_targets) / 10))
+    oio_fixture_ids = [UUID(value) for value in oio_targets]
+    durable_oio_mappings = _active_verified_odds_api_io_fixture_mappings(
+        connection, oio_fixture_ids
+    )
+    oio_discovery_requests = int(
+        bool(oio_fixture_ids)
+        and any(fixture_id not in durable_oio_mappings for fixture_id in oio_fixture_ids)
+    )
+    oio_requests = oio_discovery_requests + min(MAX_ODDS_BATCHES, ceil(len(oio_targets) / 10))
+    wh_plan["odds_api_io_mapping_reuse"] = {
+        "targets": len(oio_fixture_ids),
+        "verified_durable_mappings": len(durable_oio_mappings),
+        "discovery_requests": oio_discovery_requests,
+        "policy": "DIRECT_EVENT_REFRESH_AFTER_UNAMBIGUOUS_VERIFIED_MAPPING",
+    }
     toa_competitions = {
         detail["competition"]
         for detail in wh_plan.get("details", [])

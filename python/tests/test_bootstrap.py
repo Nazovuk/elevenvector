@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
+from elevenvector_quantitative.acquisition import AcquisitionStatus
 from elevenvector_quantitative.bootstrap import (
     BOOTSTRAP_POLICY_VERSION,
     TARGETS,
+    BootstrapExecutor,
     BootstrapMode,
     _exact_odds_api_io_alias,
     build_bootstrap_plan,
@@ -152,6 +156,70 @@ def test_odds_api_io_aliases_are_exact_and_competition_scoped() -> None:
         provider_name="Reims FC",
         provider_league_name="France - Ligue 2",
     )
+
+
+class _Rows:
+    def __init__(self, values: list[tuple[object, ...]]) -> None:
+        self.values = values
+
+    def fetchall(self) -> list[tuple[object, ...]]:
+        return self.values
+
+
+class _MappedMarketConnection:
+    def __init__(self, fixture: tuple[object, ...], mapping: tuple[object, ...]) -> None:
+        self.fixture = fixture
+        self.mapping = mapping
+
+    def execute(self, sql: str, _params: object = None) -> _Rows:
+        if "FROM fixtures AS fixture" in sql:
+            return _Rows([self.fixture])
+        if "FROM provider_entity_mappings" in sql:
+            return _Rows([self.mapping])
+        raise AssertionError(f"unexpected market SQL: {sql[:80]}")
+
+
+class _MappedMarketAdapter:
+    def __init__(self) -> None:
+        self.moneyline_calls = 0
+
+    def william_hill_events(self, **_kwargs: object) -> object:
+        raise AssertionError("durable verified mapping must suppress event discovery")
+
+    def william_hill_moneyline(self, *_args: object, **_kwargs: object) -> object:
+        self.moneyline_calls += 1
+        return SimpleNamespace(status=AcquisitionStatus.NETWORK_DISABLED)
+
+
+def test_market_execution_reuses_verified_mapping_without_event_discovery() -> None:
+    fixture_id, competition_id, home_id, away_id, mapping_id = (
+        uuid4(),
+        uuid4(),
+        uuid4(),
+        uuid4(),
+        uuid4(),
+    )
+    kickoff = datetime(2026, 8, 16, 14, tzinfo=UTC)
+    connection = _MappedMarketConnection(
+        (
+            fixture_id,
+            competition_id,
+            home_id,
+            away_id,
+            "Bolton",
+            "Preston",
+            kickoff,
+            "Championship",
+        ),
+        (mapping_id, "provider-event-1", fixture_id),
+    )
+    adapter = _MappedMarketAdapter()
+    executor = object.__new__(BootstrapExecutor)
+    executor.connection = connection
+    executor.odds_api_io = adapter
+
+    assert executor._markets((fixture_id,), kickoff.date(), 7) == 0
+    assert adapter.moneyline_calls == 1
 
 
 def test_targeted_history_minimum_team_history_is_explicit() -> None:

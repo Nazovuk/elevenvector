@@ -59,12 +59,14 @@ class _PlanConnection:
         recent: tuple[Any, ...] | None = None,
         fixture_checkpoints: list[tuple[Any, ...]] | None = None,
         persisted_dates: list[tuple[Any, ...]] | None = None,
+        mapped_fixture_ids: set[Any] | None = None,
     ) -> None:
         self.usage = usage or []
         self.market_rows = market_rows or []
         self.recent = recent
         self.fixture_checkpoints = fixture_checkpoints or []
         self.persisted_dates = persisted_dates or []
+        self.mapped_fixture_ids = mapped_fixture_ids or set()
 
     class _Cursor:
         def __init__(self, connection: _PlanConnection) -> None:
@@ -108,6 +110,13 @@ class _PlanConnection:
             return _Result(rows=[])
         if "FROM provider_response_cache" in sql:
             return _Result(one=None)
+        if "FROM provider_entity_mappings" in sql and "provider = 'ODDS_API_IO'" in sql:
+            return _Result(
+                rows=[
+                    (uuid4(), f"event-{fixture_id}", fixture_id)
+                    for fixture_id in self.mapped_fixture_ids
+                ]
+            )
         if "FROM fixtures fixture" in sql:
             return _Result(rows=[])
         raise AssertionError(f"unexpected planning SQL: {sql[:80]}")
@@ -217,6 +226,28 @@ def test_fresh_market_needs_no_request_but_aging_market_is_selectively_due() -> 
     assert fresh.market_requests_max == 0
     assert aging.market_fixtures_due == 1
     assert aging.market_requests_max == 2
+
+
+def test_verified_event_mapping_removes_repeat_discovery_from_market_plan() -> None:
+    now = datetime(2026, 8, 14, 9, tzinfo=UTC)
+    fixture_id = uuid4()
+    plan = build_product_refresh_plan(
+        _PlanConnection(
+            market_rows=[
+                (fixture_id, "Championship", now + timedelta(days=2), now - timedelta(hours=4), now)
+            ],
+            mapped_fixture_ids={fixture_id},
+        ),  # type: ignore[arg-type]
+        as_of=now,
+    )
+    reuse = plan.diagnostics["market"]["odds_api_io_mapping_reuse"]
+    assert plan.market_requests_max == 1
+    assert reuse == {
+        "targets": 1,
+        "verified_durable_mappings": 1,
+        "discovery_requests": 0,
+        "policy": "DIRECT_EVENT_REFRESH_AFTER_UNAMBIGUOUS_VERIFIED_MAPPING",
+    }
 
 
 def test_market_due_rows_prioritize_high_feq_without_refetching_fresh_market() -> None:
@@ -476,7 +507,7 @@ def test_feq_decomposition_uses_existing_product_dimensions_and_m9_floor() -> No
         M9_MINIMUM_FEQ
         == DecisionPolicy().thresholds[next(iter(DecisionPolicy().thresholds))].minimum_feq
     )
-    assert PRODUCT_REFRESH_POLICY_VERSION == "product-refresh-v1.6.0"
+    assert PRODUCT_REFRESH_POLICY_VERSION == "product-refresh-v1.7.0"
 
 
 def test_stats_enrichment_is_narrow_and_comparison_decision_funnel_remains_existing_path() -> None:

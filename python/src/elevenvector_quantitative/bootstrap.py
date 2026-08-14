@@ -73,7 +73,7 @@ from .market import (
 from .persistence import PostgresAcquisitionStore, ProviderMappingWrite, write_provider_mapping
 from .research import ResearchDatasetBuilder, ResearchStatus
 
-BOOTSTRAP_POLICY_VERSION = "hosted-bootstrap-v1.2.0-free-only"
+BOOTSTRAP_POLICY_VERSION = "hosted-bootstrap-v1.3.0-free-only"
 IDENTITY_MAPPING_VERSION = "hosted-bootstrap-identity-v1.2.0"
 NEON_STORAGE_BUDGET_BYTES = 500_000_000
 HISTORY_SAMPLE_THRESHOLD = 120
@@ -440,6 +440,29 @@ def _ensure_mapping(
     if result.mapping_id is None:
         raise ValueError("provider mapping could not be created")
     return result.mapping_id
+
+
+def _active_verified_odds_api_io_fixture_mappings(
+    connection: psycopg.Connection[Any], fixture_ids: Sequence[UUID]
+) -> dict[UUID, tuple[UUID, str]]:
+    """Return only unambiguous durable fixture mappings safe for direct odds refresh."""
+
+    if not fixture_ids:
+        return {}
+    rows = connection.execute(
+        """SELECT id, provider_entity_id, fixture_id
+           FROM provider_entity_mappings
+           WHERE provider = 'ODDS_API_IO'
+             AND entity_type = 'FIXTURE'
+             AND mapping_state = 'VERIFIED'
+             AND valid_to IS NULL
+             AND fixture_id = ANY(%s)""",
+        (list(fixture_ids),),
+    ).fetchall()
+    candidates: dict[UUID, list[tuple[UUID, str]]] = {}
+    for mapping_id, provider_event_id, fixture_id in rows:
+        candidates.setdefault(fixture_id, []).append((mapping_id, str(provider_event_id)))
+    return {fixture_id: values[0] for fixture_id, values in candidates.items() if len(values) == 1}
 
 
 def _ensure_competition(
@@ -944,20 +967,6 @@ class BootstrapExecutor:
     def _markets(self, fixture_ids: Sequence[UUID], start: date, window_days: int) -> int:
         if not fixture_ids:
             return 0
-        discovery = self.odds_api_io.william_hill_events(
-            from_date=datetime.combine(start, datetime.min.time(), tzinfo=UTC)
-            .isoformat()
-            .replace("+00:00", "Z"),
-            to_date=datetime.combine(
-                start + timedelta(days=window_days), datetime.max.time(), tzinfo=UTC
-            )
-            .isoformat()
-            .replace("+00:00", "Z"),
-            mode=AcquisitionMode.FREE_ONLY,
-        )
-        if not _success(discovery):
-            return 0
-        events = _rows(discovery.payload)
         fixtures = self.connection.execute(
             """SELECT fixture.id, competition.id, fixture.home_team_id, fixture.away_team_id,
                       home.canonical_name, away.canonical_name, fixture.kickoff_at,
@@ -971,12 +980,50 @@ class BootstrapExecutor:
             (list(fixture_ids),),
         ).fetchall()
         fixture_order = {fixture_id: index for index, fixture_id in enumerate(fixture_ids)}
+        durable_mappings = _active_verified_odds_api_io_fixture_mappings(
+            self.connection, [fixture[0] for fixture in fixtures]
+        )
         contexts: list[ReconciledMarketContext] = []
+        discovery_candidates: list[tuple[tuple[Any, ...], CanonicalFixtureIdentity, str]] = []
         for fixture in fixtures:
             fixture_identity = CanonicalFixtureIdentity(*fixture[:7])
             expected_league = ODDS_API_IO_COMPETITION_ALIASES.get(fixture[7])
             if expected_league is None:
                 continue
+            durable_mapping = durable_mappings.get(fixture_identity.fixture_id)
+            if durable_mapping is not None:
+                mapping_id, provider_event_id = durable_mapping
+                contexts.append(
+                    ReconciledMarketContext(
+                        fixture_identity,
+                        VerifiedFixtureMapping(
+                            mapping_id,
+                            SourceProvider.ODDS_API_IO,
+                            provider_event_id,
+                            fixture_identity.fixture_id,
+                        ),
+                    )
+                )
+                continue
+            discovery_candidates.append((fixture, fixture_identity, expected_league))
+
+        events: list[dict[str, Any]] = []
+        if discovery_candidates:
+            discovery = self.odds_api_io.william_hill_events(
+                from_date=datetime.combine(start, datetime.min.time(), tzinfo=UTC)
+                .isoformat()
+                .replace("+00:00", "Z"),
+                to_date=datetime.combine(
+                    start + timedelta(days=window_days), datetime.max.time(), tzinfo=UTC
+                )
+                .isoformat()
+                .replace("+00:00", "Z"),
+                mode=AcquisitionMode.FREE_ONLY,
+            )
+            if _success(discovery):
+                events = _rows(discovery.payload)
+
+        for fixture, fixture_identity, expected_league in discovery_candidates:
             for event in events:
                 home, away = _name_from_event(event, "home"), _name_from_event(event, "away")
                 provider_league = _league_name_from_event(event)
