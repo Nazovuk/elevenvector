@@ -49,7 +49,13 @@ export default async function SystemPage() {
         <Row label="Covered competitions / upcoming"><span className="numeric">{system.product.coveredCompetitions} / {system.product.upcomingFixtures}</span></Row>
         <Row label="Fixture coverage"><span className="numeric">{system.product.fixtureCoveragePercent.toFixed(2)}%</span></Row>
         <Row label="Forecast / team-specific"><span className="numeric">{system.product.forecastCoveragePercent.toFixed(2)}% / {system.product.teamSpecificCoveragePercent.toFixed(2)}%</span></Row>
-        <Row label="William Hill / decisions"><span className="numeric">{system.product.whCoveragePercent.toFixed(2)}% / {system.product.decisionCoveragePercent.toFixed(2)}%</span></Row>
+        <Row label="Synchronized forecasts"><span className="numeric">{system.product.synchronizedForecastCoveragePercent.toFixed(2)}%</span></Row>
+        <Row label="William Hill / synchronized"><span className="numeric">{system.product.whCoveragePercent.toFixed(2)}% / {system.product.synchronizedWhCoveragePercent.toFixed(2)}%</span></Row>
+        <Row label="Comparisons / decisions"><span className="numeric">{system.product.comparisonCoveragePercent.toFixed(2)}% / {system.product.decisionCoveragePercent.toFixed(2)}%</span></Row>
+        <Row label="FEQ ≥ 70 / BAQ sufficient"><span className="numeric">{system.product.feqAtLeast70} / {system.product.baqSufficient}</span></Row>
+        <Row label="PASS data / market"><span className="numeric">{system.product.decisionStates.passData} / {system.product.decisionStates.passMarket}</span></Row>
+        <Row label="PASS no edge / uncertainty"><span className="numeric">{system.product.decisionStates.passNoEdge} / {system.product.decisionStates.passUncertainty}</span></Row>
+        <Row label="Watch / candidate / decision-ready"><span className="numeric">{system.product.decisionStates.watch} / {system.product.decisionStates.candidate} / {system.product.decisionReady}</span></Row>
         <Row label="Latest product refresh">{displayTimestamp(system.product.latestRefreshAt)}</Row>
         <Row label="Next scheduled refresh">{displayTimestamp(system.product.nextScheduledRefresh)}</Row>
       </dl><p className="muted-copy">Daily 03:17 UTC on the free scheduler; controlled intraday refresh remains manual.</p></div></Section>

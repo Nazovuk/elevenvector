@@ -116,7 +116,8 @@ def test_difference_selection_human_terms_and_compact_missing_states() -> None:
     formatting = read("lib/format.ts")
     detail = read("components/match-intelligence.tsx")
     assert "Math.abs(value.edgePp" in product
-    assert 'PASS_DATA: "Pass — evidence too weak"' in formatting
+    assert 'PASS_DATA: "Pass · Football evidence insufficient"' in formatting
+    assert 'PASS_UNCERTAINTY: "Pass · Model uncertainty not validated"' in formatting
     assert 'value === "RAW" ? "Uncalibrated"' in formatting
     assert "<strong>XI</strong><span>Not available</span>" in detail
     assert "No canonical meetings" in detail

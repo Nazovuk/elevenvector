@@ -224,7 +224,8 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
   JOIN teams AS home ON home.id = fixture.home_team_id
   JOIN teams AS away ON away.id = fixture.away_team_id
   LEFT JOIN LATERAL (
-    SELECT prediction.data_class, prediction.prediction_stage, prediction.registry_role,
+    SELECT prediction.id, prediction.prediction_timestamp, prediction.data_class,
+           prediction.prediction_stage, prediction.registry_role,
            (CASE WHEN artifact.fitting_configuration->>'route_kind' =
                           'DIXON_COLES_TEAM_SPECIFIC_STRICT'
                  THEN 'Team-specific' ELSE 'Pooled baseline' END) ||
@@ -236,12 +237,6 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
     FROM prediction_snapshots AS prediction
     JOIN model_artifacts AS artifact ON artifact.id = prediction.model_artifact_id
     WHERE prediction.fixture_id = fixture.id AND prediction.registry_role = '${role}'
-      AND prediction.prediction_timestamp >= COALESCE(
-        (SELECT max(latest_feature.prediction_timestamp)
-         FROM feature_snapshots AS latest_feature
-         WHERE latest_feature.fixture_id = fixture.id),
-        prediction.prediction_timestamp
-      )
     ORDER BY CASE WHEN artifact.fitting_configuration->>'route_kind' =
                        'DIXON_COLES_TEAM_SPECIFIC_STRICT' THEN 1 ELSE 0 END DESC,
              prediction.prediction_timestamp DESC,
@@ -290,6 +285,13 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
     LEFT JOIN market_quote_observations AS away_quote ON away_quote.id = snapshot.away_quote_id
     WHERE snapshot.fixture_id = fixture.id
       AND snapshot.market IN ('MATCH_RESULT_1X2', '1X2', 'ONE_X_TWO')
+      AND (prediction.prediction_timestamp IS NULL OR (
+        (snapshot.provider_updated_at IS NULL
+          OR snapshot.provider_updated_at <= prediction.prediction_timestamp)
+        AND snapshot.observed_at <= prediction.prediction_timestamp
+        AND snapshot.retrieved_at <= prediction.prediction_timestamp
+        AND snapshot.created_at <= prediction.prediction_timestamp
+      ))
     ORDER BY COALESCE(snapshot.provider_updated_at,snapshot.retrieved_at) DESC,
              snapshot.observed_at DESC, snapshot.created_at DESC LIMIT 1
   ) AS market ON TRUE
@@ -298,6 +300,7 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
     FROM market_intelligence_snapshots
     WHERE fixture_id = fixture.id AND comparison_state = 'COMPARISON_AVAILABLE'
       AND comparison_scope = '${mode}'
+      AND prediction_snapshot_id = prediction.id
     ORDER BY abs(edge_pp) DESC NULLS LAST, created_at DESC LIMIT 1
   ) AS opportunity ON TRUE
   LEFT JOIN LATERAL (
@@ -316,6 +319,8 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
     SELECT state, mode, reason_codes, feq, baq
     FROM decision_snapshots
     WHERE fixture_id = fixture.id AND mode = '${mode}'
+      AND ((prediction.id IS NOT NULL AND prediction_snapshot_id = prediction.id)
+        OR (prediction.id IS NULL AND prediction_snapshot_id IS NULL))
     ORDER BY decided_at DESC, created_at DESC LIMIT 1
   ) AS decision ON TRUE`;
 }
@@ -885,7 +890,8 @@ export async function getProductCoverage(): Promise<DataEnvelope<ProductCoverage
               EXISTS (SELECT 1 FROM market_intelligence_snapshots intelligence
                       WHERE intelligence.fixture_id = fixture.id
                         AND intelligence.comparison_scope = 'SHADOW'
-                        AND intelligence.comparison_state = 'COMPARISON_AVAILABLE') AS compared,
+                        AND intelligence.comparison_state = 'COMPARISON_AVAILABLE'
+                        AND intelligence.prediction_snapshot_id = prediction.id) AS compared,
               CASE
                 WHEN prediction.id IS NOT NULL THEN NULL
                 WHEN feature.data_class = 'MODEL_DEGRADED' THEN 'TEAM_HISTORY_UNAVAILABLE'
@@ -897,12 +903,6 @@ export async function getProductCoverage(): Promise<DataEnvelope<ProductCoverage
          SELECT prediction.id FROM prediction_snapshots prediction
          JOIN model_artifacts artifact ON artifact.id = prediction.model_artifact_id
          WHERE prediction.fixture_id = fixture.id AND prediction.registry_role = 'CHALLENGER'
-           AND prediction.prediction_timestamp >= COALESCE(
-             (SELECT max(latest_feature.prediction_timestamp)
-              FROM feature_snapshots AS latest_feature
-              WHERE latest_feature.fixture_id = fixture.id),
-             prediction.prediction_timestamp
-           )
          ORDER BY CASE WHEN artifact.fitting_configuration->>'route_kind' =
                             'DIXON_COLES_TEAM_SPECIFIC_STRICT' THEN 1 ELSE 0 END DESC,
                   prediction.prediction_timestamp DESC, prediction.created_at DESC LIMIT 1
@@ -1331,12 +1331,6 @@ export async function getFixtureDetail(
          LEFT JOIN prediction_xi_adjustments AS xi ON xi.prediction_snapshot_id = prediction.id
          LEFT JOIN prediction_context_adjustments AS context ON context.prediction_snapshot_id = prediction.id
          WHERE prediction.fixture_id = $1::uuid AND prediction.registry_role = $2
-           AND prediction.prediction_timestamp >= COALESCE(
-             (SELECT max(latest_feature.prediction_timestamp)
-              FROM feature_snapshots AS latest_feature
-              WHERE latest_feature.fixture_id = $1::uuid),
-             prediction.prediction_timestamp
-           )
          ORDER BY CASE WHEN artifact.fitting_configuration->>'route_kind' =
                             'DIXON_COLES_TEAM_SPECIFIC_STRICT' THEN 1 ELSE 0 END DESC,
                   prediction.prediction_timestamp DESC,
@@ -1357,8 +1351,16 @@ export async function getFixtureDetail(
                 freshness_state
          FROM market_intelligence_snapshots WHERE fixture_id = $1::uuid
            AND comparison_scope = $2
+           AND prediction_snapshot_id = (
+             SELECT value.id FROM prediction_snapshots value
+             JOIN model_artifacts artifact ON artifact.id=value.model_artifact_id
+             WHERE value.fixture_id=$1::uuid AND value.registry_role=$3
+             ORDER BY CASE WHEN artifact.fitting_configuration->>'route_kind'=
+                                'DIXON_COLES_TEAM_SPECIFIC_STRICT' THEN 1 ELSE 0 END DESC,
+                      value.prediction_timestamp DESC,value.created_at DESC,value.id DESC LIMIT 1
+           )
          ORDER BY market, outcome, created_at DESC, id DESC`,
-        [id, mode],
+        [id, mode, predictionRole],
       ),
       query<DecisionRow>(`${DECISION_SELECT} WHERE decision.fixture_id = $1::uuid AND decision.mode = $2 ORDER BY decision.decided_at`, [id, mode]),
       getHistory(row.home_team_id, iso(row.kickoff_at), false),
@@ -1632,7 +1634,20 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
       next_scheduled_refresh: Date;
       live_upcoming: string;
       live_forecasts: string;
+      live_synchronized_forecasts: string;
       live_team_specific: string;
+      live_synchronized_wh: string;
+      live_comparisons: string;
+      live_decisions: string;
+      feq_at_least_70: string;
+      baq_sufficient: string;
+      pass_data: string;
+      pass_market: string;
+      pass_no_edge: string;
+      pass_uncertainty: string;
+      watch: string;
+      candidate: string;
+      decision_ready: string;
       coverage_metrics: {
         covered_competitions?: number;
         persisted_upcoming_fixtures?: number;
@@ -1643,45 +1658,125 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
         decision_coverage?: { percent?: number };
       } | null;
     }>(
-      `SELECT latest.status, latest.ended_at, latest.coverage_metrics,
+      `WITH upcoming AS (
+         SELECT fixture.id, fixture.kickoff_at
+         FROM fixtures fixture
+         JOIN competition_seasons season ON season.id=fixture.competition_season_id
+         JOIN competitions competition ON competition.id=season.competition_id
+         WHERE competition.canonical_name=ANY(ARRAY[
+           'Championship','2. Bundesliga','Ligue 2','K League 1','Eliteserien'
+         ]) AND fixture.fixture_status IN ('SCHEDULED','POSTPONED')
+           AND fixture.kickoff_at>CURRENT_TIMESTAMP
+           AND fixture.kickoff_at<=CURRENT_TIMESTAMP+INTERVAL '7 days'
+       ), matrix AS (
+         SELECT upcoming.id, prediction.id AS prediction_id,
+                prediction.route_kind, prediction.prediction_timestamp,
+                NOT EXISTS (
+                  SELECT 1 FROM market_snapshots newer
+                  WHERE newer.fixture_id=upcoming.id AND newer.market='MATCH_RESULT_1X2'
+                    AND ((newer.provider_updated_at IS NOT NULL
+                          AND newer.provider_updated_at>prediction.prediction_timestamp)
+                      OR newer.observed_at>prediction.prediction_timestamp
+                      OR newer.retrieved_at>prediction.prediction_timestamp
+                      OR newer.created_at>prediction.prediction_timestamp)
+                ) AS synchronized_forecast,
+                market.id AS market_id,
+                EXISTS (
+                  SELECT 1 FROM market_intelligence_snapshots intelligence
+                  WHERE intelligence.fixture_id=upcoming.id
+                    AND intelligence.prediction_snapshot_id=prediction.id
+                    AND intelligence.market_snapshot_id=market.id
+                    AND intelligence.comparison_scope='SHADOW'
+                    AND intelligence.comparison_state='COMPARISON_AVAILABLE'
+                ) AS compared
+         FROM upcoming
+         LEFT JOIN LATERAL (
+           SELECT value.id,value.prediction_timestamp,
+                  artifact.fitting_configuration->>'route_kind' AS route_kind
+           FROM prediction_snapshots value
+           JOIN model_artifacts artifact ON artifact.id=value.model_artifact_id
+           WHERE value.fixture_id=upcoming.id AND value.registry_role='CHALLENGER'
+           ORDER BY CASE WHEN artifact.fitting_configuration->>'route_kind'=
+                              'DIXON_COLES_TEAM_SPECIFIC_STRICT' THEN 1 ELSE 0 END DESC,
+                    value.prediction_timestamp DESC,value.created_at DESC,value.id DESC LIMIT 1
+         ) prediction ON TRUE
+         LEFT JOIN LATERAL (
+           SELECT value.id FROM market_snapshots value
+           WHERE value.fixture_id=upcoming.id AND value.market='MATCH_RESULT_1X2'
+             AND prediction.id IS NOT NULL
+             AND (value.provider_updated_at IS NULL
+                  OR value.provider_updated_at<=prediction.prediction_timestamp)
+             AND value.observed_at<=prediction.prediction_timestamp
+             AND value.retrieved_at<=prediction.prediction_timestamp
+             AND value.created_at<=prediction.prediction_timestamp
+             AND value.evidence_state='WH_CONFIRMED'
+             AND value.completion_state='COMPLETE'
+             AND value.overround_state='NORMAL'
+             AND value.evidence_quality_state IN ('SINGLE_SOURCE','CONSISTENT')
+           ORDER BY COALESCE(value.provider_updated_at,value.retrieved_at) DESC,
+                    value.observed_at DESC,value.created_at DESC,value.id DESC LIMIT 1
+         ) market ON TRUE
+       ), latest_decision AS (
+         SELECT DISTINCT ON (decision.fixture_id,decision.market,decision.outcome)
+                decision.fixture_id,decision.state,decision.feq,decision.baq
+         FROM decision_snapshots decision
+         JOIN matrix ON matrix.id=decision.fixture_id
+         WHERE decision.mode='SHADOW'
+           AND ((matrix.prediction_id IS NOT NULL
+                 AND decision.prediction_snapshot_id=matrix.prediction_id)
+             OR (matrix.prediction_id IS NULL AND decision.prediction_snapshot_id IS NULL))
+         ORDER BY decision.fixture_id,decision.market,decision.outcome,
+                  decision.decided_at DESC,decision.created_at DESC,decision.id DESC
+       ), fixture_decision AS (
+         SELECT fixture_id,max(feq) AS feq,max(baq) AS baq FROM latest_decision GROUP BY fixture_id
+       ), live AS (
+         SELECT count(*)::int AS upcoming,
+                count(prediction_id)::int AS forecasts,
+                count(*) FILTER (WHERE prediction_id IS NOT NULL AND synchronized_forecast)::int
+                  AS synchronized_forecasts,
+                count(*) FILTER (WHERE route_kind='DIXON_COLES_TEAM_SPECIFIC_STRICT')::int
+                  AS team_specific,
+                count(*) FILTER (WHERE market_id IS NOT NULL AND fixture_decision.baq>=70)::int
+                  AS synchronized_wh,
+                count(*) FILTER (WHERE compared)::int AS comparisons,
+                count(fixture_decision.fixture_id)::int AS decisions,
+                count(*) FILTER (WHERE fixture_decision.feq>=70)::int AS feq_at_least_70,
+                count(*) FILTER (WHERE fixture_decision.baq>=70)::int AS baq_sufficient
+         FROM matrix LEFT JOIN fixture_decision ON fixture_decision.fixture_id=matrix.id
+       ), decision_state AS (
+         SELECT count(*) FILTER (WHERE state='PASS_DATA')::int AS pass_data,
+                count(*) FILTER (WHERE state='PASS_MARKET')::int AS pass_market,
+                count(*) FILTER (WHERE state='PASS_NO_EDGE')::int AS pass_no_edge,
+                count(*) FILTER (WHERE state='PASS_UNCERTAINTY')::int AS pass_uncertainty,
+                count(*) FILTER (WHERE state='WATCH')::int AS watch,
+                count(*) FILTER (WHERE state='CANDIDATE')::int AS candidate,
+                count(*) FILTER (WHERE state='ACTIONABLE')::int AS decision_ready
+         FROM latest_decision
+       )
+       SELECT latest.status, latest.ended_at, latest.coverage_metrics,
               live.upcoming::text AS live_upcoming,
               live.forecasts::text AS live_forecasts,
+              live.synchronized_forecasts::text AS live_synchronized_forecasts,
               live.team_specific::text AS live_team_specific,
+              live.synchronized_wh::text AS live_synchronized_wh,
+              live.comparisons::text AS live_comparisons,
+              live.decisions::text AS live_decisions,
+              live.feq_at_least_70::text AS feq_at_least_70,
+              live.baq_sufficient::text AS baq_sufficient,
+              decision_state.pass_data::text AS pass_data,
+              decision_state.pass_market::text AS pass_market,
+              decision_state.pass_no_edge::text AS pass_no_edge,
+              decision_state.pass_uncertainty::text AS pass_uncertainty,
+              decision_state.watch::text AS watch,
+              decision_state.candidate::text AS candidate,
+              decision_state.decision_ready::text AS decision_ready,
               CASE WHEN CURRENT_TIMESTAMP < date_trunc('day', CURRENT_TIMESTAMP) + INTERVAL '3 hours 17 minutes'
                    THEN date_trunc('day', CURRENT_TIMESTAMP) + INTERVAL '3 hours 17 minutes'
                    ELSE date_trunc('day', CURRENT_TIMESTAMP) + INTERVAL '1 day 3 hours 17 minutes'
               END AS next_scheduled_refresh
        FROM (SELECT status, ended_at, coverage_metrics FROM product_refresh_runs
              ORDER BY ended_at DESC LIMIT 1) latest
-       CROSS JOIN LATERAL (
-         SELECT count(*)::int AS upcoming,
-                count(prediction.id)::int AS forecasts,
-                count(*) FILTER (WHERE prediction.route_kind='DIXON_COLES_TEAM_SPECIFIC_STRICT')::int
-                  AS team_specific
-         FROM fixtures fixture
-         JOIN competition_seasons season ON season.id=fixture.competition_season_id
-         JOIN competitions competition ON competition.id=season.competition_id
-         LEFT JOIN LATERAL (
-           SELECT value.id,artifact.fitting_configuration->>'route_kind' AS route_kind
-           FROM prediction_snapshots value
-           JOIN model_artifacts artifact ON artifact.id=value.model_artifact_id
-           WHERE value.fixture_id=fixture.id AND value.registry_role='CHALLENGER'
-             AND value.prediction_timestamp >= COALESCE(
-               (SELECT max(latest_feature.prediction_timestamp)
-                FROM feature_snapshots latest_feature
-                WHERE latest_feature.fixture_id=fixture.id),
-               value.prediction_timestamp
-             )
-           ORDER BY CASE WHEN artifact.fitting_configuration->>'route_kind'=
-                              'DIXON_COLES_TEAM_SPECIFIC_STRICT' THEN 1 ELSE 0 END DESC,
-                    value.prediction_timestamp DESC,value.created_at DESC,value.id DESC LIMIT 1
-         ) prediction ON TRUE
-         WHERE competition.canonical_name=ANY(ARRAY[
-           'Championship','2. Bundesliga','Ligue 2','K League 1','Eliteserien'
-         ]) AND fixture.fixture_status IN ('SCHEDULED','POSTPONED')
-           AND fixture.kickoff_at>CURRENT_TIMESTAMP
-           AND fixture.kickoff_at<=CURRENT_TIMESTAMP+INTERVAL '7 days'
-       ) live`,
+       CROSS JOIN live CROSS JOIN decision_state`,
     ),
   ]);
   const databaseState = [migration, fixture, historical, quote, providerUsage, coverage, research, scheduler, storage, largestTables, champion, m10, m11, prospective, shadowRegistry, product].find(
@@ -1716,16 +1811,34 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
       const metrics = row?.coverage_metrics;
       const liveUpcoming = Number(row?.live_upcoming ?? 0);
       const liveForecasts = Number(row?.live_forecasts ?? 0);
+      const liveSynchronizedForecasts = Number(row?.live_synchronized_forecasts ?? 0);
       const liveTeamSpecific = Number(row?.live_team_specific ?? 0);
+      const liveSynchronizedWh = Number(row?.live_synchronized_wh ?? 0);
+      const liveComparisons = Number(row?.live_comparisons ?? 0);
+      const liveDecisions = Number(row?.live_decisions ?? 0);
       return {
         status: row?.status ?? "NOT_RUN",
         coveredCompetitions: Number(metrics?.covered_competitions ?? 0),
         upcomingFixtures: liveUpcoming,
         fixtureCoveragePercent: Number(metrics?.fixture_coverage?.percent ?? 0),
         forecastCoveragePercent: liveUpcoming > 0 ? 100 * liveForecasts / liveUpcoming : 0,
+        synchronizedForecastCoveragePercent: liveUpcoming > 0 ? 100 * liveSynchronizedForecasts / liveUpcoming : 0,
         teamSpecificCoveragePercent: liveUpcoming > 0 ? 100 * liveTeamSpecific / liveUpcoming : 0,
         whCoveragePercent: Number(metrics?.wh_coverage?.percent ?? 0),
-        decisionCoveragePercent: Number(metrics?.decision_coverage?.percent ?? 0),
+        synchronizedWhCoveragePercent: liveUpcoming > 0 ? 100 * liveSynchronizedWh / liveUpcoming : 0,
+        comparisonCoveragePercent: liveUpcoming > 0 ? 100 * liveComparisons / liveUpcoming : 0,
+        decisionCoveragePercent: liveUpcoming > 0 ? 100 * liveDecisions / liveUpcoming : 0,
+        feqAtLeast70: Number(row?.feq_at_least_70 ?? 0),
+        baqSufficient: Number(row?.baq_sufficient ?? 0),
+        decisionStates: {
+          passData: Number(row?.pass_data ?? 0),
+          passMarket: Number(row?.pass_market ?? 0),
+          passNoEdge: Number(row?.pass_no_edge ?? 0),
+          passUncertainty: Number(row?.pass_uncertainty ?? 0),
+          watch: Number(row?.watch ?? 0),
+          candidate: Number(row?.candidate ?? 0),
+        },
+        decisionReady: Number(row?.decision_ready ?? 0),
         latestRefreshAt: row?.ended_at ? iso(row.ended_at) : null,
         nextScheduledRefresh: row?.next_scheduled_refresh ? iso(row.next_scheduled_refresh) : null,
       };

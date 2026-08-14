@@ -22,10 +22,12 @@ def test_evidence_recovery_has_no_provider_transport_or_acquisition_path() -> No
     assert '"network_calls": 0' in source
 
 
-def test_shadow_and_web_do_not_surface_predictions_older_than_latest_features() -> None:
+def test_shadow_and_web_retain_latest_legitimate_prediction_and_bind_temporal_market() -> None:
     shadow_source = inspect.getsource(recovery.ShadowService.materialize_product_evidence)
     web_source = (recovery.Path.cwd().parent / "apps" / "web" / "src" / "lib" / "db.ts").read_text(
         encoding="utf-8"
     )
-    assert "max(feature.prediction_timestamp)" in shadow_source
-    assert web_source.count("max(latest_feature.prediction_timestamp)") >= 3
+    assert "max(feature.prediction_timestamp)" not in shadow_source
+    assert "available_by=market_cutoff" in shadow_source
+    assert "snapshot.created_at <= prediction.prediction_timestamp" in web_source
+    assert "prediction_snapshot_id = prediction.id" in web_source

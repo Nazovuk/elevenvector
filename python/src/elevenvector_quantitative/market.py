@@ -1466,14 +1466,21 @@ class MarketService:
             freshness_policy_version=row["freshness_policy_version"],
         )
 
-    def latest_snapshots_for_fixture(self, fixture_id: UUID) -> tuple[MarketSnapshot, ...]:
+    def latest_snapshots_for_fixture(
+        self, fixture_id: UUID, *, available_by: datetime | None = None
+    ) -> tuple[MarketSnapshot, ...]:
+        cutoff = _utc(available_by) if available_by is not None else None
         rows = self.connection.execute(
             """SELECT DISTINCT ON (market, source_provider) id FROM market_snapshots
                WHERE fixture_id = %s
+                 AND (%s::timestamptz IS NULL OR (
+                   (provider_updated_at IS NULL OR provider_updated_at <= %s)
+                   AND observed_at <= %s AND retrieved_at <= %s AND created_at <= %s
+                 ))
                ORDER BY market, source_provider,
                         COALESCE(provider_updated_at, retrieved_at) DESC,
                         observed_at DESC, created_at DESC, id DESC""",
-            (fixture_id,),
+            (fixture_id, cutoff, cutoff, cutoff, cutoff, cutoff),
         ).fetchall()
         by_market: dict[Market, list[MarketSnapshot]] = {}
         for row in rows:

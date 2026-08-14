@@ -329,9 +329,23 @@ export interface SystemStatus {
     upcomingFixtures: number;
     fixtureCoveragePercent: number;
     forecastCoveragePercent: number;
+    synchronizedForecastCoveragePercent: number;
     teamSpecificCoveragePercent: number;
     whCoveragePercent: number;
+    synchronizedWhCoveragePercent: number;
+    comparisonCoveragePercent: number;
     decisionCoveragePercent: number;
+    feqAtLeast70: number;
+    baqSufficient: number;
+    decisionStates: {
+      passData: number;
+      passMarket: number;
+      passNoEdge: number;
+      passUncertainty: number;
+      watch: number;
+      candidate: number;
+    };
+    decisionReady: number;
     latestRefreshAt: string | null;
     nextScheduledRefresh: string | null;
   };

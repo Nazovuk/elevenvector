@@ -29,6 +29,7 @@ from elevenvector_quantitative.product_refresh import (
     _market_due_rows,
     _market_provider_route,
     _mean_feq_dimension,
+    _prediction_synchronization_plan,
     build_product_refresh_plan,
 )
 
@@ -61,6 +62,26 @@ class _PlanConnection:
         self.market_rows = market_rows or []
         self.recent = recent
 
+    class _Cursor:
+        def __init__(self, connection: _PlanConnection) -> None:
+            self.connection = connection
+            self.result = _Result()
+
+        def __enter__(self) -> _PlanConnection._Cursor:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def execute(self, sql: str, params: object = None) -> None:
+            self.result = self.connection.execute(sql, params)
+
+        def fetchall(self) -> list[tuple[Any, ...]]:
+            return self.result.fetchall()
+
+    def cursor(self, **_kwargs: object) -> _PlanConnection._Cursor:
+        return self._Cursor(self)
+
     def execute(self, sql: str, _params: object = None) -> _Result:
         if "FROM product_refresh_runs" in sql:
             assert "status = 'COMPLETED'" in sql
@@ -80,6 +101,30 @@ class _PlanConnection:
         if "FROM fixtures fixture" in sql:
             return _Result(rows=[])
         raise AssertionError(f"unexpected planning SQL: {sql[:80]}")
+
+
+class _SynchronizationConnection:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self.rows = rows
+
+    class _Cursor:
+        def __init__(self, rows: list[dict[str, Any]]) -> None:
+            self.rows = rows
+
+        def __enter__(self) -> _SynchronizationConnection._Cursor:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def execute(self, _sql: str, _params: object = None) -> None:
+            return None
+
+        def fetchall(self) -> list[dict[str, Any]]:
+            return self.rows
+
+    def cursor(self, **_kwargs: object) -> _SynchronizationConnection._Cursor:
+        return self._Cursor(self.rows)
 
 
 def test_current_operational_universe_remains_the_five_governed_targets() -> None:
@@ -197,6 +242,77 @@ def test_market_priority_keeps_missing_high_feq_ahead_of_moderate_and_low() -> N
     assert _market_decision_value_priority(
         feq=60.0, freshness=FreshnessState.STALE, has_market=True
     ) < _market_decision_value_priority(feq=20.0, freshness=FreshnessState.STALE, has_market=True)
+
+
+def test_market_after_old_prediction_requires_one_stage_compatible_synchronization() -> None:
+    now = datetime(2026, 8, 14, 12, tzinfo=UTC)
+    fixture_id = uuid4()
+    prediction_cutoff = now - timedelta(minutes=10)
+    row = {
+        "id": fixture_id,
+        "kickoff_at": now + timedelta(hours=6),
+        "competition": "Ligue 2",
+        "home_team": "Home",
+        "away_team": "Away",
+        "feature_id": uuid4(),
+        "feature_cutoff": prediction_cutoff,
+        "prediction_id": uuid4(),
+        "prediction_cutoff": prediction_cutoff,
+        "market_id": uuid4(),
+        "provider_updated_at": now - timedelta(minutes=20),
+        "market_observed_at": now - timedelta(minutes=1),
+        "retrieved_at": now - timedelta(minutes=1),
+        "market_created_at": now,
+        "prospective_early_captured": True,
+    }
+    plan = _prediction_synchronization_plan(
+        _SynchronizationConnection([row]),  # type: ignore[arg-type]
+        as_of=now,
+        horizon_end=now + timedelta(days=7),
+    )
+    assert plan["fixture_ids"] == [str(fixture_id)]
+    assert plan["fixtures_requiring_new_feature_prediction"] == 1
+    assert plan["details"][0]["reason"] == "MARKET_AFTER_LATEST_PREDICTION"  # type: ignore[index]
+    assert plan["model_market_inputs"] == 0
+
+
+def test_synchronized_prediction_is_idempotent_until_new_evidence_arrives() -> None:
+    now = datetime(2026, 8, 14, 12, tzinfo=UTC)
+    prediction_cutoff = now - timedelta(minutes=1)
+    row = {
+        "id": uuid4(),
+        "kickoff_at": now + timedelta(hours=6),
+        "competition": "Ligue 2",
+        "home_team": "Home",
+        "away_team": "Away",
+        "feature_id": uuid4(),
+        "feature_cutoff": prediction_cutoff,
+        "prediction_id": uuid4(),
+        "prediction_cutoff": prediction_cutoff,
+        "market_id": uuid4(),
+        "provider_updated_at": now - timedelta(hours=1),
+        "market_observed_at": now - timedelta(minutes=2),
+        "retrieved_at": now - timedelta(minutes=2),
+        "market_created_at": now - timedelta(minutes=2),
+        "prospective_early_captured": True,
+    }
+    plan = _prediction_synchronization_plan(
+        _SynchronizationConnection([row]),  # type: ignore[arg-type]
+        as_of=now,
+        horizon_end=now + timedelta(days=7),
+    )
+    assert plan["fixture_ids"] == []
+    assert plan["details"][0]["reason"] == "CURRENT_CHAIN_SYNCHRONIZED"  # type: ignore[index]
+
+
+def test_plan_reports_separate_local_synchronization_comparison_and_decision_work() -> None:
+    now = datetime(2026, 8, 14, 9, tzinfo=UTC)
+    serial = build_product_refresh_plan(_PlanConnection(), as_of=now).serializable()  # type: ignore[arg-type]
+    assert serial["prediction_synchronization"]["provider_calls"] == 0  # type: ignore[index]
+    assert serial["comparison"]["provider_calls"] == 0  # type: ignore[index]
+    assert serial["decisions"]["provider_calls"] == 0  # type: ignore[index]
+    assert serial["prospective_captures"]["provider_calls"] == 0  # type: ignore[index]
+    assert serial["expected_monetary_cost_gbp"] == "0.00"
 
 
 def test_product_read_model_never_caps_or_requires_forecast_for_fixture_presence() -> None:
@@ -340,7 +456,7 @@ def test_feq_decomposition_uses_existing_product_dimensions_and_m9_floor() -> No
         M9_MINIMUM_FEQ
         == DecisionPolicy().thresholds[next(iter(DecisionPolicy().thresholds))].minimum_feq
     )
-    assert PRODUCT_REFRESH_POLICY_VERSION == "product-refresh-v1.3.0"
+    assert PRODUCT_REFRESH_POLICY_VERSION == "product-refresh-v1.4.0"
 
 
 def test_stats_enrichment_is_narrow_and_comparison_decision_funnel_remains_existing_path() -> None:
@@ -364,6 +480,25 @@ def test_stats_enrichment_is_narrow_and_comparison_decision_funnel_remains_exist
     assert "max(latest_feature.prediction_timestamp)" in refresh
 
 
+def test_live_refresh_orders_market_before_local_prediction_and_decision_before_capture() -> None:
+    refresh = (
+        ROOT / "python" / "src" / "elevenvector_quantitative" / "product_refresh.py"
+    ).read_text(encoding="utf-8")
+    execution = refresh.split("def execute_product_refresh", 1)[1].split("def _environment", 1)[0]
+    assert execution.index("executor._markets") < execution.index("_materialize_forecasts")
+    assert execution.index("_materialize_forecasts") < execution.index(
+        "materialize_product_evidence"
+    )
+    assert execution.index("materialize_product_evidence") < execution.index(
+        "_capture_due_prospective"
+    )
+    inference = refresh.split("def _materialize_forecasts", 1)[1].split(
+        "def _capture_due_prospective", 1
+    )[0]
+    assert "market_snapshots" not in inference
+    assert "MarketService" not in inference
+
+
 def test_browser_read_models_contain_no_provider_adapter_or_live_transport() -> None:
     web_source = "\n".join(
         path.read_text(encoding="utf-8") for path in (ROOT / "apps" / "web" / "src").rglob("*.ts*")
@@ -384,6 +519,17 @@ def test_shadow_cards_expose_compact_route_without_registry_or_artifact_terms() 
     assert "fixture.probabilities" in card
     assert "artifactId" not in card
     assert "registryRole" not in card
+
+
+def test_primary_ux_translates_pass_reasons_and_keeps_uncertainty_observational() -> None:
+    formatting = (ROOT / "apps" / "web" / "src" / "lib" / "format.ts").read_text(encoding="utf-8")
+    today = (ROOT / "apps" / "web" / "src" / "app" / "page.tsx").read_text(encoding="utf-8")
+    assert 'PASS_DATA: "Pass · Football evidence insufficient"' in formatting
+    assert 'PASS_MARKET: "Pass · Market evidence insufficient"' in formatting
+    assert 'PASS_NO_EDGE: "Pass · No meaningful disagreement"' in formatting
+    assert 'PASS_UNCERTAINTY: "Pass · Model uncertainty not validated"' in formatting
+    assert "The discrepancy is observational" in formatting
+    assert "No decision-ready matches" in today
 
 
 def test_broad_refresh_uses_governed_compatibility_and_never_networks_for_routing() -> None:

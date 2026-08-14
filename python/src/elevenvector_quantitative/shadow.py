@@ -588,12 +588,6 @@ class ShadowService:
                  JOIN model_artifacts AS artifact ON artifact.id = value.model_artifact_id
                  WHERE value.fixture_id = upcoming.id
                    AND value.registry_role = 'CHALLENGER'
-                   AND value.prediction_timestamp >= COALESCE(
-                       (SELECT max(feature.prediction_timestamp)
-                        FROM feature_snapshots feature
-                        WHERE feature.fixture_id = upcoming.id),
-                       value.prediction_timestamp
-                   )
                    AND (%s::uuid IS NULL OR value.model_artifact_id = %s::uuid)
                  ORDER BY CASE WHEN artifact.fitting_configuration->>'route_kind' =
                                     'DIXON_COLES_TEAM_SPECIFIC_STRICT' THEN 1 ELSE 0 END DESC,
@@ -619,7 +613,10 @@ class ShadowService:
             if prediction is not None:
                 forecast_count += 1
             feq = self._product_feq(prediction.feq_snapshot) if prediction is not None else None
-            snapshots = market_service.latest_snapshots_for_fixture(fixture_id)
+            market_cutoff = prediction.prediction_timestamp if prediction is not None else now
+            snapshots = market_service.latest_snapshots_for_fixture(
+                fixture_id, available_by=market_cutoff
+            )
             if not snapshots:
                 unavailable_baq = assess_baq(
                     evidence_state=WilliamHillEvidenceState.UNAVAILABLE,
@@ -698,7 +695,12 @@ class ShadowService:
                         identity_valid=True,
                         consistency_state=market_snapshot.evidence_quality_state,
                         timestamp_integrity=(
-                            market_snapshot.observed_at <= now
+                            market_snapshot.observed_at <= market_cutoff
+                            and market_snapshot.retrieved_at <= market_cutoff
+                            and (
+                                market_snapshot.provider_updated_at is None
+                                or market_snapshot.provider_updated_at <= market_cutoff
+                            )
                             and (prediction is None or prediction.prediction_timestamp < kickoff)
                         ),
                         overround_valid=market_snapshot.overround_state.value == "NORMAL",
@@ -867,6 +869,7 @@ class ShadowService:
                 if row["observed_at"] <= frozen_at
                 and row["retrieved_at"] <= frozen_at
                 and row["created_at"] <= frozen_at
+                and (row["provider_updated_at"] is None or row["provider_updated_at"] <= frozen_at)
             ]
             if not temporal:
                 reason = "MARKET_AFTER_CUTOFF" if candidates else "MARKET_NOT_AVAILABLE"

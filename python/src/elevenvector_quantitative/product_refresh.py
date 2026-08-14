@@ -70,7 +70,7 @@ from .registry import (
 )
 from .shadow import ShadowService, ShadowStatus, StageSchedulePolicy
 
-PRODUCT_REFRESH_POLICY_VERSION = "product-refresh-v1.3.0"
+PRODUCT_REFRESH_POLICY_VERSION = "product-refresh-v1.4.0"
 PRODUCT_HORIZON_DAYS = 7
 SCHEDULE_REFRESH_TTL = timedelta(hours=6)
 MAX_FIXTURE_PAGES_PER_COMPETITION_DATE = 1
@@ -149,6 +149,10 @@ class ProductRefreshPlan:
                 **dict(self.diagnostics.get("market", {})),
             },
             "forecast_gaps": self.diagnostics.get("forecast_gaps", {}),
+            "prediction_synchronization": self.diagnostics.get("prediction_synchronization", {}),
+            "comparison": self.diagnostics.get("comparison", {}),
+            "decisions": self.diagnostics.get("decisions", {}),
+            "prospective_captures": self.diagnostics.get("prospective_captures", {}),
             "decision_evidence": self.diagnostics.get("decision_evidence", {}),
             "quota": {
                 "highlightly": {
@@ -759,6 +763,177 @@ def _wh_root_cause_plan(
     }
 
 
+def _prediction_synchronization_plan(
+    connection: psycopg.Connection[Any],
+    *,
+    as_of: datetime,
+    horizon_end: datetime,
+    planned_market_fixture_ids: Sequence[UUID] = (),
+    football_evidence_fixture_ids: Sequence[UUID] = (),
+) -> dict[str, object]:
+    """Plan local append-only forecasts needed for one coherent current chain."""
+
+    now = _aware(as_of)
+    planned_market = set(planned_market_fixture_ids)
+    football_evidence = set(football_evidence_fixture_ids)
+    with connection.cursor(row_factory=dict_row) as cursor:
+        cursor.execute(
+            """SELECT fixture.id, fixture.kickoff_at,
+                      competition.canonical_name AS competition,
+                      home.canonical_name AS home_team, away.canonical_name AS away_team,
+                      feature.id AS feature_id,
+                      feature.prediction_timestamp AS feature_cutoff,
+                      prediction.id AS prediction_id,
+                      prediction.prediction_timestamp AS prediction_cutoff,
+                      market.id AS market_id, market.provider_updated_at,
+                      market.observed_at AS market_observed_at, market.retrieved_at,
+                      market.created_at AS market_created_at,
+                      EXISTS (
+                        SELECT 1 FROM prospective_observations observation
+                        WHERE observation.fixture_id=fixture.id
+                          AND observation.stage='EARLY'
+                          AND observation.prospective_valid
+                      ) AS prospective_early_captured
+               FROM fixtures fixture
+               JOIN competition_seasons season ON season.id=fixture.competition_season_id
+               JOIN competitions competition ON competition.id=season.competition_id
+               JOIN teams home ON home.id=fixture.home_team_id
+               JOIN teams away ON away.id=fixture.away_team_id
+               LEFT JOIN LATERAL (
+                 SELECT id,prediction_timestamp FROM feature_snapshots
+                 WHERE fixture_id=fixture.id
+                 ORDER BY prediction_timestamp DESC,created_at DESC,id DESC LIMIT 1
+               ) feature ON TRUE
+               LEFT JOIN LATERAL (
+                 SELECT value.id,value.prediction_timestamp
+                 FROM prediction_snapshots value
+                 JOIN model_artifacts artifact ON artifact.id=value.model_artifact_id
+                 WHERE value.fixture_id=fixture.id AND value.registry_role='CHALLENGER'
+                 ORDER BY CASE WHEN artifact.fitting_configuration->>'route_kind'=%s
+                                   THEN 1 ELSE 0 END DESC,
+                          value.prediction_timestamp DESC,value.created_at DESC,value.id DESC
+                 LIMIT 1
+               ) prediction ON TRUE
+               LEFT JOIN LATERAL (
+                 SELECT id,provider_updated_at,observed_at,retrieved_at,created_at
+                 FROM market_snapshots
+                 WHERE fixture_id=fixture.id AND market='MATCH_RESULT_1X2'
+                 ORDER BY COALESCE(provider_updated_at,retrieved_at) DESC,
+                          observed_at DESC,retrieved_at DESC,created_at DESC,id DESC LIMIT 1
+               ) market ON TRUE
+               WHERE competition.canonical_name=ANY(%s)
+                 AND fixture.fixture_status IN ('SCHEDULED','POSTPONED')
+                 AND fixture.kickoff_at>%s AND fixture.kickoff_at<=%s
+               ORDER BY fixture.kickoff_at,fixture.id""",
+            (
+                TEAM_SPECIFIC_ROUTE,
+                list(target.canonical_name for target in TARGETS),
+                now,
+                horizon_end,
+            ),
+        )
+        rows = [dict(row) for row in cursor.fetchall()]
+    policy = StageSchedulePolicy()
+    due_ids: list[str] = []
+    reasons = Counter()
+    details = []
+    comparison_fixtures = 0
+    prospective_due = 0
+    for row in rows:
+        fixture_id = row["id"]
+        stage_open = policy.due(PredictionStage.EARLY, row["kickoff_at"], now)
+        stage_start, stage_end = policy.window(PredictionStage.EARLY, row["kickoff_at"])
+        market_times = [
+            row[key]
+            for key in (
+                "provider_updated_at",
+                "market_observed_at",
+                "retrieved_at",
+                "market_created_at",
+            )
+            if row[key] is not None
+        ]
+        market_available_at = max(market_times) if market_times else None
+        due_reason = None
+        if not stage_open:
+            due_reason = (
+                "EARLY_WINDOW_NOT_OPEN" if now < stage_start else "EARLY_SAFETY_CUTOFF_REACHED"
+            )
+        elif fixture_id in football_evidence:
+            due_reason = "FOOTBALL_EVIDENCE_REFRESH_PLANNED"
+        elif fixture_id in planned_market:
+            due_reason = "MARKET_REFRESH_PLANNED"
+        elif (
+            row["prediction_id"] is not None
+            and market_available_at is not None
+            and (market_available_at > row["prediction_cutoff"])
+        ):
+            due_reason = "MARKET_AFTER_LATEST_PREDICTION"
+        elif row["prediction_id"] is None and row["feature_id"] is None:
+            due_reason = "CURRENT_FORECAST_MISSING"
+        elif (
+            row["prediction_id"] is None
+            and market_available_at is not None
+            and (row["feature_cutoff"] is None or market_available_at > row["feature_cutoff"])
+        ):
+            due_reason = "MARKET_AFTER_LATEST_FORECAST_ATTEMPT"
+        elif row["prediction_id"] is None:
+            due_reason = "CURRENT_FORECAST_UNAVAILABLE_NO_NEW_EVIDENCE"
+        else:
+            due_reason = "CURRENT_CHAIN_SYNCHRONIZED"
+        synchronization_due = bool(
+            stage_open
+            and due_reason
+            in {
+                "FOOTBALL_EVIDENCE_REFRESH_PLANNED",
+                "MARKET_REFRESH_PLANNED",
+                "MARKET_AFTER_LATEST_PREDICTION",
+                "CURRENT_FORECAST_MISSING",
+                "MARKET_AFTER_LATEST_FORECAST_ATTEMPT",
+            }
+        )
+        if synchronization_due:
+            due_ids.append(str(fixture_id))
+        reasons[due_reason] += 1
+        has_market_after_plan = row["market_id"] is not None or fixture_id in planned_market
+        has_forecast_after_plan = row["prediction_id"] is not None or synchronization_due
+        comparison_fixtures += int(has_market_after_plan and has_forecast_after_plan)
+        prospective_due += int(stage_open and not row["prospective_early_captured"])
+        details.append(
+            {
+                "fixture_id": str(fixture_id),
+                "fixture": f"{row['home_team']} v {row['away_team']}",
+                "competition": row["competition"],
+                "kickoff": row["kickoff_at"].isoformat(),
+                "prediction_id": str(row["prediction_id"]) if row["prediction_id"] else None,
+                "prediction_cutoff": (
+                    row["prediction_cutoff"].isoformat() if row["prediction_cutoff"] else None
+                ),
+                "market_id": str(row["market_id"]) if row["market_id"] else None,
+                "market_available_at": (
+                    market_available_at.isoformat() if market_available_at else None
+                ),
+                "stage": PredictionStage.EARLY.value,
+                "stage_window_end": stage_end.isoformat(),
+                "reason": due_reason,
+                "synchronization_due": synchronization_due,
+            }
+        )
+    return {
+        "fixtures_considered": len(rows),
+        "fixtures_requiring_new_feature_prediction": len(due_ids),
+        "fixture_ids": due_ids,
+        "reason_distribution": dict(sorted(reasons.items())),
+        "comparison_fixtures_to_materialize": comparison_fixtures,
+        "decision_fixtures_to_rerun": len(rows),
+        "decision_outcomes_to_rerun": len(rows) * 3,
+        "prospective_captures_due": prospective_due,
+        "model_market_inputs": 0,
+        "provider_calls": 0,
+        "details": details,
+    }
+
+
 def build_product_refresh_plan(
     connection: psycopg.Connection[Any], *, as_of: datetime
 ) -> ProductRefreshPlan:
@@ -804,6 +979,19 @@ def build_product_refresh_plan(
     }
     toa_requests = len(toa_competitions)
     market_requests = oio_requests + toa_requests
+    planned_market_ids = [UUID(value) for value in (*oio_targets, *toa_targets)]
+    planned_history_ids = [
+        UUID(str(item["fixture_id"]))
+        for item in history.get("target_fixtures", [])
+        if isinstance(item, dict) and item.get("fixture_id")
+    ]
+    synchronization = _prediction_synchronization_plan(
+        connection,
+        as_of=now,
+        horizon_end=horizon_end,
+        planned_market_fixture_ids=planned_market_ids,
+        football_evidence_fixture_ids=planned_history_ids,
+    )
     highlightly_after = HIGHLIGHTLY_ALLOWANCE - usage["highlightly"] - fixture_units - history_units
     toa_after = THE_ODDS_API_ALLOWANCE - usage["the_odds_api"] - toa_requests
     return ProductRefreshPlan(
@@ -832,6 +1020,20 @@ def build_product_refresh_plan(
             "forecast_gaps": forecast_gaps,
             "history": history,
             "market": wh_plan,
+            "prediction_synchronization": synchronization,
+            "comparison": {
+                "fixtures_to_materialize": synchronization["comparison_fixtures_to_materialize"],
+                "provider_calls": 0,
+            },
+            "decisions": {
+                "fixtures_to_rerun": synchronization["decision_fixtures_to_rerun"],
+                "outcomes_to_rerun": synchronization["decision_outcomes_to_rerun"],
+                "provider_calls": 0,
+            },
+            "prospective_captures": {
+                "legitimately_due": synchronization["prospective_captures_due"],
+                "provider_calls": 0,
+            },
             "decision_evidence": {
                 "existing_m9_minimum_feq": M9_MINIMUM_FEQ,
                 "threshold_changes": 0,
@@ -1107,7 +1309,11 @@ def _refresh_team_process_evidence(
 
 
 def _materialize_forecasts(
-    connection: psycopg.Connection[Any], *, as_of: datetime, horizon_end: datetime
+    connection: psycopg.Connection[Any],
+    *,
+    as_of: datetime,
+    horizon_end: datetime,
+    fixture_ids: Sequence[UUID] | None = None,
 ) -> dict[str, object]:
     registry = RegistryService(connection)
     feature_engine = FeatureEngine(connection)
@@ -1122,7 +1328,7 @@ def _materialize_forecasts(
     ).fetchall()
     artifacts = [registry.get_model_artifact(row[0]) for row in artifact_rows]
     fixture_rows = connection.execute(
-        """SELECT fixture.id, season.competition_id,
+        """SELECT fixture.id, fixture.kickoff_at, season.competition_id,
                   fixture.home_team_id, fixture.away_team_id
            FROM fixtures fixture
            JOIN competition_seasons season ON season.id = fixture.competition_season_id
@@ -1130,29 +1336,37 @@ def _materialize_forecasts(
            WHERE competition.canonical_name = ANY(%s)
              AND fixture.fixture_status IN ('SCHEDULED','POSTPONED')
              AND fixture.kickoff_at > %s AND fixture.kickoff_at <= %s
+             AND (%s::uuid[] IS NULL OR fixture.id=ANY(%s))
            ORDER BY fixture.kickoff_at, fixture.id""",
-        (list(target.canonical_name for target in TARGETS), as_of, horizon_end),
+        (
+            list(target.canonical_name for target in TARGETS),
+            as_of,
+            horizon_end,
+            list(fixture_ids) if fixture_ids is not None else None,
+            list(fixture_ids) if fixture_ids is not None else None,
+        ),
     ).fetchall()
     routes = Counter()
     unavailable = Counter()
     details = []
     commit = _code_commit()
-    for fixture_id, competition_id, home_team_id, away_team_id in fixture_rows:
-        try:
-            feature = feature_engine.persist(
-                feature_engine.build_snapshot(
-                    fixture_id=fixture_id,
-                    prediction_timestamp=as_of,
-                    prediction_stage=PredictionStage.EARLY,
-                )
+    policy = StageSchedulePolicy()
+    for fixture_id, kickoff, competition_id, home_team_id, away_team_id in fixture_rows:
+        if not policy.due(PredictionStage.EARLY, kickoff, as_of):
+            unavailable["EARLY_STAGE_INCOMPATIBLE"] += 1
+            details.append(
+                {
+                    "fixture_id": str(fixture_id),
+                    "state": "RETAINED",
+                    "reason": "EARLY_STAGE_INCOMPATIBLE",
+                }
             )
-            context_engine.persist(
-                context_engine.build_snapshot(
-                    fixture_id=fixture_id,
-                    prediction_timestamp=as_of,
-                    prediction_stage=PredictionStage.EARLY,
-                    m4_snapshot=feature,
-                )
+            continue
+        try:
+            feature = feature_engine.build_snapshot(
+                fixture_id=fixture_id,
+                prediction_timestamp=as_of,
+                prediction_stage=PredictionStage.EARLY,
             )
         except (ValueError, psycopg.Error) as error:
             reason = f"FEATURE_BUILD_{type(error).__name__.upper()}"
@@ -1195,6 +1409,15 @@ def _materialize_forecasts(
                 }
             )
             continue
+        feature = feature_engine.persist(feature)
+        context_engine.persist(
+            context_engine.build_snapshot(
+                fixture_id=fixture_id,
+                prediction_timestamp=as_of,
+                prediction_stage=PredictionStage.EARLY,
+                m4_snapshot=feature,
+            )
+        )
         calibration = apply_calibrators(result, selected, CalibrationBundle())
         feature_id = connection.execute(
             "SELECT id FROM feature_snapshots WHERE content_hash = %s "
@@ -1225,6 +1448,7 @@ def _materialize_forecasts(
                 "artifact_id": str(selected.id),
                 "route": route,
                 "data_class": feature.data_class.value,
+                "prediction_cutoff": as_of.isoformat(),
             }
         )
     return {
@@ -1315,6 +1539,7 @@ def _coverage_metrics(
                       competition.canonical_name AS competition,
                       home.canonical_name AS home_team, away.canonical_name AS away_team,
                       prediction.id AS prediction_id,
+                      prediction.prediction_timestamp AS prediction_cutoff,
                       prediction.feq_snapshot,
                       COALESCE(artifact.fitting_configuration->>'route_label',
                         CASE WHEN artifact.model_variant = 'DIXON_COLES' THEN %s
@@ -1324,11 +1549,13 @@ def _coverage_metrics(
                       market.completion_state,
                       market.evidence_quality_state, market.overround_state,
                       market.provider_updated_at, market.observed_at AS market_observed_at,
-                      market.retrieved_at,
+                      market.retrieved_at, market.created_at AS market_created_at,
                       EXISTS (SELECT 1 FROM market_intelligence_snapshots intelligence
                               WHERE intelligence.fixture_id = fixture.id
                                 AND intelligence.comparison_scope = 'SHADOW'
                                 AND intelligence.comparison_state = 'COMPARISON_AVAILABLE'
+                                AND intelligence.prediction_snapshot_id=prediction.id
+                                AND intelligence.market_snapshot_id=market.id
                                 AND intelligence.created_at >= %s) AS compared,
                       EXISTS (SELECT 1 FROM decision_snapshots decision
                               WHERE decision.fixture_id = fixture.id AND decision.mode = 'SHADOW'
@@ -1370,7 +1597,8 @@ def _coverage_metrics(
                JOIN teams home ON home.id = fixture.home_team_id
                JOIN teams away ON away.id = fixture.away_team_id
                LEFT JOIN LATERAL (
-                 SELECT value.id, value.model_artifact_id, value.feq_snapshot
+                 SELECT value.id, value.model_artifact_id, value.prediction_timestamp,
+                        value.feq_snapshot
                  FROM prediction_snapshots value
                  JOIN model_artifacts candidate ON candidate.id = value.model_artifact_id
                  WHERE value.fixture_id = fixture.id AND value.registry_role = 'CHALLENGER'
@@ -1468,7 +1696,17 @@ def _coverage_metrics(
                 else EvidenceQualityState.INCOMPLETE
             ),
             timestamp_integrity=bool(
-                not fixture["market_id"] or fixture["market_observed_at"] <= as_of
+                not fixture["market_id"]
+                or (
+                    fixture["prediction_cutoff"] is not None
+                    and (
+                        fixture["provider_updated_at"] is None
+                        or fixture["provider_updated_at"] <= fixture["prediction_cutoff"]
+                    )
+                    and fixture["market_observed_at"] <= fixture["prediction_cutoff"]
+                    and fixture["retrieved_at"] <= fixture["prediction_cutoff"]
+                    and fixture["market_created_at"] <= fixture["prediction_cutoff"]
+                )
             ),
             overround_valid=fixture["overround_state"] == "NORMAL",
         )
@@ -1807,19 +2045,40 @@ def execute_product_refresh(
     executor = BootstrapExecutor(connection, environment)
     items, fixture_result, warnings = _refresh_fixture_horizon(connection, executor, plan)
     history_result = _refresh_team_process_evidence(connection, executor, plan)
-    forecast_result = _materialize_forecasts(
-        connection, as_of=started, horizon_end=plan.horizon_end
-    )
     market_snapshots = executor._markets(
         odds_api_io_ids, plan.horizon_start, PRODUCT_HORIZON_DAYS
     ) + executor._the_odds_api_markets(the_odds_api_ids)
-    prospective = _capture_due_prospective(connection, as_of=started, trigger_source=trigger_source)
+    synchronization_cutoff = datetime.now(UTC)
+    history_fixture_ids = (
+        [
+            UUID(str(item["fixture_id"]))
+            for item in plan.diagnostics.get("history", {}).get("target_fixtures", [])  # type: ignore[union-attr]
+            if isinstance(item, dict) and item.get("fixture_id")
+        ]
+        if int(history_result.get("observations_added", 0))
+        else []
+    )
+    synchronization = _prediction_synchronization_plan(
+        connection,
+        as_of=synchronization_cutoff,
+        horizon_end=plan.horizon_end,
+        football_evidence_fixture_ids=history_fixture_ids,
+    )
+    forecast_result = _materialize_forecasts(
+        connection,
+        as_of=synchronization_cutoff,
+        horizon_end=plan.horizon_end,
+        fixture_ids=[UUID(value) for value in synchronization["fixture_ids"]],  # type: ignore[index]
+    )
     product_evidence = ShadowService(connection).materialize_product_evidence(
-        as_of=started, horizon_days=PRODUCT_HORIZON_DAYS
+        as_of=synchronization_cutoff, horizon_days=PRODUCT_HORIZON_DAYS
+    )
+    prospective = _capture_due_prospective(
+        connection, as_of=synchronization_cutoff, trigger_source=trigger_source
     )
     coverage = _coverage_metrics(
         connection,
-        as_of=started,
+        as_of=synchronization_cutoff,
         horizon_end=plan.horizon_end,
         items=items,
     )
@@ -1848,6 +2107,8 @@ def execute_product_refresh(
         "fixture_refresh": fixture_result,
         "targeted_history": history_result,
         "forecast_materialization": forecast_result,
+        "prediction_synchronization": synchronization,
+        "synchronization_cutoff": synchronization_cutoff.isoformat(),
         "market_snapshots_persisted": market_snapshots,
         "product_evidence": product_evidence,
         "prospective": prospective,

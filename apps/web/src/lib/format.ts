@@ -89,6 +89,8 @@ const REASON_LABELS: Record<string, string> = {
   FEATURE_SNAPSHOT_UNAVAILABLE: "Football feature snapshot is unavailable",
   NO_COMPATIBLE_SHADOW_ARTIFACT: "No compatible shadow model route",
   FORECAST_NOT_CAPTURED: "Shadow forecast has not been captured",
+  PREDICTION_INCOMPATIBLE: "Insufficient compatible history",
+  ARTIFACT_SCOPE_INCOMPATIBLE: "Insufficient compatible history",
   SHADOW_OBSERVATIONAL_ONLY: "Shadow opportunity is observational only",
 };
 
@@ -147,10 +149,10 @@ export function qualityScore(value: number | null, kind: "FEQ" | "BAQ"): string 
 export function decisionLabel(value: string | null): string {
   if (!value || value === "NO_DECISION") return "Not assessed";
   const labels: Record<string, string> = {
-    PASS_DATA: "Pass — evidence too weak",
-    PASS_MARKET: "Pass — market evidence incomplete",
-    PASS_NO_EDGE: "Pass — no qualifying disagreement",
-    PASS_UNCERTAINTY: "Wait — uncertainty too high",
+    PASS_DATA: "Pass · Football evidence insufficient",
+    PASS_MARKET: "Pass · Market evidence insufficient",
+    PASS_NO_EDGE: "Pass · No meaningful disagreement",
+    PASS_UNCERTAINTY: "Pass · Model uncertainty not validated",
     WATCH: "Watch",
     CANDIDATE: "Candidate",
     ACTIONABLE: "Actionable",
@@ -168,10 +170,10 @@ export function decisionHeading(value: string | null): string {
 
 export function decisionDetail(value: string | null): string {
   const labels: Record<string, string> = {
-    PASS_DATA: "Evidence too weak",
-    PASS_MARKET: "Market evidence incomplete",
-    PASS_NO_EDGE: "No qualifying disagreement",
-    PASS_UNCERTAINTY: "Uncertainty too high",
+    PASS_DATA: "Football evidence insufficient",
+    PASS_MARKET: "Market evidence insufficient",
+    PASS_NO_EDGE: "No meaningful disagreement",
+    PASS_UNCERTAINTY: "Model uncertainty not validated",
     WATCH: "Monitor for stronger evidence",
     CANDIDATE: "Meets current candidate semantics",
     ACTIONABLE: "Production policy gates passed",

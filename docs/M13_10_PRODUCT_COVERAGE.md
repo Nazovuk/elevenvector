@@ -73,6 +73,14 @@ Fixtures without forecasts or markets still receive explicit persisted decision
 states, and the Opportunities read model orders positive observational decisions
 by the canonical robustness, FEQ, BAQ, EV and edge hierarchy rather than raw EV.
 
+From `product-refresh-v1.4.0`, current decision evidence uses one temporal chain.
+After bounded market acquisition, a stage-compatible fixture receives a new local,
+market-independent feature and challenger prediction only when newly persisted
+football evidence or a market timestamp is later than its prior prediction cutoff.
+Market selection for comparison requires provider update (when present), observed,
+retrieved and persistence timestamps all at or before the selected prediction
+cutoff. An unchanged second run is idempotent and creates no replacement forecast.
+
 ## Operational commands
 
 Read-only preflight:
@@ -90,7 +98,8 @@ PYTHONPATH=python/src .venv/bin/python -m elevenvector_quantitative.product_refr
 ```
 
 The preflight reports bounded fixture, history and market request maxima, units,
-allowances, protected reserves and £0.00 expected cost before live execution.
+allowances, protected reserves, prediction synchronization, comparison, decision
+and prospective-capture counts, and £0.00 expected cost before live execution.
 
 Vercel Hobby permits a cron expression to run only once per day and provides
 hour-level timing precision. The authenticated Python product endpoint therefore

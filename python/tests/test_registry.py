@@ -16,6 +16,7 @@ from elevenvector_quantitative.features import (
     PredictionStage,
 )
 from elevenvector_quantitative.goal_model import GoalModelVariant
+from elevenvector_quantitative.market import MarketService
 from elevenvector_quantitative.registry import (
     INSUFFICIENT_HISTORY_STATE,
     ArtifactStatus,
@@ -392,6 +393,27 @@ def test_artifact_inference_requires_exact_feature_and_data_compatibility() -> N
             home_team_id=HOME_TEAM_ID,
             away_team_id=AWAY_TEAM_ID,
         )
+
+
+def test_artifact_inference_is_identical_when_market_access_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    artifact = model_artifact()
+    feature = feature_snapshot()
+    inputs = {
+        "competition_id": COMPETITION_ID,
+        "home_team_id": HOME_TEAM_ID,
+        "away_team_id": AWAY_TEAM_ID,
+    }
+    baseline = infer_with_artifact(artifact, feature, **inputs)
+
+    def reject_market_access(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("market tables are unavailable during model inference")
+
+    monkeypatch.setattr(MarketService, "latest_snapshots_for_fixture", reject_market_access)
+    without_market_access = infer_with_artifact(artifact, feature, **inputs)
+
+    assert without_market_access == baseline
 
 
 def test_broad_evidence_reuses_identical_b3_inputs_without_downgrade() -> None:
