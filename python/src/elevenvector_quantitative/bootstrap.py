@@ -550,11 +550,15 @@ def persist_highlightly_fixture_for_target(
         status = _fixture_status(match)
         connection.execute(
             """UPDATE fixtures SET
+                   original_kickoff_at = CASE
+                     WHEN fixture_status = 'COMPLETED' OR kickoff_at = %s THEN original_kickoff_at
+                     ELSE COALESCE(original_kickoff_at, kickoff_at)
+                   END,
                    kickoff_at = CASE WHEN fixture_status = 'COMPLETED' THEN kickoff_at ELSE %s END,
                    fixture_status = CASE WHEN fixture_status = 'COMPLETED' THEN fixture_status ELSE %s END,
                    round_label = COALESCE(%s, round_label), updated_at = CURRENT_TIMESTAMP
                WHERE id = %s""",
-            (kickoff, status, match.get("round"), existing[0]),
+            (kickoff, kickoff, status, match.get("round"), existing[0]),
         )
         return existing[0]
     _, season_id = _ensure_competition(

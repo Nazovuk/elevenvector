@@ -44,6 +44,15 @@ export default async function SystemPage() {
         <Row label="Shadow predictions">{system.coverage.shadowPredictions}</Row>
         <Row label="William Hill evidence">{system.coverage.williamHillEvidence}</Row>
       </dl></div></Section>
+      <Section title="Product coverage · next 7 days"><div className="panel-body"><dl className="definition-list">
+        <Row label="Refresh status"><Badge value={system.product.status} /></Row>
+        <Row label="Covered competitions / upcoming"><span className="numeric">{system.product.coveredCompetitions} / {system.product.upcomingFixtures}</span></Row>
+        <Row label="Fixture coverage"><span className="numeric">{system.product.fixtureCoveragePercent.toFixed(2)}%</span></Row>
+        <Row label="Forecast / team-specific"><span className="numeric">{system.product.forecastCoveragePercent.toFixed(2)}% / {system.product.teamSpecificCoveragePercent.toFixed(2)}%</span></Row>
+        <Row label="William Hill / decisions"><span className="numeric">{system.product.whCoveragePercent.toFixed(2)}% / {system.product.decisionCoveragePercent.toFixed(2)}%</span></Row>
+        <Row label="Latest product refresh">{displayTimestamp(system.product.latestRefreshAt)}</Row>
+        <Row label="Next scheduled refresh">{displayTimestamp(system.product.nextScheduledRefresh)}</Row>
+      </dl><p className="muted-copy">Daily 03:17 UTC on the free scheduler; controlled intraday refresh remains manual.</p></div></Section>
       <Section title="Research readiness"><div className="panel-body"><dl className="definition-list">
         <Row label="Historical samples / eligible"><span className="numeric">{system.research.samples} / {system.research.eligibleSamples}</span></Row>
         <Row label="Excluded">{system.research.excludedSamples}</Row>

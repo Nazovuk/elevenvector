@@ -12,7 +12,7 @@
   },
   "crons": [
     {
-      "path": "/api/cron/shadow",
+      "path": "/api/cron/product",
       "schedule": "17 3 * * *"
     },
     {

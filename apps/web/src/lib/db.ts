@@ -200,8 +200,6 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
          , CASE
              WHEN prediction.registry_role IS NOT NULL THEN NULL
              WHEN '${mode}' = 'PRODUCTION' THEN 'NO_PRODUCTION_CHAMPION'
-             WHEN fixture.kickoff_at > CURRENT_TIMESTAMP + INTERVAL '48 hours'
-               THEN 'EARLY_WINDOW_NOT_OPEN'
              WHEN feature.data_class = 'MODEL_DEGRADED' THEN 'TEAM_HISTORY_UNAVAILABLE'
              WHEN feature.id IS NULL THEN 'FEATURE_SNAPSHOT_UNAVAILABLE'
              WHEN NOT EXISTS (
@@ -243,7 +241,25 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
     ORDER BY observed_at DESC, created_at DESC LIMIT 1
   ) AS wh ON TRUE
   LEFT JOIN LATERAL (
-    SELECT snapshot.freshness_state, snapshot.fair_probabilities, snapshot.observed_at,
+    SELECT CASE
+             WHEN COALESCE(snapshot.provider_updated_at, snapshot.retrieved_at) IS NULL
+               OR COALESCE(snapshot.provider_updated_at, snapshot.retrieved_at) > CURRENT_TIMESTAMP
+               THEN 'UNKNOWN'
+             WHEN CURRENT_TIMESTAMP - COALESCE(snapshot.provider_updated_at, snapshot.retrieved_at)
+               <= (CASE
+                    WHEN fixture.kickoff_at - CURRENT_TIMESTAMP > INTERVAL '24 hours' THEN INTERVAL '6 hours'
+                    WHEN fixture.kickoff_at - CURRENT_TIMESTAMP > INTERVAL '6 hours' THEN INTERVAL '2 hours'
+                    WHEN fixture.kickoff_at - CURRENT_TIMESTAMP > INTERVAL '1 hour' THEN INTERVAL '1 hour'
+                    ELSE INTERVAL '30 minutes' END) / 2 THEN 'FRESH'
+             WHEN CURRENT_TIMESTAMP - COALESCE(snapshot.provider_updated_at, snapshot.retrieved_at)
+               <= CASE
+                    WHEN fixture.kickoff_at - CURRENT_TIMESTAMP > INTERVAL '24 hours' THEN INTERVAL '6 hours'
+                    WHEN fixture.kickoff_at - CURRENT_TIMESTAMP > INTERVAL '6 hours' THEN INTERVAL '2 hours'
+                    WHEN fixture.kickoff_at - CURRENT_TIMESTAMP > INTERVAL '1 hour' THEN INTERVAL '1 hour'
+                    ELSE INTERVAL '30 minutes' END THEN 'AGING'
+             ELSE 'STALE'
+           END AS freshness_state,
+           snapshot.fair_probabilities, snapshot.observed_at,
            jsonb_strip_nulls(jsonb_build_object(
              'HOME', home_quote.decimal_odds,
              'DRAW', draw_quote.decimal_odds,
@@ -483,39 +499,40 @@ export async function getTopSelections(
   if (mode === "SHADOW") {
     const result = await query<DecisionRow>(
       `WITH latest AS (
-         SELECT DISTINCT ON (intelligence.fixture_id, intelligence.market, intelligence.outcome)
-                intelligence.*
-         FROM market_intelligence_snapshots AS intelligence
-         JOIN fixtures AS fixture ON fixture.id = intelligence.fixture_id
-         WHERE intelligence.comparison_scope = 'SHADOW'
-           AND intelligence.comparison_state = 'COMPARISON_AVAILABLE'
-           AND intelligence.edge > 0 AND intelligence.expected_value > 0
+         SELECT DISTINCT ON (decision.fixture_id, decision.market, decision.outcome)
+                decision.*
+         FROM decision_snapshots AS decision
+         JOIN fixtures AS fixture ON fixture.id = decision.fixture_id
+         WHERE decision.mode = 'SHADOW'
            AND fixture.kickoff_at > CURRENT_TIMESTAMP
            AND ($1::date IS NULL OR
                 (fixture.kickoff_at AT TIME ZONE 'Europe/London')::date = $1::date)
-         ORDER BY intelligence.fixture_id, intelligence.market, intelligence.outcome,
-                  intelligence.created_at DESC
+         ORDER BY decision.fixture_id, decision.market, decision.outcome,
+                  decision.decided_at DESC, decision.created_at DESC, decision.id DESC
+       ), eligible AS (
+         SELECT * FROM latest WHERE edge > 0 AND expected_value > 0
        ), ranked AS (
-         SELECT latest.*, row_number() OVER (
-           ORDER BY edge DESC, expected_value DESC, fixture_id, market, outcome
+         SELECT eligible.*, row_number() OVER (
+           ORDER BY CASE robustness_tier WHEN 'R3' THEN 0 WHEN 'R2' THEN 1
+                                          WHEN 'R1' THEN 2 ELSE 3 END,
+                    feq DESC NULLS LAST, baq DESC,
+                    expected_value DESC, edge DESC,
+                    market, outcome, fixture_id
          ) AS opportunity_rank
-         FROM latest
+         FROM eligible
        )
        SELECT ranked.id, ranked.fixture_id,
               home.canonical_name || ' · ' || away.canonical_name AS fixture_label,
               fixture.kickoff_at, competition.canonical_name AS competition,
               ranked.market, ranked.outcome, 'SHADOW' AS mode,
-              COALESCE(decision.state, 'WATCH') AS state,
-              COALESCE(decision.reason_codes, '["INSUFFICIENT_UNCERTAINTY_EVIDENCE"]'::jsonb) AS reason_codes,
-              COALESCE(decision.robustness_tier, 'R1') AS robustness_tier,
-              decision.feq, COALESCE(decision.baq, 0) AS baq,
+              ranked.state, ranked.reason_codes, ranked.robustness_tier,
+              ranked.feq, ranked.baq,
               TRUE AS is_primary, ranked.opportunity_rank::int AS rank,
-              COALESCE(decision.decision_policy_version, 'decision-v1.0.0-provisional-research') AS decision_policy_version,
-              ranked.created_at AS decided_at, NULL::text AS previous_decision_id,
+              ranked.decision_policy_version,
+              ranked.decided_at, ranked.previous_decision_id::text,
               ranked.model_probability, ranked.market_fair_probability,
-              ranked.offered_decimal_odds AS offered_odds, ranked.edge,
-              ranked.expected_value,
-              'fixture:' || ranked.fixture_id::text AS correlation_group,
+              ranked.offered_odds, ranked.edge, ranked.expected_value,
+              ranked.correlation_group,
               'OBSERVATIONAL' AS rank_tier, FALSE AS near_tie
        FROM ranked
        JOIN fixtures AS fixture ON fixture.id = ranked.fixture_id
@@ -523,11 +540,6 @@ export async function getTopSelections(
        JOIN competitions AS competition ON competition.id = season.competition_id
        JOIN teams AS home ON home.id = fixture.home_team_id
        JOIN teams AS away ON away.id = fixture.away_team_id
-       LEFT JOIN LATERAL (
-         SELECT * FROM decision_snapshots
-         WHERE market_intelligence_snapshot_id = ranked.id AND mode = 'SHADOW'
-         ORDER BY decided_at DESC LIMIT 1
-       ) AS decision ON TRUE
        ORDER BY ranked.opportunity_rank LIMIT 5`,
       [day ?? null],
     );
@@ -837,9 +849,13 @@ export async function getProductCoverage(): Promise<DataEnvelope<ProductCoverage
   }>(
     `WITH upcoming AS (
        SELECT fixture.* FROM fixtures AS fixture
+       JOIN competition_seasons AS season ON season.id = fixture.competition_season_id
+       JOIN competitions AS competition ON competition.id = season.competition_id
        WHERE fixture.fixture_status IN ('SCHEDULED','POSTPONED')
          AND fixture.kickoff_at > CURRENT_TIMESTAMP
-       ORDER BY fixture.kickoff_at, fixture.id LIMIT 12
+         AND fixture.kickoff_at <= CURRENT_TIMESTAMP + INTERVAL '7 days'
+         AND competition.coverage_status IN ('ACTIVE','SPECIAL_CASE')
+         AND competition.competition_type = 'DOMESTIC_LEAGUE'
      ), matrix AS (
        SELECT fixture.id, prediction.id AS prediction_id, feature.data_class,
               EXISTS (SELECT 1 FROM market_snapshots market
@@ -850,17 +866,18 @@ export async function getProductCoverage(): Promise<DataEnvelope<ProductCoverage
                         AND intelligence.comparison_state = 'COMPARISON_AVAILABLE') AS compared,
               CASE
                 WHEN prediction.id IS NOT NULL THEN NULL
-                WHEN fixture.kickoff_at > CURRENT_TIMESTAMP + INTERVAL '48 hours'
-                  THEN 'EARLY_WINDOW_NOT_OPEN'
                 WHEN feature.data_class = 'MODEL_DEGRADED' THEN 'TEAM_HISTORY_UNAVAILABLE'
                 WHEN feature.id IS NULL THEN 'FEATURE_SNAPSHOT_UNAVAILABLE'
                 ELSE 'FORECAST_NOT_CAPTURED'
               END AS unavailable_reason
        FROM upcoming AS fixture
        LEFT JOIN LATERAL (
-         SELECT id FROM prediction_snapshots
-         WHERE fixture_id = fixture.id AND registry_role = 'CHALLENGER'
-         ORDER BY prediction_timestamp DESC, created_at DESC LIMIT 1
+         SELECT prediction.id FROM prediction_snapshots prediction
+         JOIN model_artifacts artifact ON artifact.id = prediction.model_artifact_id
+         WHERE prediction.fixture_id = fixture.id AND prediction.registry_role = 'CHALLENGER'
+         ORDER BY CASE WHEN artifact.fitting_configuration->>'route_kind' =
+                            'DIXON_COLES_TEAM_SPECIFIC_STRICT' THEN 1 ELSE 0 END DESC,
+                  prediction.prediction_timestamp DESC, prediction.created_at DESC LIMIT 1
        ) AS prediction ON TRUE
        LEFT JOIN LATERAL (
          SELECT id, data_class FROM feature_snapshots
@@ -1441,7 +1458,7 @@ export const getChampionStatus = cache(async function getChampionStatus(): Promi
 });
 
 export const getSystemStatus = cache(async function getSystemStatus(): Promise<SystemStatus> {
-  const [migration, fixture, historical, quote, providerUsage, coverage, research, scheduler, storage, largestTables, champion, m10, m11, prospective, shadowRegistry] = await Promise.all([
+  const [migration, fixture, historical, quote, providerUsage, coverage, research, scheduler, storage, largestTables, champion, m10, m11, prospective, shadowRegistry, product] = await Promise.all([
     query<{ version: string }>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"),
     query<{ latest: Date | null }>("SELECT max(updated_at) AS latest FROM fixtures"),
     query<{ latest: Date | null }>(
@@ -1569,8 +1586,30 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
           ORDER BY created_at, id LIMIT 1) AS active_artifact_version
        FROM model_artifacts`,
     ),
+    query<{
+      status: string | null;
+      ended_at: Date | null;
+      next_scheduled_refresh: Date;
+      coverage_metrics: {
+        covered_competitions?: number;
+        persisted_upcoming_fixtures?: number;
+        fixture_coverage?: { percent?: number };
+        forecast_coverage?: { percent?: number };
+        team_specific_coverage?: { percent?: number };
+        wh_coverage?: { percent?: number };
+        decision_coverage?: { percent?: number };
+      } | null;
+    }>(
+      `SELECT latest.status, latest.ended_at, latest.coverage_metrics,
+              CASE WHEN CURRENT_TIMESTAMP < date_trunc('day', CURRENT_TIMESTAMP) + INTERVAL '3 hours 17 minutes'
+                   THEN date_trunc('day', CURRENT_TIMESTAMP) + INTERVAL '3 hours 17 minutes'
+                   ELSE date_trunc('day', CURRENT_TIMESTAMP) + INTERVAL '1 day 3 hours 17 minutes'
+              END AS next_scheduled_refresh
+       FROM (SELECT status, ended_at, coverage_metrics FROM product_refresh_runs
+             ORDER BY ended_at DESC LIMIT 1) latest`,
+    ),
   ]);
-  const databaseState = [migration, fixture, historical, quote, providerUsage, coverage, research, scheduler, storage, largestTables, champion, m10, m11, prospective, shadowRegistry].find(
+  const databaseState = [migration, fixture, historical, quote, providerUsage, coverage, research, scheduler, storage, largestTables, champion, m10, m11, prospective, shadowRegistry, product].find(
     (item) => item.databaseState !== "CONNECTED",
   )?.databaseState ?? "CONNECTED";
   const storageBytes = Number(storage.data[0]?.bytes ?? 0);
@@ -1597,6 +1636,22 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
       schedulerRuns: Number(coverage.data[0]?.scheduler_runs ?? 0),
       latestAcquisitionAt: coverage.data[0]?.latest_acquisition_at ? iso(coverage.data[0].latest_acquisition_at) : null,
     },
+    product: (() => {
+      const row = product.data[0];
+      const metrics = row?.coverage_metrics;
+      return {
+        status: row?.status ?? "NOT_RUN",
+        coveredCompetitions: Number(metrics?.covered_competitions ?? 0),
+        upcomingFixtures: Number(metrics?.persisted_upcoming_fixtures ?? 0),
+        fixtureCoveragePercent: Number(metrics?.fixture_coverage?.percent ?? 0),
+        forecastCoveragePercent: Number(metrics?.forecast_coverage?.percent ?? 0),
+        teamSpecificCoveragePercent: Number(metrics?.team_specific_coverage?.percent ?? 0),
+        whCoveragePercent: Number(metrics?.wh_coverage?.percent ?? 0),
+        decisionCoveragePercent: Number(metrics?.decision_coverage?.percent ?? 0),
+        latestRefreshAt: row?.ended_at ? iso(row.ended_at) : null,
+        nextScheduledRefresh: row?.next_scheduled_refresh ? iso(row.next_scheduled_refresh) : null,
+      };
+    })(),
     research: (() => {
       const row = research.data[0];
       const eligibleSamples = Number(row?.eligible ?? 0);

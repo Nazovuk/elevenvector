@@ -15,7 +15,7 @@ import os
 import subprocess
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Any
@@ -39,10 +39,13 @@ from .goal_model import GoalModelVariant, reconstruct_scoreline_probability
 from .market import (
     ComparisonScope,
     ComparisonState,
+    CompletionState,
+    EvidenceQualityState,
     FreshnessPolicy,
     FreshnessState,
     Market,
     MarketService,
+    WilliamHillEvidenceState,
     build_market_intelligence,
     expected_outcomes,
 )
@@ -551,27 +554,47 @@ class ShadowService:
         *,
         as_of: datetime,
         model_artifact_id: UUID | None = None,
+        horizon_days: int = 7,
     ) -> dict[str, Any]:
-        """Persist zero-acquisition SHADOW comparisons and observational decisions."""
+        """Persist zero-acquisition SHADOW evidence for every covered upcoming fixture.
+
+        Fixture presence is independent from forecast and market availability.  A
+        fixture without either analytical layer still receives explicit Shadow
+        decision evidence rather than disappearing from the product read model.
+        """
 
         now = _aware(as_of)
+        if not 1 <= horizon_days <= 7:
+            raise ValueError("product evidence horizon must be between one and seven days")
         prediction_rows = self.connection.execute(
             """WITH upcoming AS (
-                   SELECT id FROM fixtures
-                   WHERE fixture_status IN ('SCHEDULED', 'POSTPONED')
-                     AND kickoff_at > %s
-                   ORDER BY kickoff_at, id LIMIT 12
+                   SELECT fixture.id, fixture.kickoff_at
+                   FROM fixtures AS fixture
+                   JOIN competition_seasons AS season
+                     ON season.id = fixture.competition_season_id
+                   JOIN competitions AS competition ON competition.id = season.competition_id
+                   WHERE fixture.fixture_status IN ('SCHEDULED', 'POSTPONED')
+                     AND fixture.kickoff_at > %s
+                     AND fixture.kickoff_at <= %s + %s * INTERVAL '1 day'
+                     AND competition.coverage_status IN ('ACTIVE', 'SPECIAL_CASE')
+                     AND competition.competition_type = 'DOMESTIC_LEAGUE'
                )
-               SELECT DISTINCT ON (prediction.fixture_id)
-                      prediction.id, fixture.kickoff_at
-               FROM prediction_snapshots AS prediction
-               JOIN upcoming ON upcoming.id = prediction.fixture_id
-               JOIN fixtures AS fixture ON fixture.id = prediction.fixture_id
-               WHERE prediction.registry_role = 'CHALLENGER'
-                 AND (%s::uuid IS NULL OR prediction.model_artifact_id = %s::uuid)
-               ORDER BY prediction.fixture_id, prediction.prediction_timestamp DESC,
-                        prediction.created_at DESC, prediction.id DESC""",
-            (now, model_artifact_id, model_artifact_id),
+               SELECT upcoming.id, upcoming.kickoff_at, prediction.id
+               FROM upcoming
+               LEFT JOIN LATERAL (
+                 SELECT value.id
+                 FROM prediction_snapshots AS value
+                 JOIN model_artifacts AS artifact ON artifact.id = value.model_artifact_id
+                 WHERE value.fixture_id = upcoming.id
+                   AND value.registry_role = 'CHALLENGER'
+                   AND (%s::uuid IS NULL OR value.model_artifact_id = %s::uuid)
+                 ORDER BY CASE WHEN artifact.fitting_configuration->>'route_kind' =
+                                    'DIXON_COLES_TEAM_SPECIFIC_STRICT' THEN 1 ELSE 0 END DESC,
+                          value.prediction_timestamp DESC, value.created_at DESC, value.id DESC
+                 LIMIT 1
+               ) AS prediction ON TRUE
+               ORDER BY upcoming.kickoff_at, upcoming.id""",
+            (now, now, horizon_days, model_artifact_id, model_artifact_id),
         ).fetchall()
         registry = RegistryService(self.connection)
         market_service = MarketService(self.connection)
@@ -579,29 +602,88 @@ class ShadowService:
         decisions = []
         comparison_count = 0
         compared_fixtures: set[UUID] = set()
-        for prediction_id, kickoff in prediction_rows:
-            prediction = registry.get_prediction_snapshot(prediction_id)
-            feq = self._product_feq(prediction.feq_snapshot)
-            for market_snapshot in market_service.latest_snapshots_for_fixture(
-                prediction.fixture_id
-            ):
+        forecast_count = 0
+        for fixture_id, kickoff, prediction_id in prediction_rows:
+            prediction = (
+                registry.get_prediction_snapshot(prediction_id)
+                if prediction_id is not None
+                else None
+            )
+            if prediction is not None:
+                forecast_count += 1
+            feq = self._product_feq(prediction.feq_snapshot) if prediction is not None else None
+            snapshots = market_service.latest_snapshots_for_fixture(fixture_id)
+            if not snapshots:
+                unavailable_baq = assess_baq(
+                    evidence_state=WilliamHillEvidenceState.UNAVAILABLE,
+                    freshness_state=FreshnessState.UNKNOWN,
+                    completion_state=CompletionState.INCOMPLETE,
+                    identity_valid=False,
+                    consistency_state=EvidenceQualityState.INCOMPLETE,
+                    timestamp_integrity=True,
+                    overround_valid=False,
+                )
+                for outcome in expected_outcomes(Market.MATCH_RESULT_1X2):
+                    model_probability = None
+                    if prediction is not None:
+                        probabilities = (
+                            prediction.calibrated_probabilities or prediction.raw_probabilities
+                        )
+                        model_probability = probabilities.get("ONE_X_TWO", {}).get(
+                            outcome.value.lower()
+                        )
+                    decisions.append(
+                        evaluate_candidate(
+                            CandidateEvidence(
+                                fixture_id=fixture_id,
+                                kickoff_at=kickoff,
+                                market=Market.MATCH_RESULT_1X2,
+                                outcome=outcome,
+                                prediction_snapshot_id=prediction.id if prediction else None,
+                                market_intelligence_snapshot_id=None,
+                                model_probability=model_probability,
+                                market_fair_probability=None,
+                                offered_odds=None,
+                                edge=None,
+                                expected_value=None,
+                                feq=feq,
+                                baq=unavailable_baq,
+                                prediction_stage=(
+                                    prediction.prediction_stage if prediction else None
+                                ),
+                                calibrated=bool(
+                                    prediction and prediction.calibrated_probabilities is not None
+                                ),
+                                production_champion_available=False,
+                            ),
+                            mode=RunMode.SHADOW,
+                            as_of=now,
+                        )
+                    )
+                continue
+            for stored_snapshot in snapshots:
+                current_freshness = FreshnessPolicy().classify(
+                    as_of=now,
+                    kickoff_at=kickoff,
+                    provider_updated_at=stored_snapshot.provider_updated_at,
+                    retrieved_at=stored_snapshot.retrieved_at,
+                )
+                market_snapshot = replace(stored_snapshot, freshness_state=current_freshness)
                 for outcome in expected_outcomes(market_snapshot.market):
-                    comparison_at = max(
-                        prediction.created_at or prediction.prediction_timestamp,
-                        market_snapshot.retrieved_at,
-                    )
-                    intelligence = build_market_intelligence(
-                        market_snapshot=market_snapshot,
-                        outcome=outcome,
-                        scope=ComparisonScope.SHADOW,
-                        created_at=comparison_at,
-                        prediction=prediction,
-                        allow_raw_fallback=True,
-                        consistency_state=market_snapshot.evidence_quality_state,
-                    )
-                    intelligence = market_service.persist_intelligence(intelligence)
-                    comparison_count += 1
-                    compared_fixtures.add(prediction.fixture_id)
+                    intelligence = None
+                    if prediction is not None:
+                        intelligence = build_market_intelligence(
+                            market_snapshot=market_snapshot,
+                            outcome=outcome,
+                            scope=ComparisonScope.SHADOW,
+                            created_at=now,
+                            prediction=prediction,
+                            allow_raw_fallback=True,
+                            consistency_state=market_snapshot.evidence_quality_state,
+                        )
+                        intelligence = market_service.persist_intelligence(intelligence)
+                        comparison_count += 1
+                        compared_fixtures.add(fixture_id)
                     baq = assess_baq(
                         evidence_state=market_snapshot.evidence_state,
                         freshness_state=market_snapshot.freshness_state,
@@ -609,36 +691,50 @@ class ShadowService:
                         identity_valid=True,
                         consistency_state=market_snapshot.evidence_quality_state,
                         timestamp_integrity=(
-                            market_snapshot.observed_at <= comparison_at
-                            and prediction.prediction_timestamp < kickoff
+                            market_snapshot.observed_at <= now
+                            and (prediction is None or prediction.prediction_timestamp < kickoff)
                         ),
                         overround_valid=market_snapshot.overround_state.value == "NORMAL",
                     )
-                    available = intelligence.comparison_state is ComparisonState.AVAILABLE
+                    available = bool(
+                        intelligence and intelligence.comparison_state is ComparisonState.AVAILABLE
+                    )
                     decisions.append(
                         evaluate_candidate(
                             CandidateEvidence(
-                                fixture_id=prediction.fixture_id,
+                                fixture_id=fixture_id,
                                 kickoff_at=kickoff,
                                 market=market_snapshot.market,
                                 outcome=outcome,
-                                prediction_snapshot_id=prediction.id,
+                                prediction_snapshot_id=(prediction.id if prediction else None),
                                 market_intelligence_snapshot_id=(
-                                    intelligence.id if available else None
+                                    intelligence.id if available and intelligence else None
                                 ),
-                                model_probability=intelligence.model_probability,
-                                market_fair_probability=intelligence.market_fair_probability,
-                                offered_odds=intelligence.offered_decimal_odds,
-                                edge=intelligence.edge,
-                                expected_value=intelligence.expected_value,
+                                model_probability=(
+                                    intelligence.model_probability if intelligence else None
+                                ),
+                                market_fair_probability=(
+                                    intelligence.market_fair_probability if intelligence else None
+                                ),
+                                offered_odds=(
+                                    intelligence.offered_decimal_odds if intelligence else None
+                                ),
+                                edge=intelligence.edge if intelligence else None,
+                                expected_value=(
+                                    intelligence.expected_value if intelligence else None
+                                ),
                                 feq=feq,
                                 baq=baq,
-                                prediction_stage=prediction.prediction_stage,
-                                calibrated=False,
+                                prediction_stage=(
+                                    prediction.prediction_stage if prediction else None
+                                ),
+                                calibrated=bool(
+                                    prediction and prediction.calibrated_probabilities is not None
+                                ),
                                 production_champion_available=False,
                             ),
                             mode=RunMode.SHADOW,
-                            as_of=comparison_at,
+                            as_of=now,
                         )
                     )
         run = DailyDecisionRun.create(
@@ -659,7 +755,8 @@ class ShadowService:
             decision_service.persist_decision(run.id, decision)
         return {
             "status": "SHADOW_PRODUCT_EVIDENCE_READY",
-            "forecast_fixtures": len(prediction_rows),
+            "fixture_universe": len(prediction_rows),
+            "forecast_fixtures": forecast_count,
             "comparison_fixtures": len(compared_fixtures),
             "comparisons": comparison_count,
             "decisions": len(decisions),

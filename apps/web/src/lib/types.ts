@@ -321,6 +321,18 @@ export interface SystemStatus {
     schedulerRuns: number;
     latestAcquisitionAt: string | null;
   };
+  product: {
+    status: string;
+    coveredCompetitions: number;
+    upcomingFixtures: number;
+    fixtureCoveragePercent: number;
+    forecastCoveragePercent: number;
+    teamSpecificCoveragePercent: number;
+    whCoveragePercent: number;
+    decisionCoveragePercent: number;
+    latestRefreshAt: string | null;
+    nextScheduledRefresh: string | null;
+  };
   research: {
     samples: number;
     eligibleSamples: number;
