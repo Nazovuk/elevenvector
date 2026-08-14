@@ -110,6 +110,7 @@ interface FixtureRow extends QueryResultRow {
   data_class: string | null;
   prediction_stage: string | null;
   prediction_role: string | null;
+  route_label: "Team-specific" | "Pooled baseline" | null;
   wh_state: string | null;
   market_freshness: string | null;
   decision_state: string | null;
@@ -145,6 +146,7 @@ function mapFixture(row: FixtureRow): DailyFixture {
     dataClass: row.data_class,
     predictionStage: row.prediction_stage,
     predictionRole: row.prediction_role,
+    routeLabel: row.route_label,
     whState: row.wh_state ?? "WH_ASSUMED",
     marketFreshness: row.market_freshness,
     decisionState: row.decision_state ?? "NO_DECISION",
@@ -182,6 +184,7 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
          COALESCE(prediction.data_class, feature.data_class) AS data_class,
          prediction.prediction_stage,
          prediction.registry_role AS prediction_role,
+         prediction.route_label,
          prediction.probability_source, prediction.probabilities, prediction.raw_lambdas,
          COALESCE(wh.evidence_state, 'WH_ASSUMED') AS wh_state,
          market.freshness_state AS market_freshness,
@@ -217,6 +220,9 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
   JOIN teams AS away ON away.id = fixture.away_team_id
   LEFT JOIN LATERAL (
     SELECT prediction.data_class, prediction.prediction_stage, prediction.registry_role,
+           CASE WHEN artifact.fitting_configuration->>'route_kind' =
+                          'DIXON_COLES_TEAM_SPECIFIC_STRICT'
+                THEN 'Team-specific' ELSE 'Pooled baseline' END AS route_label,
            CASE WHEN calibrated_probabilities IS NULL THEN 'RAW' ELSE 'CALIBRATED' END AS probability_source,
            COALESCE(calibrated_probabilities, raw_probabilities) AS probabilities,
            raw_lambdas

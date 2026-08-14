@@ -18,6 +18,7 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from itertools import combinations
 from math import ceil
 from pathlib import Path
@@ -192,6 +193,8 @@ def _json_safe(value: object) -> object:
     if isinstance(value, datetime):
         return value.isoformat()
     if isinstance(value, UUID):
+        return str(value)
+    if isinstance(value, Decimal):
         return str(value)
     if isinstance(value, dict):
         return {str(key): _json_safe(item) for key, item in value.items()}

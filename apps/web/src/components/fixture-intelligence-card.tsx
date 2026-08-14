@@ -69,7 +69,7 @@ export function FixtureIntelligenceCard({ fixture, mode, query, ranked, alternat
         <div className="comparison-key"><span>View</span><span>H</span><span>D</span><span>A</span></div>
         <div className="comparison-row model-row"><strong>ElevenVector</strong>{OUTCOMES.map((outcome) => <span key={outcome}>{formatPercent(probability(fixture, outcome), 0)}</span>)}</div>
         <div className="comparison-row market-row"><strong>WH fair</strong>{OUTCOMES.map((outcome) => <span key={outcome}>{formatPercent(fair[outcome] ?? null, 0)}</span>)}</div>
-        <small>{fixture.probabilities ? fixture.lambdas ? `xG-model ${formatDecimal(fixture.lambdas.home)} — ${formatDecimal(fixture.lambdas.away)}` : "Forecast available" : productionEmpty ? "William Hill benchmark only" : reasonLabel(fixture.forecastUnavailableReason)}</small>
+        <small>{fixture.probabilities ? `${fixture.routeLabel ? `${fixture.routeLabel} · ` : ""}${fixture.lambdas ? `xG-model ${formatDecimal(fixture.lambdas.home)} — ${formatDecimal(fixture.lambdas.away)}` : "Forecast available"}` : productionEmpty ? "William Hill benchmark only" : reasonLabel(fixture.forecastUnavailableReason)}</small>
         <small>WH odds {OUTCOMES.map((outcome) => formatDecimal(odds[outcome] ?? null)).join(" · ")}</small>
       </div>
 

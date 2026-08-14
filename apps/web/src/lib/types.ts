@@ -17,6 +17,7 @@ export interface DailyFixture {
   dataClass: string | null;
   predictionStage: string | null;
   predictionRole: string | null;
+  routeLabel: "Team-specific" | "Pooled baseline" | null;
   whState: string;
   marketFreshness: string | null;
   decisionState: string;

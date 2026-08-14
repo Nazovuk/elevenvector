@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -19,6 +20,7 @@ from elevenvector_quantitative.product_refresh import (
     PRODUCT_HORIZON_DAYS,
     PRODUCT_REFRESH_POLICY_VERSION,
     _artifact_scope,
+    _json_safe,
     _mean_feq_dimension,
     build_product_refresh_plan,
 )
@@ -272,3 +274,21 @@ def test_browser_read_models_contain_no_provider_adapter_or_live_transport() -> 
     assert "HighlightlyAdapter" not in web_source
     assert "OddsApiIoAdapter" not in web_source
     assert "UrllibTransport" not in web_source
+
+
+def test_shadow_cards_expose_compact_route_without_registry_or_artifact_terms() -> None:
+    database = (ROOT / "apps" / "web" / "src" / "lib" / "db.ts").read_text(encoding="utf-8")
+    card = (
+        ROOT / "apps" / "web" / "src" / "components" / "fixture-intelligence-card.tsx"
+    ).read_text(encoding="utf-8")
+    assert "THEN 'Team-specific' ELSE 'Pooled baseline' END AS route_label" in database
+    assert "fixture.routeLabel" in card
+    assert "fixture.probabilities" in card
+    assert "artifactId" not in card
+    assert "registryRole" not in card
+
+
+def test_refresh_audit_payload_serializes_database_decimals_without_precision_loss() -> None:
+    payload = _json_safe({"cost": Decimal("0.000000"), "nested": [Decimal("99.125")]})
+    assert payload == {"cost": "0.000000", "nested": ["99.125"]}
+    assert json.loads(json.dumps(payload)) == payload
