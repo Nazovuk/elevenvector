@@ -9,6 +9,7 @@ import psycopg
 import pytest
 from psycopg import errors
 
+from elevenvector_quantitative.competition_universe import REGISTRY_VERSION, sync_registry
 from elevenvector_quantitative.features import (
     CutoffSafeEvidenceStore,
     FeatureEngine,
@@ -106,6 +107,8 @@ def test_migrations_created_m1_tables(connection: DatabaseConnection) -> None:
         "player_match_statistics",
         "fixture_ingestion_states",
         "fixture_coverage_observations",
+        "canonical_country_registry",
+        "canonical_competition_registry",
     }
 
     tables = {
@@ -120,6 +123,23 @@ def test_migrations_created_m1_tables(connection: DatabaseConnection) -> None:
     assert ("0001_m1_identity_persistence.sql",) in migrations
     assert ("0003_m3_historical_ingestion.sql",) in migrations
     assert ("0004_m4_feature_snapshots.sql",) in migrations
+    assert ("0016_m13_18_canonical_football_universe.sql",) in migrations
+
+
+def test_canonical_football_registry_sync_is_idempotent(connection: DatabaseConnection) -> None:
+    first = sync_registry(connection)
+    second = sync_registry(connection)
+    counts = connection.execute(
+        """SELECT
+             (SELECT count(*) FROM canonical_country_registry WHERE registry_version=%s),
+             (SELECT count(*) FROM canonical_competition_registry
+               WHERE registry_version=%s AND registry_status='ACTIVE'),
+             (SELECT count(DISTINCT provider_competition_id)
+                FROM canonical_competition_registry WHERE registry_version=%s)""",
+        (REGISTRY_VERSION, REGISTRY_VERSION, REGISTRY_VERSION),
+    ).fetchone()
+    assert first == second
+    assert counts == (69, 38, 40)
 
 
 def test_m3_historical_ingestion_is_idempotent_and_corrections_keep_lineage(

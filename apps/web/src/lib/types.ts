@@ -323,6 +323,25 @@ export interface SystemStatus {
     schedulerRuns: number;
     latestAcquisitionAt: string | null;
   };
+  universe: {
+    registryVersion: string | null;
+    countries: number;
+    activeCompetitions: number;
+    europeTierOne: number;
+    europeTierTwo: number;
+    southAmericaTierOne: number;
+    specialTargetsActive: number;
+    reviewRequired: number;
+    providerUnavailableCountries: number;
+    canonicalFixtures: number;
+    persistedFixtures: number;
+    visibleFixtures: number;
+    forecasts: number;
+    teamSpecific: number;
+    pooled: number;
+    unavailableForecasts: number;
+    marketPriced: number;
+  };
   product: {
     status: string;
     coveredCompetitions: number;

@@ -120,17 +120,15 @@ def test_bootstrap_rejects_unapproved_or_identity_mismatched_competitions() -> N
     )
 
 
-def test_bootstrap_competition_universe_is_exactly_governed() -> None:
-    assert [
-        (target.canonical_name, target.association_code, target.tier, target.highlightly_league_id)
-        for target in TARGETS
-    ] == [
-        ("Championship", "GB-ENG", 2, "34824"),
-        ("2. Bundesliga", "DE", 2, "68013"),
-        ("Ligue 2", "FR", 2, "53546"),
-        ("K League 1", "KR", 1, "249276"),
-        ("Eliteserien", "NO", 1, "88437"),
-    ]
+def test_bootstrap_competition_universe_is_registry_driven_and_exact() -> None:
+    assert len(TARGETS) == 38
+    assert len({target.highlightly_league_id for target in TARGETS}) == len(TARGETS)
+    assert (
+        next(
+            target for target in TARGETS if target.canonical_name == "Chinese Super League"
+        ).expected_provider_name
+        == "Super League"
+    )
 
 
 def test_odds_api_io_aliases_are_exact_and_competition_scoped() -> None:

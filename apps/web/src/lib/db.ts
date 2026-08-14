@@ -221,6 +221,10 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
   FROM fixtures AS fixture
   JOIN competition_seasons AS season ON season.id = fixture.competition_season_id
   JOIN competitions AS competition ON competition.id = season.competition_id
+  JOIN canonical_competition_registry AS product_registry
+    ON product_registry.competition_id = competition.id
+   AND product_registry.product_enabled
+   AND product_registry.registry_status = 'ACTIVE'
   JOIN teams AS home ON home.id = fixture.home_team_id
   JOIN teams AS away ON away.id = fixture.away_team_id
   LEFT JOIN LATERAL (
@@ -341,8 +345,13 @@ export async function getDailyFixtures(
 export async function getNextFixtureDate(): Promise<DataEnvelope<string | null>> {
   const result = await query<{ fixture_date: string | null }>(
     `SELECT min((kickoff_at AT TIME ZONE 'Europe/London')::date)::text AS fixture_date
-     FROM fixtures
-     WHERE fixture_status IN ('SCHEDULED','POSTPONED') AND kickoff_at > CURRENT_TIMESTAMP`,
+     FROM fixtures fixture
+     JOIN competition_seasons season ON season.id=fixture.competition_season_id
+     JOIN canonical_competition_registry registry
+       ON registry.competition_id=season.competition_id
+      AND registry.product_enabled AND registry.registry_status='ACTIVE'
+     WHERE fixture.fixture_status IN ('SCHEDULED','POSTPONED')
+       AND fixture.kickoff_at > CURRENT_TIMESTAMP`,
   );
   return { ...result, data: result.data[0]?.fixture_date ?? null };
 }
@@ -878,11 +887,12 @@ export async function getProductCoverage(): Promise<DataEnvelope<ProductCoverage
        SELECT fixture.* FROM fixtures AS fixture
        JOIN competition_seasons AS season ON season.id = fixture.competition_season_id
        JOIN competitions AS competition ON competition.id = season.competition_id
+       JOIN canonical_competition_registry AS registry
+         ON registry.competition_id = competition.id
+        AND registry.product_enabled AND registry.registry_status = 'ACTIVE'
        WHERE fixture.fixture_status IN ('SCHEDULED','POSTPONED')
          AND fixture.kickoff_at > CURRENT_TIMESTAMP
          AND fixture.kickoff_at <= CURRENT_TIMESTAMP + INTERVAL '7 days'
-         AND competition.coverage_status IN ('ACTIVE','SPECIAL_CASE')
-         AND competition.competition_type = 'DOMESTIC_LEAGUE'
      ), matrix AS (
        SELECT fixture.id, prediction.id AS prediction_id, feature.data_class,
               EXISTS (SELECT 1 FROM market_snapshots market
@@ -1500,7 +1510,7 @@ export const getChampionStatus = cache(async function getChampionStatus(): Promi
 });
 
 export const getSystemStatus = cache(async function getSystemStatus(): Promise<SystemStatus> {
-  const [migration, fixture, historical, quote, providerUsage, coverage, research, scheduler, storage, largestTables, champion, m10, m11, prospective, shadowRegistry, product] = await Promise.all([
+  const [migration, fixture, historical, quote, providerUsage, coverage, universe, research, scheduler, storage, largestTables, champion, m10, m11, prospective, shadowRegistry, product] = await Promise.all([
     query<{ version: string }>("SELECT version FROM schema_migrations ORDER BY version DESC LIMIT 1"),
     query<{ latest: Date | null }>("SELECT max(updated_at) AS latest FROM fixtures"),
     query<{ latest: Date | null }>(
@@ -1532,6 +1542,69 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
          (SELECT count(*)::text FROM william_hill_evidence_observations) AS wh_evidence,
          (SELECT count(*)::text FROM prospective_scheduler_runs) AS scheduler_runs,
          (SELECT max(completed_at) FROM provider_requests) AS latest_acquisition_at`,
+    ),
+    query<{
+      registry_version: string | null; countries: string; active_competitions: string;
+      europe_t1: string; europe_t2: string; south_america_t1: string;
+      special_targets: string; review_required: string; provider_unavailable: string;
+      canonical_fixtures: string; persisted_fixtures: string; visible_fixtures: string;
+      forecasts: string; team_specific: string; pooled: string;
+      unavailable_forecasts: string; market_priced: string;
+    }>(
+      `WITH latest AS (
+         SELECT registry_version FROM canonical_country_registry
+         ORDER BY created_at DESC,registry_version DESC LIMIT 1
+       ), active AS (
+         SELECT registry.* FROM canonical_competition_registry registry,latest
+         WHERE registry.registry_version=latest.registry_version
+           AND registry.registry_status='ACTIVE' AND registry.product_enabled
+       ), horizon AS (
+         SELECT fixture.id FROM fixtures fixture
+         JOIN competition_seasons season ON season.id=fixture.competition_season_id
+         JOIN active ON active.competition_id=season.competition_id
+         WHERE (fixture.kickoff_at AT TIME ZONE 'Europe/London')::date
+               BETWEEN (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/London')::date
+                   AND (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/London')::date+7
+       ), matrix AS (
+         SELECT horizon.id,prediction.id AS prediction_id,prediction.route_kind,
+                EXISTS (SELECT 1 FROM market_snapshots market
+                        WHERE market.fixture_id=horizon.id) AS market_priced
+         FROM horizon
+         LEFT JOIN LATERAL (
+           SELECT value.id,artifact.fitting_configuration->>'route_kind' AS route_kind
+           FROM prediction_snapshots value
+           JOIN model_artifacts artifact ON artifact.id=value.model_artifact_id
+           WHERE value.fixture_id=horizon.id AND value.registry_role='CHALLENGER'
+           ORDER BY CASE WHEN artifact.fitting_configuration->>'route_kind'=
+                              'DIXON_COLES_TEAM_SPECIFIC_STRICT' THEN 1 ELSE 0 END DESC,
+                    value.prediction_timestamp DESC,value.created_at DESC,value.id DESC LIMIT 1
+         ) prediction ON TRUE
+       ) SELECT
+         (SELECT registry_version FROM latest) AS registry_version,
+         (SELECT count(*)::text FROM canonical_country_registry country,latest
+          WHERE country.registry_version=latest.registry_version) AS countries,
+         (SELECT count(*)::text FROM active) AS active_competitions,
+         (SELECT count(*)::text FROM active WHERE confederation='UEFA' AND tier=1) AS europe_t1,
+         (SELECT count(*)::text FROM active WHERE confederation='UEFA' AND tier=2) AS europe_t2,
+         (SELECT count(*)::text FROM active WHERE confederation='CONMEBOL' AND tier=1) AS south_america_t1,
+         (SELECT count(*)::text FROM active WHERE canonical_name IN
+           ('MLS','J1 League','K League 1','Chinese Super League')) AS special_targets,
+         (SELECT count(*)::text FROM canonical_competition_registry registry,latest
+          WHERE registry.registry_version=latest.registry_version
+            AND registry.registry_status='REVIEW_REQUIRED') AS review_required,
+         (SELECT count(*)::text FROM canonical_country_registry country,latest
+          WHERE country.registry_version=latest.registry_version
+            AND country.tier_one_status='PROVIDER_UNAVAILABLE') AS provider_unavailable,
+         (SELECT count(*)::text FROM horizon) AS canonical_fixtures,
+         (SELECT count(*)::text FROM horizon) AS persisted_fixtures,
+         (SELECT count(*)::text FROM horizon) AS visible_fixtures,
+         count(prediction_id)::text AS forecasts,
+         count(*) FILTER (WHERE route_kind='DIXON_COLES_TEAM_SPECIFIC_STRICT')::text AS team_specific,
+         count(*) FILTER (WHERE prediction_id IS NOT NULL
+                            AND route_kind IS DISTINCT FROM 'DIXON_COLES_TEAM_SPECIFIC_STRICT')::text AS pooled,
+         count(*) FILTER (WHERE prediction_id IS NULL)::text AS unavailable_forecasts,
+         count(*) FILTER (WHERE market_priced)::text AS market_priced
+       FROM matrix`,
     ),
     query<{ samples: string; eligible: string; excluded: string; exclusion_counts: Record<string, number> }>(
       `WITH targets AS (
@@ -1649,6 +1722,7 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
       candidate: string;
       decision_ready: string;
       coverage_metrics: {
+        registry_version?: string;
         covered_competitions?: number;
         persisted_upcoming_fixtures?: number;
         fixture_coverage?: { percent?: number };
@@ -1663,9 +1737,10 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
          FROM fixtures fixture
          JOIN competition_seasons season ON season.id=fixture.competition_season_id
          JOIN competitions competition ON competition.id=season.competition_id
-         WHERE competition.canonical_name=ANY(ARRAY[
-           'Championship','2. Bundesliga','Ligue 2','K League 1','Eliteserien'
-         ]) AND fixture.fixture_status IN ('SCHEDULED','POSTPONED')
+         JOIN canonical_competition_registry registry
+           ON registry.competition_id=competition.id
+          AND registry.product_enabled AND registry.registry_status='ACTIVE'
+         WHERE fixture.fixture_status IN ('SCHEDULED','POSTPONED')
            AND fixture.kickoff_at>CURRENT_TIMESTAMP
            AND fixture.kickoff_at<=CURRENT_TIMESTAMP+INTERVAL '7 days'
        ), matrix AS (
@@ -1779,7 +1854,7 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
        CROSS JOIN live CROSS JOIN decision_state`,
     ),
   ]);
-  const databaseState = [migration, fixture, historical, quote, providerUsage, coverage, research, scheduler, storage, largestTables, champion, m10, m11, prospective, shadowRegistry, product].find(
+  const databaseState = [migration, fixture, historical, quote, providerUsage, coverage, universe, research, scheduler, storage, largestTables, champion, m10, m11, prospective, shadowRegistry, product].find(
     (item) => item.databaseState !== "CONNECTED",
   )?.databaseState ?? "CONNECTED";
   const storageBytes = Number(storage.data[0]?.bytes ?? 0);
@@ -1806,6 +1881,25 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
       schedulerRuns: Number(coverage.data[0]?.scheduler_runs ?? 0),
       latestAcquisitionAt: coverage.data[0]?.latest_acquisition_at ? iso(coverage.data[0].latest_acquisition_at) : null,
     },
+    universe: {
+      registryVersion: universe.data[0]?.registry_version ?? null,
+      countries: Number(universe.data[0]?.countries ?? 0),
+      activeCompetitions: Number(universe.data[0]?.active_competitions ?? 0),
+      europeTierOne: Number(universe.data[0]?.europe_t1 ?? 0),
+      europeTierTwo: Number(universe.data[0]?.europe_t2 ?? 0),
+      southAmericaTierOne: Number(universe.data[0]?.south_america_t1 ?? 0),
+      specialTargetsActive: Number(universe.data[0]?.special_targets ?? 0),
+      reviewRequired: Number(universe.data[0]?.review_required ?? 0),
+      providerUnavailableCountries: Number(universe.data[0]?.provider_unavailable ?? 0),
+      canonicalFixtures: Number(universe.data[0]?.canonical_fixtures ?? 0),
+      persistedFixtures: Number(universe.data[0]?.persisted_fixtures ?? 0),
+      visibleFixtures: Number(universe.data[0]?.visible_fixtures ?? 0),
+      forecasts: Number(universe.data[0]?.forecasts ?? 0),
+      teamSpecific: Number(universe.data[0]?.team_specific ?? 0),
+      pooled: Number(universe.data[0]?.pooled ?? 0),
+      unavailableForecasts: Number(universe.data[0]?.unavailable_forecasts ?? 0),
+      marketPriced: Number(universe.data[0]?.market_priced ?? 0),
+    },
     product: (() => {
       const row = product.data[0];
       const metrics = row?.coverage_metrics;
@@ -1817,10 +1911,14 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
       const liveComparisons = Number(row?.live_comparisons ?? 0);
       const liveDecisions = Number(row?.live_decisions ?? 0);
       return {
-        status: row?.status ?? "NOT_RUN",
-        coveredCompetitions: Number(metrics?.covered_competitions ?? 0),
+        status: metrics?.registry_version === universe.data[0]?.registry_version
+          ? row?.status ?? "NOT_RUN"
+          : "REGISTRY_POPULATION_PENDING",
+        coveredCompetitions: Number(universe.data[0]?.active_competitions ?? 0),
         upcomingFixtures: liveUpcoming,
-        fixtureCoveragePercent: Number(metrics?.fixture_coverage?.percent ?? 0),
+        fixtureCoveragePercent: metrics?.registry_version === universe.data[0]?.registry_version
+          ? Number(metrics?.fixture_coverage?.percent ?? 0)
+          : 0,
         forecastCoveragePercent: liveUpcoming > 0 ? 100 * liveForecasts / liveUpcoming : 0,
         synchronizedForecastCoveragePercent: liveUpcoming > 0 ? 100 * liveSynchronizedForecasts / liveUpcoming : 0,
         teamSpecificCoveragePercent: liveUpcoming > 0 ? 100 * liveTeamSpecific / liveUpcoming : 0,

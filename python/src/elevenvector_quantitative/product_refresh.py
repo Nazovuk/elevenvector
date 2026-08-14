@@ -46,6 +46,7 @@ from .bootstrap import (
     _rows,
     persist_highlightly_fixture,
 )
+from .competition_universe import REGISTRY_VERSION, registry_report
 from .config import load_local_environment
 from .context import ContextEngine
 from .db_safety import DatabaseEnvironment, require_safe_migration
@@ -70,11 +71,11 @@ from .registry import (
 )
 from .shadow import ShadowService, ShadowStatus, StageSchedulePolicy
 
-PRODUCT_REFRESH_POLICY_VERSION = "product-refresh-v1.4.0"
+PRODUCT_REFRESH_POLICY_VERSION = "product-refresh-v1.5.0"
 PRODUCT_HORIZON_DAYS = 7
 SCHEDULE_REFRESH_TTL = timedelta(hours=6)
-MAX_FIXTURE_PAGES_PER_COMPETITION_DATE = 1
-FIXTURE_REQUESTS_PER_DATE = len(TARGETS)
+MAX_FIXTURE_PAGES_PER_DATE = 10
+FIXTURE_REQUESTS_PER_DATE = MAX_FIXTURE_PAGES_PER_DATE
 PAGE_LIMIT = 100
 HIGHLIGHTLY_ALLOWANCE = 100
 HIGHLIGHTLY_RESERVE = 20
@@ -133,7 +134,8 @@ class ProductRefreshPlan:
                 "requests_max": self.fixture_requests_max,
                 "expected_units_max": self.fixture_units_max,
                 "requests_per_date": FIXTURE_REQUESTS_PER_DATE,
-                "pagination_bound_per_competition_date": (MAX_FIXTURE_PAGES_PER_COMPETITION_DATE),
+                "pagination_bound_per_date": MAX_FIXTURE_PAGES_PER_DATE,
+                "strategy": "DATE_SCOPED_GLOBAL_FEED_EXACT_REGISTRY_FILTER",
             },
             "history": {
                 "requests": self.history_requests,
@@ -239,7 +241,8 @@ def _recent_product_refresh(
     connection: psycopg.Connection[Any], as_of: datetime, horizon_end: datetime
 ) -> bool:
     row = connection.execute(
-        """SELECT ended_at, horizon_end FROM product_refresh_runs
+        """SELECT ended_at, horizon_end, coverage_metrics->>'registry_version'
+           FROM product_refresh_runs
            WHERE status = 'COMPLETED'
            ORDER BY ended_at DESC LIMIT 1"""
     ).fetchone()
@@ -247,6 +250,7 @@ def _recent_product_refresh(
         row
         and row[0] >= as_of - SCHEDULE_REFRESH_TTL
         and row[1] >= horizon_end - SCHEDULE_REFRESH_TTL
+        and row[2] == REGISTRY_VERSION
     )
 
 
@@ -938,7 +942,13 @@ def build_product_refresh_plan(
     connection: psycopg.Connection[Any], *, as_of: datetime
 ) -> ProductRefreshPlan:
     now = _aware(as_of)
-    horizon_end = now + timedelta(days=PRODUCT_HORIZON_DAYS)
+    london = ZoneInfo("Europe/London")
+    horizon_start = now.astimezone(london).date()
+    horizon_end = datetime.combine(
+        horizon_start + timedelta(days=PRODUCT_HORIZON_DAYS + 1),
+        datetime.min.time(),
+        tzinfo=london,
+    ).astimezone(UTC)
     recent = _recent_product_refresh(connection, now, horizon_end)
     dates_due = 0 if recent else PRODUCT_HORIZON_DAYS + 1
     fixture_units = dates_due * FIXTURE_REQUESTS_PER_DATE
@@ -996,7 +1006,7 @@ def build_product_refresh_plan(
     toa_after = THE_ODDS_API_ALLOWANCE - usage["the_odds_api"] - toa_requests
     return ProductRefreshPlan(
         now,
-        now.date(),
+        horizon_start,
         horizon_end,
         dates_due,
         fixture_units,
@@ -1039,6 +1049,7 @@ def build_product_refresh_plan(
                 "threshold_changes": 0,
                 "expected_decision_ready_gain_max": history["expected_decision_ready_gain_max"],
             },
+            "canonical_registry": registry_report(),
         },
     )
 
@@ -1117,56 +1128,58 @@ def _refresh_fixture_horizon(
         )
 
     history = HistoricalIngestionService(connection)
+    london = ZoneInfo("Europe/London")
+    horizon_start_at = datetime.combine(
+        plan.horizon_start, datetime.min.time(), tzinfo=london
+    ).astimezone(UTC)
     for day_offset in range(PRODUCT_HORIZON_DAYS + 1):
         day = plan.horizon_start + timedelta(days=day_offset)
-        for target in TARGETS:
+        offset = 0
+        pages_for_date = 0
+        total = 0
+        while pages_for_date < MAX_FIXTURE_PAGES_PER_DATE:
             result = executor.highlightly.matches(
                 limit=PAGE_LIMIT,
+                offset=offset,
                 date=day.isoformat(),
-                league_id=target.highlightly_league_id,
                 mode=AcquisitionMode.FREE_ONLY,
             )
             page_count += 1
+            pages_for_date += 1
             cache_hits += int(result.cache_state is CacheState.HIT)
             units += result.request_units
             if result.status not in SUCCESS_STATES:
-                warnings.append(
-                    f"FIXTURE_SOURCE_{target.canonical_name}_{day.isoformat()}:"
-                    f"{result.status.value}"
-                )
-                continue
+                warnings.append(f"FIXTURE_SOURCE_{day.isoformat()}:{result.status.value}")
+                break
             page_rows = _rows(result.payload)
-            total = _pagination_total(result.payload, len(page_rows), 0)
-            if total > PAGE_LIMIT:
-                warnings.append(
-                    f"FIXTURE_COMPETITION_DATE_BOUND_EXCEEDED:"
-                    f"{target.canonical_name}:{day.isoformat()}"
-                )
+            total = _pagination_total(result.payload, len(page_rows), offset)
             for match in page_rows:
                 try:
                     league = match.get("league")
                     if not isinstance(league, dict):
                         continue
                     matched_target = TARGET_BY_LEAGUE.get(_provider_id(league))
-                    if matched_target != target or str(league.get("name")) != target.canonical_name:
+                    if matched_target is None:
+                        continue
+                    if str(league.get("name")) != matched_target.expected_provider_name:
                         continue
                     provider_fixture_id = _provider_id(match)
                     kickoff = datetime.fromisoformat(
                         str(match.get("date")).replace("Z", "+00:00")
                     ).astimezone(UTC)
                     source_status = _fixture_status(match)
-                    source_counts[target.canonical_name] += 1
-                    if kickoff <= plan.as_of or kickoff > plan.horizon_end:
+                    source_counts[matched_target.canonical_name] += 1
+                    if kickoff < horizon_start_at or kickoff >= plan.horizon_end:
                         items[provider_fixture_id] = RefreshItem(
                             provider_fixture_id,
-                            target.canonical_name,
-                            _competition_id(connection, target.canonical_name),
+                            matched_target.canonical_name,
+                            _competition_id(connection, matched_target.canonical_name),
                             None,
                             kickoff,
                             source_status,
                             "SOURCE_STATUS_EXCLUDED",
                             "HORIZON_POLICY_EXCLUSION",
-                            {"league_id": target.highlightly_league_id},
+                            {"league_id": matched_target.highlightly_league_id},
                         )
                         continue
                     if source_status not in {"SCHEDULED", "POSTPONED"}:
@@ -1180,43 +1193,48 @@ def _refresh_fixture_horizon(
                             )
                         items[provider_fixture_id] = RefreshItem(
                             provider_fixture_id,
-                            target.canonical_name,
-                            _competition_id(connection, target.canonical_name),
+                            matched_target.canonical_name,
+                            _competition_id(connection, matched_target.canonical_name),
                             fixture_id,
                             kickoff,
                             source_status,
                             "SOURCE_STATUS_EXCLUDED",
                             f"SOURCE_STATUS_{source_status}",
-                            {"league_id": target.highlightly_league_id},
+                            {"league_id": matched_target.highlightly_league_id},
                         )
                         continue
                     fixture_id = persist_highlightly_fixture(connection, match)
                     if fixture_id is None:
                         items[provider_fixture_id] = RefreshItem(
                             provider_fixture_id,
-                            target.canonical_name,
-                            _competition_id(connection, target.canonical_name),
+                            matched_target.canonical_name,
+                            _competition_id(connection, matched_target.canonical_name),
                             None,
                             kickoff,
                             source_status,
                             "UNRESOLVED",
                             "CANONICAL_FIXTURE_IDENTITY_UNRESOLVED",
-                            {"league_id": target.highlightly_league_id},
+                            {"league_id": matched_target.highlightly_league_id},
                         )
                     else:
                         items[provider_fixture_id] = RefreshItem(
                             provider_fixture_id,
-                            target.canonical_name,
-                            _competition_id(connection, target.canonical_name),
+                            matched_target.canonical_name,
+                            _competition_id(connection, matched_target.canonical_name),
                             fixture_id,
                             kickoff,
                             source_status,
                             "PERSISTED",
                             "EXACT_PROVIDER_LEAGUE_TEAM_ORIENTATION_KICKOFF",
-                            {"league_id": target.highlightly_league_id},
+                            {"league_id": matched_target.highlightly_league_id},
                         )
                 except (KeyError, TypeError, ValueError, psycopg.Error) as error:
                     warnings.append(f"FIXTURE_IDENTITY_{day.isoformat()}:{type(error).__name__}")
+            if not page_rows or offset + len(page_rows) >= total:
+                break
+            offset += PAGE_LIMIT
+        if pages_for_date == MAX_FIXTURE_PAGES_PER_DATE and offset + PAGE_LIMIT < total:
+            warnings.append(f"FIXTURE_DATE_PAGINATION_BOUND_EXCEEDED:{day.isoformat()}")
     return (
         list(items.values()),
         {
@@ -1815,6 +1833,8 @@ def _coverage_metrics(
         (as_of, as_of, horizon_end),
     ).fetchone()[0]
     return {
+        "registry_version": REGISTRY_VERSION,
+        "canonical_universe": registry_report(),
         "covered_competitions": len(TARGETS),
         "competition_fixture_coverage": [
             {

@@ -114,6 +114,7 @@ class HighlightlyAdapter:
         limit: int,
         offset: int = 0,
         season: int | None = None,
+        country_code: str | None = None,
         country_name: str | None = None,
         league_name: str | None = None,
         mode: AcquisitionMode = AcquisitionMode.OFFLINE,
@@ -125,6 +126,8 @@ class HighlightlyAdapter:
         query: dict[str, str | int] = {"limit": limit, "offset": offset}
         if season is not None:
             query["season"] = season
+        if country_code:
+            query["countryCode"] = _non_empty(country_code, "country_code")
         if country_name:
             query["countryName"] = _non_empty(country_name, "country_name")
         if league_name:

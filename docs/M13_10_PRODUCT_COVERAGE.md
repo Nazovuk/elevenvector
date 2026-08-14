@@ -1,5 +1,9 @@
 # M13.10 Production Match Universe and Decision Coverage
 
+> Historical milestone note: M13.10 established the five-league development
+> pilot. M13.18 supersedes that pilot as product scope with the versioned full
+> canonical target registry. The table below remains historical evidence only.
+
 ## Operational universe
 
 The broad geography in `COVERAGE_UNIVERSE.md` remains the Gate 1 candidate

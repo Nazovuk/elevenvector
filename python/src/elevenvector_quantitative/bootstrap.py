@@ -30,6 +30,11 @@ from .acquisition import (
     UrllibTransport,
 )
 from .adapters import HighlightlyAdapter, OddsApiIoAdapter, TheOddsApiAdapter
+from .competition_universe import (
+    ACTIVE_COMPETITIONS,
+    TARGET_BY_PROVIDER_ID,
+    CompetitionTarget,
+)
 from .config import load_local_environment
 from .context import ContextEngine
 from .db_safety import DatabaseEnvironment, require_safe_migration
@@ -81,23 +86,8 @@ ESTIMATED_RICH_FIXTURE_BYTES = 180_000
 ESTIMATED_UPCOMING_FIXTURE_BYTES = 8_000
 
 
-@dataclass(frozen=True)
-class CompetitionTarget:
-    canonical_name: str
-    association_code: str
-    tier: int
-    highlightly_league_id: str
-    history_offset: int | None = None
-
-
-TARGETS = (
-    CompetitionTarget("Championship", "GB-ENG", 2, "34824", 0),
-    CompetitionTarget("2. Bundesliga", "DE", 2, "68013", 100),
-    CompetitionTarget("Ligue 2", "FR", 2, "53546", 100),
-    CompetitionTarget("K League 1", "KR", 1, "249276", 0),
-    CompetitionTarget("Eliteserien", "NO", 1, "88437", 100),
-)
-TARGET_BY_LEAGUE = {target.highlightly_league_id: target for target in TARGETS}
+TARGETS = ACTIVE_COMPETITIONS
+TARGET_BY_LEAGUE = TARGET_BY_PROVIDER_ID
 HISTORY_TARGETS = tuple(target for target in TARGETS if target.history_offset is not None)
 
 # Exact, empirically observed provider aliases. These are deliberately scoped by
@@ -553,7 +543,7 @@ def persist_highlightly_fixture(
     if not isinstance(league, dict):
         return None
     target = TARGET_BY_LEAGUE.get(_provider_id(league))
-    if target is None or str(league.get("name")) != target.canonical_name:
+    if target is None or str(league.get("name")) != target.expected_provider_name:
         return None
     return persist_highlightly_fixture_for_target(
         connection, match, target, coverage_status="ACTIVE"
@@ -574,7 +564,7 @@ def persist_highlightly_fixture_for_target(
     if (
         not isinstance(league, dict)
         or _provider_id(league) != target.highlightly_league_id
-        or str(league.get("name")) != target.canonical_name
+        or str(league.get("name")) != target.expected_provider_name
     ):
         return None
     provider_fixture_id = _provider_id(match)

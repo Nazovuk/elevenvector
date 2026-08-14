@@ -1,30 +1,35 @@
 # ElevenVector Coverage Universe
 
-Status: Design Gate 1 — Draft
+Status: M13.18 canonical product policy
 
 ## Primary prediction universe
 
 ElevenVector does **not** mirror the full William Hill football catalogue. The product applies its own competition allowlist first; bookmaker availability/odds are an enrichment and actionability layer on top of that allowlist.
 
-Default prediction coverage is senior men's domestic top-flight football, with three explicit second-tier exceptions:
+The canonical target is senior men's professional domestic league football:
 
-- England — Championship
-- France — Ligue 2
-- Germany — 2. Bundesliga
+- Europe: Tier 1 and Tier 2 where an exact, current provider identity is audited;
+- South America: Tier 1 for supported CONMEBOL countries;
+- North America: MLS only;
+- East Asia: J1 League, K League 1 and Chinese Super League.
 
-All other domestic second tiers, lower leagues, reserve leagues, youth leagues and women's competitions are excluded from the default prediction universe even if William Hill lists them.
+Tier 3+, cups, continental/international competitions, friendlies, regional or
+amateur leagues, reserve/youth leagues and women's competitions are excluded.
+The versioned executable registry is
+`python/src/elevenvector_quantitative/competition_universe.py`. Provider quota
+may delay population, but cannot shrink this policy.
 
 ### Europe
 
-Europe is defined by football geography, not political EU membership. The baseline universe is the senior men's top domestic league of each of the 55 UEFA member associations:
+Europe is defined by football geography, not political EU membership. The target
+country registry contains all 55 UEFA member associations:
 
 Albania; Andorra; Armenia; Austria; Azerbaijan; Belarus; Belgium; Bosnia and Herzegovina; Bulgaria; Croatia; Cyprus; Czechia; Denmark; England; Estonia; Faroe Islands; Finland; France; Georgia; Germany; Gibraltar; Greece; Hungary; Iceland; Israel; Italy; Kazakhstan; Kosovo; Latvia; Liechtenstein; Lithuania; Luxembourg; Malta; Moldova; Montenegro; Netherlands; North Macedonia; Northern Ireland; Norway; Poland; Portugal; Republic of Ireland; Romania; Russia; San Marino; Scotland; Serbia; Slovakia; Slovenia; Spain; Sweden; Switzerland; Türkiye; Ukraine; Wales.
 
-In addition to those top flights, the only lower domestic leagues included by explicit product rule are:
-
-- England — Championship
-- France — Ligue 2
-- Germany — 2. Bundesliga
+For each association, both Tier 1 and Tier 2 are targeted. A tier becomes active
+only after an exact provider league ID, exact provider name, country code and
+current season are audited. Countries without a usable professional Tier 2 are
+recorded explicitly rather than assigned a guessed competition.
 
 Special handling is required for associations without a conventional standalone senior men's national top flight, most notably Liechtenstein, whose clubs participate in the Swiss league system. Gate 1 must classify such cases explicitly rather than inventing a league.
 
@@ -32,7 +37,7 @@ International suspension or geopolitical status does not automatically remove a 
 
 ### North America
 
-The baseline universe includes senior men's top domestic leagues in North America where meaningful bookmaker coverage and usable structured data exist. Gate 1 must enumerate and audit the exact country/league mapping rather than treating all lower divisions as eligible. Lower domestic tiers are excluded unless explicitly added later.
+MLS is the only North American target in M13.18. Lower US divisions are excluded.
 
 ### East Asia
 
@@ -70,7 +75,9 @@ The intended order is:
 3. If live William Hill evidence is available, mark eligible fixtures/markets as `WH_CONFIRMED` and attach odds.
 4. If William Hill evidence is unavailable, quota-limited or unsupported, keep eligible fixtures in the universe as `WH_ASSUMED` rather than dropping them.
 
-Therefore, a William Hill League One, Serie B, J2, reserve, youth or other lower-league market does not enter ElevenVector merely because the bookmaker lists it. The only default lower-tier exceptions are the English Championship, French Ligue 2 and German 2. Bundesliga.
+Therefore, a William Hill market never defines the fixture universe. An in-scope
+European Tier 2 fixture may enter only through the canonical provider mapping;
+an out-of-scope Tier 3, J2, reserve, youth or cup market remains excluded.
 
 ## Supporting-context competition universe
 
@@ -111,16 +118,14 @@ Competition names are not stable enough to be canonical keys. ElevenVector must 
 
 ## Inclusion status
 
-Each association/top flight receives one of:
-- ACTIVE — full default prediction coverage;
-- LIMITED — prediction available with reduced data grade;
-- CONTEXT_ONLY — tracked for supporting context but not default prediction;
-- UNSUPPORTED — insufficient reliable data;
-- SPECIAL_CASE — association structure requires explicit rule;
-- UNAUDITED — not yet tested.
-
-At the start of Gate 1, all competitions are UNAUDITED regardless of whether a provider lists them.
+Each target tier receives one of `ACTIVE`, `PROVIDER_UNAVAILABLE`,
+`REVIEW_REQUIRED` or `NO_T2_IDENTIFIED`. `ACTIVE` means exact fixture identity is
+safe for product discovery; it does not claim forecast, market, XI or context
+coverage. Missing downstream evidence is displayed as unavailable and never
+hides the canonical fixture.
 
 ## Gate 1 validation principle
 
-Provider catalogue presence is not sufficient to mark a league ACTIVE. A league must pass empirical tests for fixtures, history, cross-competition schedules, identity consistency and enough modelling inputs to justify its declared Data Coverage Grade.
+Provider catalogue presence alone is not enough. Inclusion requires the exact
+versioned mapping and current season. Modelling and market evidence grow behind
+fixture coverage and retain their independent quality gates.

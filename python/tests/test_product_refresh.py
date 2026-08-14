@@ -14,6 +14,7 @@ from elevenvector_quantitative.bootstrap import (
     _exact_odds_api_io_alias,
     _exact_the_odds_api_alias,
 )
+from elevenvector_quantitative.competition_universe import REGISTRY_VERSION
 from elevenvector_quantitative.decision import DecisionPolicy
 from elevenvector_quantitative.market import FreshnessState
 from elevenvector_quantitative.product_refresh import (
@@ -127,14 +128,11 @@ class _SynchronizationConnection:
         return self._Cursor(self.rows)
 
 
-def test_current_operational_universe_remains_the_five_governed_targets() -> None:
-    assert [(target.canonical_name, target.highlightly_league_id) for target in TARGETS] == [
-        ("Championship", "34824"),
-        ("2. Bundesliga", "68013"),
-        ("Ligue 2", "53546"),
-        ("K League 1", "249276"),
-        ("Eliteserien", "88437"),
-    ]
+def test_product_universe_comes_from_the_expanded_canonical_registry() -> None:
+    names = {target.canonical_name for target in TARGETS}
+    assert len(TARGETS) == 38
+    assert {"Premier League", "Ligue 1", "Brazil Serie A", "J1 League"} <= names
+    assert "MLS" not in names
 
 
 def test_plan_is_bounded_and_blocks_highlightly_reserve_pressure() -> None:
@@ -149,29 +147,38 @@ def test_plan_is_bounded_and_blocks_highlightly_reserve_pressure() -> None:
     assert plan.serializable()["expected_monetary_cost_gbp"] == "0.00"
 
 
-def test_completed_refresh_reuses_schedule_but_league_scoped_discovery_is_explicit() -> None:
+def test_completed_refresh_reuses_schedule_but_date_scoped_discovery_is_explicit() -> None:
     now = datetime(2026, 8, 14, 9, tzinfo=UTC)
     plan = build_product_refresh_plan(
-        _PlanConnection(recent=(now - timedelta(minutes=5), now + timedelta(days=7))),  # type: ignore[arg-type]
+        _PlanConnection(
+            recent=(now - timedelta(minutes=5), now + timedelta(days=8), REGISTRY_VERSION)
+        ),  # type: ignore[arg-type]
         as_of=now,
     )
     source = (
         ROOT / "python" / "src" / "elevenvector_quantitative" / "product_refresh.py"
     ).read_text(encoding="utf-8")
     assert plan.fixture_requests_max == 0
-    assert "league_id=target.highlightly_league_id" in source
-    assert "FIXTURE_COMPETITION_DATE_BOUND_EXCEEDED" in source
+    assert (
+        "league_id=target.highlightly_league_id"
+        not in source.split("def _refresh_fixture_horizon", 1)[1].split("def _code_commit", 1)[0]
+    )
+    assert "FIXTURE_DATE_PAGINATION_BOUND_EXCEEDED" in source
 
     near_boundary = build_product_refresh_plan(
-        _PlanConnection(recent=(now - timedelta(hours=1), now + timedelta(days=7, hours=-5))),  # type: ignore[arg-type]
+        _PlanConnection(
+            recent=(now - timedelta(hours=1), now + timedelta(days=7, hours=9), REGISTRY_VERSION)
+        ),  # type: ignore[arg-type]
         as_of=now,
     )
     expired_boundary = build_product_refresh_plan(
-        _PlanConnection(recent=(now - timedelta(hours=1), now + timedelta(days=7, hours=-7))),  # type: ignore[arg-type]
+        _PlanConnection(
+            recent=(now - timedelta(hours=1), now + timedelta(days=7, hours=7), REGISTRY_VERSION)
+        ),  # type: ignore[arg-type]
         as_of=now,
     )
     assert near_boundary.fixture_requests_max == 0
-    assert expired_boundary.fixture_requests_max == 40
+    assert expired_boundary.fixture_requests_max == 80
 
 
 def test_fresh_market_needs_no_request_but_aging_market_is_selectively_due() -> None:
@@ -456,7 +463,7 @@ def test_feq_decomposition_uses_existing_product_dimensions_and_m9_floor() -> No
         M9_MINIMUM_FEQ
         == DecisionPolicy().thresholds[next(iter(DecisionPolicy().thresholds))].minimum_feq
     )
-    assert PRODUCT_REFRESH_POLICY_VERSION == "product-refresh-v1.4.0"
+    assert PRODUCT_REFRESH_POLICY_VERSION == "product-refresh-v1.5.0"
 
 
 def test_stats_enrichment_is_narrow_and_comparison_decision_funnel_remains_existing_path() -> None:

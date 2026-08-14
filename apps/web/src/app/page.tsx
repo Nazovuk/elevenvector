@@ -56,7 +56,7 @@ export default async function TodayPage({ searchParams }: { searchParams: Search
     <TodayControls selectedDate={selectedDate} mode={mode} view={view} competitions={competitions} query={query} filters={filters} />
     {mode === "SHADOW" ? <div className="shadow-notice"><strong>Shadow intelligence</strong><span>Unvalidated</span></div> : champion.data.availability === "NO_CHAMPION" ? <div className="production-notice"><strong>No production model is approved yet.</strong><span>William Hill prices remain available.</span></div> : null}
     <div className="board-summary" aria-label="Today summary">
-      <span>{fixtures.data.length} matches</span><i>·</i><span>{forecastCount} forecasts</span><i>·</i><span>{whCount} WH prices</span><i>·</i><span>{opportunities.data.length} {mode.toLowerCase()} opportunities</span><i>·</i><span>£0.00</span>
+      <span>{fixtures.data.length} matches</span><i>·</i><span>{forecastCount} analysed</span><i>·</i><span>{whCount} market-priced</span><i>·</i><span>{opportunities.data.length} {mode.toLowerCase()} opportunities</span><i>·</i><span>£0.00</span>
     </div>
     {visible.length ? <section className="fixture-board" aria-label={view === "opportunities" ? "Opportunities" : "All matches"}>
       <div className="fixture-board-heading"><div><h1>{view === "opportunities" ? "Opportunities" : "Today’s matches"}</h1>{view === "opportunities" ? <p>{decisionReadyOpportunity ? "Persisted policy ranking; decision state remains authoritative." : "No decision-ready matches · Persisted Shadow rankings shown as observational disagreements."}</p> : null}</div><span>{visible.length} shown</span></div>
