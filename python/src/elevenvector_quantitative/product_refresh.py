@@ -69,7 +69,7 @@ from .registry import (
 )
 from .shadow import ShadowService, ShadowStatus, StageSchedulePolicy
 
-PRODUCT_REFRESH_POLICY_VERSION = "product-refresh-v1.1.0"
+PRODUCT_REFRESH_POLICY_VERSION = "product-refresh-v1.2.0"
 PRODUCT_HORIZON_DAYS = 7
 SCHEDULE_REFRESH_TTL = timedelta(hours=6)
 MAX_FIXTURE_PAGES_PER_COMPETITION_DATE = 1
@@ -90,6 +90,7 @@ SUCCESS_STATES = {
 PROCESS_KEYS = ("shots_on_target", "possession", "key_passes")
 PROCESS_PRIORS_REQUIRED = 3
 M9_MINIMUM_FEQ = 70.0
+MARKET_DECISION_VALUE_BATCH_SIZE = 10
 
 
 @dataclass(frozen=True)
@@ -239,7 +240,8 @@ def _market_due_rows(
 ) -> list[tuple[UUID, str, str]]:
     rows = connection.execute(
         """SELECT fixture.id, competition.canonical_name, fixture.kickoff_at,
-                  market.provider_updated_at, market.retrieved_at
+                  market.provider_updated_at, market.retrieved_at,
+                  feature.feq_inputs
            FROM fixtures fixture
            JOIN competition_seasons season ON season.id = fixture.competition_season_id
            JOIN competitions competition ON competition.id = season.competition_id
@@ -249,6 +251,11 @@ def _market_due_rows(
              WHERE fixture_id = fixture.id AND market = 'MATCH_RESULT_1X2'
              ORDER BY observed_at DESC, created_at DESC, id DESC LIMIT 1
            ) market ON TRUE
+           LEFT JOIN LATERAL (
+             SELECT feq_inputs FROM feature_snapshots
+             WHERE fixture_id = fixture.id
+             ORDER BY prediction_timestamp DESC, created_at DESC, id DESC LIMIT 1
+           ) feature ON TRUE
            WHERE competition.canonical_name = ANY(%s)
              AND fixture.fixture_status IN ('SCHEDULED','POSTPONED')
              AND fixture.kickoff_at > %s AND fixture.kickoff_at <= %s
@@ -256,8 +263,11 @@ def _market_due_rows(
         (list(target.canonical_name for target in TARGETS), as_of, horizon_end),
     ).fetchall()
     policy = FreshnessPolicy()
-    due = []
-    for fixture_id, competition, kickoff, provider_updated_at, retrieved_at in rows:
+    due: list[tuple[tuple[object, ...], UUID, str, str]] = []
+    for row in rows:
+        fixture_id, competition, kickoff, provider_updated_at, retrieved_at = row[:5]
+        feq_inputs = row[5] if len(row) > 5 else {}
+        feq = ShadowService._product_feq(feq_inputs or {})
         freshness = (
             policy.classify(
                 as_of=as_of,
@@ -269,8 +279,44 @@ def _market_due_rows(
             else FreshnessState.UNKNOWN
         )
         if freshness is not FreshnessState.FRESH:
-            due.append((fixture_id, str(competition), freshness.value))
-    return due
+            has_market = provider_updated_at is not None or retrieved_at is not None
+            due.append(
+                (
+                    _market_decision_value_priority(
+                        feq=feq, freshness=freshness, has_market=has_market
+                    )
+                    + (kickoff, str(fixture_id)),
+                    fixture_id,
+                    str(competition),
+                    freshness.value,
+                )
+            )
+    return [(item[1], item[2], item[3]) for item in sorted(due, key=lambda item: item[0])]
+
+
+def _market_decision_value_priority(
+    *, feq: float | None, freshness: FreshnessState, has_market: bool
+) -> tuple[int, float]:
+    """Rank free market acquisition by current decision value, never M9 outcome."""
+
+    quality = float(feq) if feq is not None else -1.0
+    if (
+        quality >= M9_MINIMUM_FEQ
+        and has_market
+        and freshness
+        in {
+            FreshnessState.AGING,
+            FreshnessState.STALE,
+        }
+    ):
+        tier = 0
+    elif quality >= M9_MINIMUM_FEQ:
+        tier = 1
+    elif quality >= 40.0:
+        tier = 2
+    else:
+        tier = 3
+    return tier, -quality
 
 
 def _artifact_scope(
@@ -554,7 +600,14 @@ def _wh_root_cause_plan(
     connection: psycopg.Connection[Any], *, as_of: datetime, horizon_end: datetime
 ) -> dict[str, object]:
     events, cache_observed_at = _cached_odds_events(connection)
-    due = {item[0]: item[2] for item in _market_due_rows(connection, as_of, horizon_end)}
+    due_rows = _market_due_rows(connection, as_of, horizon_end)
+    due = {item[0]: item[2] for item in due_rows}
+    selected_due_order = [
+        fixture_id
+        for fixture_id, competition, _ in due_rows
+        if competition in ODDS_API_IO_COMPETITION_ALIASES
+    ][:MARKET_DECISION_VALUE_BATCH_SIZE]
+    selected_due_ids = set(selected_due_order)
     rows = connection.execute(
         """SELECT fixture.id,fixture.kickoff_at,competition.canonical_name,
                   home.canonical_name,away.canonical_name,
@@ -576,7 +629,7 @@ def _wh_root_cause_plan(
         (list(target.canonical_name for target in TARGETS), as_of, horizon_end),
     ).fetchall()
     distribution = Counter()
-    targets = []
+    targets = [str(value) for value in selected_due_order]
     details = []
     missing_gain = freshness_gain = 0
     for fixture_id, kickoff, competition, home, away, market_id, event_id in rows:
@@ -620,10 +673,11 @@ def _wh_root_cause_plan(
                 reason = "EVENT_MAPPING_MISSING_EXACT_TEAM_ALIAS"
             else:
                 reason = "PROVIDER_EVENT_UNAVAILABLE"
+        targeted = fixture_id in selected_due_ids
+        if fixture_id in due and competition in ODDS_API_IO_COMPETITION_ALIASES and not targeted:
+            reason = "DEFERRED_BY_DECISION_VALUE_PRIORITY"
         distribution[reason] += 1
-        targeted = fixture_id in due and competition in ODDS_API_IO_COMPETITION_ALIASES
         if targeted:
-            targets.append(str(fixture_id))
             freshness_gain += 1
             missing_gain += int(
                 market_id is None and reason == "PROVIDER_EVENT_KNOWN_NO_WH_SNAPSHOT"
@@ -645,6 +699,16 @@ def _wh_root_cause_plan(
         "fixture_ids": targets,
         "expected_wh_fixture_gain_max": missing_gain,
         "expected_freshness_gain_max": freshness_gain,
+        "priority_policy": "HIGH_FEQ_STALE_AGING_THEN_HIGH_FEQ_MISSING_THEN_FEQ_DESC",
+        "batch_size": MARKET_DECISION_VALUE_BATCH_SIZE,
+        "eligible_supported_due": sum(
+            competition in ODDS_API_IO_COMPETITION_ALIASES for _, competition, _ in due_rows
+        ),
+        "deferred_by_priority": max(
+            0,
+            sum(competition in ODDS_API_IO_COMPETITION_ALIASES for _, competition, _ in due_rows)
+            - len(selected_due_ids),
+        ),
         "event_cache_observed_at": cache_observed_at.isoformat() if cache_observed_at else None,
         "details": details,
     }
@@ -1673,12 +1737,9 @@ def execute_product_refresh(
     forecast_result = _materialize_forecasts(
         connection, as_of=started, horizon_end=plan.horizon_end
     )
-    market_due = _market_due_rows(connection, started, plan.horizon_end)
-    market_fixture_ids = {
-        fixture_id
-        for fixture_id, competition, _ in market_due
-        if competition in ODDS_API_IO_COMPETITION_ALIASES
-    }
+    market_fixture_ids = [
+        UUID(value) for value in plan.diagnostics.get("market", {}).get("fixture_ids", [])
+    ]
     market_snapshots = executor._markets(
         market_fixture_ids, plan.horizon_start, PRODUCT_HORIZON_DAYS
     )

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -921,7 +922,7 @@ class BootstrapExecutor:
             "provider_calls": 0,
         }
 
-    def _markets(self, fixture_ids: set[UUID], start: date, window_days: int) -> int:
+    def _markets(self, fixture_ids: Sequence[UUID], start: date, window_days: int) -> int:
         if not fixture_ids:
             return 0
         discovery = self.odds_api_io.william_hill_events(
@@ -950,6 +951,7 @@ class BootstrapExecutor:
                WHERE fixture.id = ANY(%s)""",
             (list(fixture_ids),),
         ).fetchall()
+        fixture_order = {fixture_id: index for index, fixture_id in enumerate(fixture_ids)}
         contexts: list[ReconciledMarketContext] = []
         for fixture in fixtures:
             fixture_identity = CanonicalFixtureIdentity(*fixture[:7])
@@ -1013,6 +1015,7 @@ class BootstrapExecutor:
                 )
                 contexts.append(reconcile_provider_event(fixture_identity, mapping, event_identity))
                 break
+        contexts.sort(key=lambda context: fixture_order[context.fixture.fixture_id])
         service = MarketService(self.connection)
         persisted = 0
         for index in range(0, min(len(contexts), MAX_ODDS_BATCHES * 10), 10):

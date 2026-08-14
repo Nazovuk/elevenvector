@@ -13,6 +13,7 @@ from elevenvector_quantitative.bootstrap import (
     _exact_odds_api_io_alias,
 )
 from elevenvector_quantitative.decision import DecisionPolicy
+from elevenvector_quantitative.market import FreshnessState
 from elevenvector_quantitative.product_refresh import (
     FIXTURE_REQUESTS_PER_DATE,
     HIGHLIGHTLY_RESERVE,
@@ -21,6 +22,8 @@ from elevenvector_quantitative.product_refresh import (
     PRODUCT_REFRESH_POLICY_VERSION,
     _artifact_scope,
     _json_safe,
+    _market_decision_value_priority,
+    _market_due_rows,
     _mean_feq_dimension,
     build_product_refresh_plan,
 )
@@ -147,6 +150,51 @@ def test_fresh_market_needs_no_request_but_aging_market_is_selectively_due() -> 
     assert aging.market_requests_max == 2
 
 
+def test_market_due_rows_prioritize_high_feq_without_refetching_fresh_market() -> None:
+    now = datetime(2026, 8, 14, 12, tzinfo=UTC)
+    high, moderate, fresh = uuid4(), uuid4(), uuid4()
+    high_feq = {
+        "home": {"history": {"value": 90.0}, "team_process": {"value": 100.0}},
+        "away": {"history": {"value": 90.0}, "team_process": {"value": 100.0}},
+    }
+    moderate_feq = {
+        "home": {"history": {"value": 50.0}},
+        "away": {"history": {"value": 50.0}},
+    }
+    connection = _PlanConnection(
+        market_rows=[
+            (
+                moderate,
+                "Championship",
+                now + timedelta(hours=4),
+                now - timedelta(hours=3),
+                now,
+                moderate_feq,
+            ),
+            (
+                fresh,
+                "Championship",
+                now + timedelta(days=2),
+                now - timedelta(hours=1),
+                now,
+                high_feq,
+            ),
+            (high, "Ligue 2", now + timedelta(hours=4), now - timedelta(hours=8), now, high_feq),
+        ]
+    )
+    due = _market_due_rows(connection, now, now + timedelta(days=7))  # type: ignore[arg-type]
+    assert [item[0] for item in due] == [high, moderate]
+
+
+def test_market_priority_keeps_missing_high_feq_ahead_of_moderate_and_low() -> None:
+    assert _market_decision_value_priority(
+        feq=90.0, freshness=FreshnessState.UNKNOWN, has_market=False
+    ) < _market_decision_value_priority(feq=60.0, freshness=FreshnessState.STALE, has_market=True)
+    assert _market_decision_value_priority(
+        feq=60.0, freshness=FreshnessState.STALE, has_market=True
+    ) < _market_decision_value_priority(feq=20.0, freshness=FreshnessState.STALE, has_market=True)
+
+
 def test_product_read_model_never_caps_or_requires_forecast_for_fixture_presence() -> None:
     source = (ROOT / "apps" / "web" / "src" / "lib" / "db.ts").read_text(encoding="utf-8")
     coverage = source.split("export async function getProductCoverage", 1)[1].split(
@@ -244,7 +292,7 @@ def test_feq_decomposition_uses_existing_product_dimensions_and_m9_floor() -> No
         M9_MINIMUM_FEQ
         == DecisionPolicy().thresholds[next(iter(DecisionPolicy().thresholds))].minimum_feq
     )
-    assert PRODUCT_REFRESH_POLICY_VERSION == "product-refresh-v1.1.0"
+    assert PRODUCT_REFRESH_POLICY_VERSION == "product-refresh-v1.2.0"
 
 
 def test_stats_enrichment_is_narrow_and_comparison_decision_funnel_remains_existing_path() -> None:
