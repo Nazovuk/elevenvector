@@ -29,7 +29,7 @@ from .acquisition import (
     QuotaState,
     UrllibTransport,
 )
-from .adapters import HighlightlyAdapter, OddsApiIoAdapter
+from .adapters import HighlightlyAdapter, OddsApiIoAdapter, TheOddsApiAdapter
 from .config import load_local_environment
 from .context import ContextEngine
 from .db_safety import DatabaseEnvironment, require_safe_migration
@@ -62,6 +62,7 @@ from .market import (
     WilliamHillEvidenceObservation,
     WilliamHillEvidenceState,
     normalize_odds_api_io_moneyline,
+    normalize_the_odds_api_markets,
     reconcile_provider_event,
 )
 from .persistence import PostgresAcquisitionStore, ProviderMappingWrite, write_provider_mapping
@@ -151,6 +152,21 @@ ODDS_API_IO_TEAM_ALIASES = {
     ("France - Ligue 2", "USL Dunkerque"): "Dunkerque",
     ("France - Ligue 2", "FC Annecy"): "Annecy",
     ("France - Ligue 2", "Rodez Aveyron Football"): "Rodez",
+}
+
+THE_ODDS_API_SPORT_KEYS = {
+    "Championship": "soccer_efl_champ",
+    "2. Bundesliga": "soccer_germany_bundesliga2",
+    "Ligue 2": "soccer_france_ligue_two",
+    "K League 1": "soccer_korea_kleague1",
+    "Eliteserien": "soccer_norway_eliteserien",
+}
+THE_ODDS_API_TEAM_ALIASES = {
+    ("soccer_france_ligue_two", "Stade de Reims"): "Reims",
+    ("soccer_france_ligue_two", "USL Dunkerque"): "Dunkerque",
+    ("soccer_france_ligue_two", "Montpellier"): "Montpellier HSC",
+    ("soccer_france_ligue_two", "Saint Etienne"): "Saint-Étienne",
+    ("soccer_france_ligue_two", "Clermont"): "Clermont Foot",
 }
 
 
@@ -658,6 +674,16 @@ def _exact_odds_api_io_alias(
     return ODDS_API_IO_TEAM_ALIASES.get((provider_league_name, provider_name)) == canonical_name
 
 
+def _exact_the_odds_api_alias(
+    *, canonical_name: str, provider_name: str | None, sport_key: str
+) -> bool:
+    if provider_name == canonical_name:
+        return True
+    if provider_name is None:
+        return False
+    return THE_ODDS_API_TEAM_ALIASES.get((sport_key, provider_name)) == canonical_name
+
+
 class BootstrapExecutor:
     def __init__(self, connection: psycopg.Connection[Any], environment: dict[str, str]) -> None:
         self.connection = connection
@@ -682,6 +708,7 @@ class BootstrapExecutor:
             self.acquisition, environment.get("HIGHLIGHTLY_API_KEY")
         )
         self.odds_api_io = OddsApiIoAdapter(self.acquisition, environment.get("ODDS_API_IO_KEY"))
+        self.the_odds_api = TheOddsApiAdapter(self.acquisition, environment.get("THE_ODDS_API_KEY"))
 
     def _provider_usage_today(self) -> dict[str, int]:
         rows = self.connection.execute(
@@ -1041,6 +1068,118 @@ class BootstrapExecutor:
                 )
                 service.persist_evidence(fixture_evidence)
                 normalized = normalize_odds_api_io_moneyline(result, context)
+                for evidence in normalized.evidence:
+                    service.persist_evidence(evidence)
+                for quote in normalized.quotes:
+                    service.persist_quote(quote)
+                if normalized.quotes:
+                    service.persist_market_snapshot(
+                        MarketSnapshot.create(
+                            fixture=context.fixture,
+                            market=Market.MATCH_RESULT_1X2,
+                            quotes=normalized.quotes,
+                            as_of=result.observed_at,
+                        )
+                    )
+                    persisted += 1
+        return persisted
+
+    def _the_odds_api_markets(self, fixture_ids: Sequence[UUID]) -> int:
+        """Acquire one exact-WH h2h response per requested governed competition."""
+
+        if not fixture_ids:
+            return 0
+        fixtures = self.connection.execute(
+            """SELECT fixture.id, competition.id, fixture.home_team_id, fixture.away_team_id,
+                      home.canonical_name, away.canonical_name, fixture.kickoff_at,
+                      competition.canonical_name
+               FROM fixtures AS fixture
+               JOIN competition_seasons season ON season.id = fixture.competition_season_id
+               JOIN competitions competition ON competition.id = season.competition_id
+               JOIN teams home ON home.id = fixture.home_team_id
+               JOIN teams away ON away.id = fixture.away_team_id
+               WHERE fixture.id = ANY(%s)""",
+            (list(fixture_ids),),
+        ).fetchall()
+        by_competition: dict[str, list[tuple[Any, ...]]] = {}
+        for fixture in fixtures:
+            if fixture[7] in THE_ODDS_API_SPORT_KEYS:
+                by_competition.setdefault(str(fixture[7]), []).append(fixture)
+        service = MarketService(self.connection)
+        persisted = 0
+        for competition in sorted(by_competition):
+            sport_key = THE_ODDS_API_SPORT_KEYS[competition]
+            result = self.the_odds_api.william_hill_odds(
+                sport_key, ("h2h",), mode=AcquisitionMode.FREE_ONLY
+            )
+            if not _success(result):
+                continue
+            events = result.payload if isinstance(result.payload, list) else []
+            for fixture in by_competition[competition]:
+                fixture_identity = CanonicalFixtureIdentity(*fixture[:7])
+                matches: list[dict[str, Any]] = []
+                for event in events:
+                    if not isinstance(event, dict):
+                        continue
+                    home = _name_from_event(event, "home")
+                    away = _name_from_event(event, "away")
+                    if not _exact_the_odds_api_alias(
+                        canonical_name=fixture_identity.home_team_name,
+                        provider_name=home,
+                        sport_key=sport_key,
+                    ) or not _exact_the_odds_api_alias(
+                        canonical_name=fixture_identity.away_team_name,
+                        provider_name=away,
+                        sport_key=sport_key,
+                    ):
+                        continue
+                    try:
+                        event_kickoff = _aware_datetime(event.get("commence_time"))
+                    except ValueError:
+                        continue
+                    if abs(
+                        event_kickoff - fixture_identity.kickoff_at.astimezone(UTC)
+                    ) <= timedelta(minutes=10):
+                        matches.append(event)
+                if len(matches) != 1:
+                    continue
+                event = matches[0]
+                provider_event_id = _provider_id(event)
+                mapping_id = _ensure_mapping(
+                    self.connection,
+                    provider="the_odds_api",
+                    entity_type=ProviderEntityType.FIXTURE,
+                    provider_id=provider_event_id,
+                    canonical_id=fixture_identity.fixture_id,
+                    state=IdentityResolutionState.VERIFIED,
+                    evidence={
+                        "source": BOOTSTRAP_POLICY_VERSION,
+                        "identity": "EXACT_VERSIONED_ALIASES_ORIENTATION_KICKOFF",
+                        "provider_sport_key": sport_key,
+                        "provider_home_team_name": _name_from_event(event, "home"),
+                        "provider_away_team_name": _name_from_event(event, "away"),
+                    },
+                )
+                mapping = VerifiedFixtureMapping(
+                    mapping_id,
+                    SourceProvider.THE_ODDS_API,
+                    provider_event_id,
+                    fixture_identity.fixture_id,
+                )
+                event_identity = ProviderEventIdentity(
+                    SourceProvider.THE_ODDS_API,
+                    provider_event_id,
+                    fixture_identity.competition_id,
+                    fixture_identity.home_team_id,
+                    fixture_identity.away_team_id,
+                    fixture_identity.home_team_name,
+                    fixture_identity.away_team_name,
+                    _aware_datetime(event.get("commence_time")),
+                )
+                context = reconcile_provider_event(fixture_identity, mapping, event_identity)
+                normalized = normalize_the_odds_api_markets(
+                    result, context, (Market.MATCH_RESULT_1X2,)
+                )
                 for evidence in normalized.evidence:
                     service.persist_evidence(evidence)
                 for quote in normalized.quotes:

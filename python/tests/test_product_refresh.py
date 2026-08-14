@@ -10,7 +10,9 @@ from uuid import uuid4
 from elevenvector_quantitative.bootstrap import (
     ODDS_API_IO_TEAM_ALIASES,
     TARGETS,
+    THE_ODDS_API_SPORT_KEYS,
     _exact_odds_api_io_alias,
+    _exact_the_odds_api_alias,
 )
 from elevenvector_quantitative.decision import DecisionPolicy
 from elevenvector_quantitative.market import FreshnessState
@@ -24,6 +26,7 @@ from elevenvector_quantitative.product_refresh import (
     _json_safe,
     _market_decision_value_priority,
     _market_due_rows,
+    _market_provider_route,
     _mean_feq_dimension,
     build_product_refresh_plan,
 )
@@ -279,6 +282,34 @@ def test_new_wh_aliases_reconcile_only_exact_observed_provider_names() -> None:
         provider_name="Bolton Wanderers",
         provider_league_name="Germany - 2. Bundesliga",
     )
+    assert THE_ODDS_API_SPORT_KEYS["Ligue 2"] == "soccer_france_ligue_two"
+    assert _exact_the_odds_api_alias(
+        canonical_name="Saint-Étienne",
+        provider_name="Saint Etienne",
+        sport_key="soccer_france_ligue_two",
+    )
+    assert not _exact_the_odds_api_alias(
+        canonical_name="Saint-Étienne",
+        provider_name="Saint Etienne",
+        sport_key="soccer_efl_champ",
+    )
+
+
+def test_market_provider_route_is_freshness_and_feq_only_never_edge_or_ev() -> None:
+    assert (
+        _market_provider_route(competition="Ligue 2", feq=88.0, freshness=FreshnessState.STALE)
+        == "the_odds_api"
+    )
+    assert (
+        _market_provider_route(competition="Ligue 2", feq=69.9, freshness=FreshnessState.STALE)
+        == "odds_api_io"
+    )
+    assert (
+        _market_provider_route(competition="Ligue 2", feq=88.0, freshness=FreshnessState.FRESH)
+        == "odds_api_io"
+    )
+    parameters = _market_provider_route.__annotations__
+    assert "edge" not in parameters and "expected_value" not in parameters
 
 
 def test_feq_decomposition_uses_existing_product_dimensions_and_m9_floor() -> None:
@@ -292,7 +323,7 @@ def test_feq_decomposition_uses_existing_product_dimensions_and_m9_floor() -> No
         M9_MINIMUM_FEQ
         == DecisionPolicy().thresholds[next(iter(DecisionPolicy().thresholds))].minimum_feq
     )
-    assert PRODUCT_REFRESH_POLICY_VERSION == "product-refresh-v1.2.0"
+    assert PRODUCT_REFRESH_POLICY_VERSION == "product-refresh-v1.3.0"
 
 
 def test_stats_enrichment_is_narrow_and_comparison_decision_funnel_remains_existing_path() -> None:

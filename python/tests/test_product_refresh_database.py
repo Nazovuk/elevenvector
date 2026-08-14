@@ -115,8 +115,10 @@ def test_product_refresh_run_persists_typed_coverage_evidence(
         market_units_max=0,
         highlightly_used_today=0,
         odds_api_io_used_today=0,
+        the_odds_api_used_today=0,
         highlightly_allowance_after=100,
         odds_api_io_allowance_after=500,
+        the_odds_api_allowance_after=500,
         allowed=True,
     )
     run_id = _persist_refresh_run(

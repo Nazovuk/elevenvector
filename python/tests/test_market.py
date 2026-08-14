@@ -291,6 +291,26 @@ def test_the_odds_api_frozen_h2h_btts_and_totals_normalize() -> None:
     assert {quote.line for quote in result.quotes_for(Market.TOTAL_GOALS_2_5)} == {2.5}
 
 
+def test_the_odds_api_h2h_uses_reconciled_provider_orientation_not_canonical_spelling() -> None:
+    ctx = context(SourceProvider.THE_ODDS_API)
+    payload = deepcopy(frozen("the_odds_api_markets.json"))
+    payload[0]["home_team"] = "Provider Harbor"
+    payload[0]["away_team"] = "Provider Valley"
+    h2h = payload[0]["bookmakers"][0]["markets"][0]["outcomes"]
+    h2h[0]["name"] = "Provider Harbor"
+    h2h[2]["name"] = "Provider Valley"
+    result = normalize_the_odds_api_markets(
+        acquisition_result(SourceProvider.THE_ODDS_API, payload),
+        ctx,
+        (Market.MATCH_RESULT_1X2,),
+    )
+    assert {quote.outcome for quote in result.quotes} == {
+        Outcome.HOME,
+        Outcome.DRAW,
+        Outcome.AWAY,
+    }
+
+
 def test_totals_non_2_5_is_not_canonicalized_and_incomplete_blocks_devig() -> None:
     ctx = context(SourceProvider.THE_ODDS_API)
     payload = frozen("the_odds_api_markets.json")

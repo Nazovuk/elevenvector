@@ -11,7 +11,7 @@ import argparse
 import hashlib
 import json
 import math
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any
@@ -994,11 +994,17 @@ def normalize_the_odds_api_markets(
         Market.BTTS: "btts",
         Market.TOTAL_GOALS_2_5: "totals",
     }
+    provider_home = event.get("home_team")
+    provider_away = event.get("away_team")
     name_by_market = {
         Market.MATCH_RESULT_1X2: {
-            context.fixture.home_team_name: Outcome.HOME,
+            provider_home
+            if isinstance(provider_home, str) and provider_home.strip()
+            else context.fixture.home_team_name: Outcome.HOME,
             "Draw": Outcome.DRAW,
-            context.fixture.away_team_name: Outcome.AWAY,
+            provider_away
+            if isinstance(provider_away, str) and provider_away.strip()
+            else context.fixture.away_team_name: Outcome.AWAY,
         },
         Market.BTTS: {"Yes": Outcome.YES, "No": Outcome.NO},
         Market.TOTAL_GOALS_2_5: {"Over": Outcome.OVER, "Under": Outcome.UNDER},
@@ -1099,7 +1105,11 @@ def compare_provider_snapshots(
     )
     if len(complete) == 1:
         return ProviderConsistencyResult(
-            EvidenceQualityState.SINGLE_SOURCE,
+            (
+                EvidenceQualityState.CONFLICTED
+                if complete[0].evidence_quality_state is EvidenceQualityState.CONFLICTED
+                else EvidenceQualityState.SINGLE_SOURCE
+            ),
             selected.id,
             tuple(item.id for item in snapshots),
             None,
@@ -1117,6 +1127,7 @@ def compare_provider_snapshots(
     state = (
         EvidenceQualityState.CONFLICTED
         if maximum > policy.fair_probability_tolerance
+        or any(item.evidence_quality_state is EvidenceQualityState.CONFLICTED for item in complete)
         else EvidenceQualityState.CONSISTENT
     )
     return ProviderConsistencyResult(
@@ -1457,12 +1468,28 @@ class MarketService:
 
     def latest_snapshots_for_fixture(self, fixture_id: UUID) -> tuple[MarketSnapshot, ...]:
         rows = self.connection.execute(
-            """SELECT DISTINCT ON (market) id FROM market_snapshots
+            """SELECT DISTINCT ON (market, source_provider) id FROM market_snapshots
                WHERE fixture_id = %s
-               ORDER BY market, observed_at DESC, created_at DESC, id DESC""",
+               ORDER BY market, source_provider,
+                        COALESCE(provider_updated_at, retrieved_at) DESC,
+                        observed_at DESC, created_at DESC, id DESC""",
             (fixture_id,),
         ).fetchall()
-        return tuple(self.get_market_snapshot(row[0]) for row in rows)
+        by_market: dict[Market, list[MarketSnapshot]] = {}
+        for row in rows:
+            snapshot = self.get_market_snapshot(row[0])
+            by_market.setdefault(snapshot.market, []).append(snapshot)
+        selected: list[MarketSnapshot] = []
+        for market in sorted(by_market, key=lambda item: item.value):
+            candidates = tuple(by_market[market])
+            consistency = compare_provider_snapshots(candidates)
+            if consistency.selected_snapshot_id is None:
+                continue
+            chosen = next(
+                item for item in candidates if item.id == consistency.selected_snapshot_id
+            )
+            selected.append(replace(chosen, evidence_quality_state=consistency.state))
+        return tuple(selected)
 
     def persist_evidence(
         self, observation: WilliamHillEvidenceObservation

@@ -290,7 +290,8 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
     LEFT JOIN market_quote_observations AS away_quote ON away_quote.id = snapshot.away_quote_id
     WHERE snapshot.fixture_id = fixture.id
       AND snapshot.market IN ('MATCH_RESULT_1X2', '1X2', 'ONE_X_TWO')
-    ORDER BY snapshot.observed_at DESC, snapshot.created_at DESC LIMIT 1
+    ORDER BY COALESCE(snapshot.provider_updated_at,snapshot.retrieved_at) DESC,
+             snapshot.observed_at DESC, snapshot.created_at DESC LIMIT 1
   ) AS market ON TRUE
   LEFT JOIN LATERAL (
     SELECT market, outcome, edge_pp, expected_value
@@ -395,7 +396,7 @@ const MARKET_SELECT = `
            'NO', no_q.decimal_odds, 'OVER', over_q.decimal_odds,
            'UNDER', under_q.decimal_odds
          )) AS odds,
-         market.observed_at
+         market.provider_updated_at, market.retrieved_at, market.observed_at
   FROM market_snapshots AS market
   JOIN fixtures AS fixture ON fixture.id = market.fixture_id
   JOIN competition_seasons AS season ON season.id = fixture.competition_season_id
@@ -415,7 +416,9 @@ export async function getLatestMarkets(limit = 100): Promise<DataEnvelope<Market
     `SELECT * FROM (
        SELECT DISTINCT ON (market_view.fixture_id, market_view.market) *
        FROM (${MARKET_SELECT}) AS market_view
-       ORDER BY market_view.fixture_id, market_view.market, market_view.observed_at DESC
+       ORDER BY market_view.fixture_id, market_view.market,
+                COALESCE(market_view.provider_updated_at,market_view.retrieved_at) DESC,
+                market_view.observed_at DESC
      ) AS latest_market
      ORDER BY latest_market.observed_at DESC
      LIMIT $1`,
@@ -1341,7 +1344,9 @@ export async function getFixtureDetail(
         [id, predictionRole],
       ),
       query<MarketRow>(
-        `${MARKET_SELECT} WHERE market.fixture_id = $1::uuid ORDER BY market.observed_at DESC`,
+        `${MARKET_SELECT} WHERE market.fixture_id = $1::uuid
+          ORDER BY COALESCE(market.provider_updated_at,market.retrieved_at) DESC,
+                   market.observed_at DESC`,
         [id],
       ),
       query<IntelligenceRow>(

@@ -47,6 +47,7 @@ from .market import (
     MarketService,
     WilliamHillEvidenceState,
     build_market_intelligence,
+    compare_provider_snapshots,
     expected_outcomes,
 )
 from .registry import (
@@ -844,8 +845,9 @@ class ShadowService:
                 """SELECT * FROM market_snapshots
                    WHERE fixture_id = %s AND bookmaker = 'WILLIAM_HILL'
                      AND market = ANY(%s)
-                   ORDER BY market, observed_at DESC, retrieved_at DESC,
-                            created_at DESC, id DESC""",
+                   ORDER BY market, source_provider,
+                            COALESCE(provider_updated_at,retrieved_at) DESC,
+                            observed_at DESC, retrieved_at DESC, created_at DESC, id DESC""",
                 (fixture_id, [market.value for market in markets]),
             )
             rows = cursor.fetchall()
@@ -875,7 +877,19 @@ class ShadowService:
                     "candidate_snapshot_id": str(candidates[0]["id"]) if candidates else None,
                 }
                 continue
-            candidate = temporal[0]
+            latest_by_provider: dict[str, dict[str, Any]] = {}
+            for row in temporal:
+                latest_by_provider.setdefault(str(row["source_provider"]), row)
+            candidate_rows = list(latest_by_provider.values())
+            candidate_snapshots = tuple(
+                MarketService(self.connection).get_market_snapshot(row["id"])
+                for row in candidate_rows
+            )
+            consistency = compare_provider_snapshots(candidate_snapshots)
+            candidate = next(
+                (row for row in candidate_rows if row["id"] == consistency.selected_snapshot_id),
+                candidate_rows[0],
+            )
             freshness = freshness_policy.classify(
                 as_of=frozen_at,
                 kickoff_at=kickoff_at,
@@ -883,18 +897,18 @@ class ShadowService:
                 retrieved_at=candidate["retrieved_at"],
             )
             reason = None
-            if (
+            if consistency.state is EvidenceQualityState.CONFLICTED:
+                reason = "MARKET_CONFLICTED"
+            elif (
                 candidate["completion_state"] != "COMPLETE"
                 or candidate["evidence_state"] != "WH_CONFIRMED"
                 or candidate["evidence_quality_state"] == "INCOMPLETE"
                 or candidate["overround_state"] != "NORMAL"
             ):
                 reason = "MARKET_SCOPE_INCOMPATIBLE"
-            elif candidate["evidence_quality_state"] == "CONFLICTED":
-                reason = "MARKET_CONFLICTED"
-            elif candidate["evidence_quality_state"] not in {
-                "SINGLE_SOURCE",
-                "CONSISTENT",
+            elif consistency.state not in {
+                EvidenceQualityState.SINGLE_SOURCE,
+                EvidenceQualityState.CONSISTENT,
             }:
                 reason = "MARKET_SCOPE_INCOMPATIBLE"
             elif freshness not in {FreshnessState.FRESH, FreshnessState.AGING}:

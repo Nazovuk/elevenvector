@@ -103,6 +103,13 @@ probability tolerance marks material disagreement `CONFLICTED`; this and the
 stored completeness/freshness/identity states are the M8 market-quality inputs
 for later BAQ policy. M8 does not turn them into actionability.
 
+Current selection compares the latest immutable snapshot per provider using
+provider update time (or retrieval only when source time is absent). The exact
+selected snapshot remains the provenance reference for downstream market
+intelligence. `product-refresh-v1.3.0` may acquire The Odds API for the audited
+high-FEQ Ligue 2 stale-evidence route, but acquisition routing never receives
+model edge or EV.
+
 The routing planner accepts one exact fixture/event and an explicit market set.
 It is cache-first, estimates one request plus The Odds API market-credit usage,
 and contains no all-daily-fixture method. The dry-run CLI prints the preflight;

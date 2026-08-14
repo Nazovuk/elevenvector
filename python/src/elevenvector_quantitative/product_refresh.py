@@ -36,6 +36,7 @@ from .bootstrap import (
     ODDS_API_IO_COMPETITION_ALIASES,
     TARGET_BY_LEAGUE,
     TARGETS,
+    THE_ODDS_API_SPORT_KEYS,
     BootstrapExecutor,
     _exact_odds_api_io_alias,
     _fixture_status,
@@ -69,7 +70,7 @@ from .registry import (
 )
 from .shadow import ShadowService, ShadowStatus, StageSchedulePolicy
 
-PRODUCT_REFRESH_POLICY_VERSION = "product-refresh-v1.2.0"
+PRODUCT_REFRESH_POLICY_VERSION = "product-refresh-v1.3.0"
 PRODUCT_HORIZON_DAYS = 7
 SCHEDULE_REFRESH_TTL = timedelta(hours=6)
 MAX_FIXTURE_PAGES_PER_COMPETITION_DATE = 1
@@ -79,6 +80,8 @@ HIGHLIGHTLY_ALLOWANCE = 100
 HIGHLIGHTLY_RESERVE = 20
 ODDS_API_IO_ALLOWANCE = 500
 ODDS_API_IO_RESERVE = 100
+THE_ODDS_API_ALLOWANCE = 500
+THE_ODDS_API_RESERVE = 250
 TEAM_SPECIFIC_ROUTE = "DIXON_COLES_TEAM_SPECIFIC_STRICT"
 TEAM_SPECIFIC_LABEL = "Dixon–Coles · Team-specific"
 POOLED_LABEL = "Independent Poisson · Pooled baseline"
@@ -109,8 +112,10 @@ class ProductRefreshPlan:
     market_units_max: int
     highlightly_used_today: int
     odds_api_io_used_today: int
+    the_odds_api_used_today: int
     highlightly_allowance_after: int
     odds_api_io_allowance_after: int
+    the_odds_api_allowance_after: int
     allowed: bool
     diagnostics: dict[str, object] = field(default_factory=dict)
 
@@ -157,6 +162,12 @@ class ProductRefreshPlan:
                     "allowance": ODDS_API_IO_ALLOWANCE,
                     "reserve": ODDS_API_IO_RESERVE,
                     "allowance_after_max": self.odds_api_io_allowance_after,
+                },
+                "the_odds_api": {
+                    "used_today": self.the_odds_api_used_today,
+                    "allowance": THE_ODDS_API_ALLOWANCE,
+                    "reserve": THE_ODDS_API_RESERVE,
+                    "allowance_after_max": self.the_odds_api_allowance_after,
                 },
             },
             "automatic_paid_operations": "BLOCKED",
@@ -209,7 +220,7 @@ def _percentage(numerator: int, denominator: int) -> float:
 
 
 def _usage_today(connection: psycopg.Connection[Any]) -> dict[str, int]:
-    result = {"highlightly": 0, "odds_api_io": 0}
+    result = {"highlightly": 0, "odds_api_io": 0, "the_odds_api": 0}
     rows = connection.execute(
         """SELECT provider, COALESCE(sum(actual_units), 0)::int
            FROM usage_ledger
@@ -249,7 +260,8 @@ def _market_due_rows(
              SELECT provider_updated_at, retrieved_at
              FROM market_snapshots
              WHERE fixture_id = fixture.id AND market = 'MATCH_RESULT_1X2'
-             ORDER BY observed_at DESC, created_at DESC, id DESC LIMIT 1
+             ORDER BY COALESCE(provider_updated_at,retrieved_at) DESC,
+                      observed_at DESC, created_at DESC, id DESC LIMIT 1
            ) market ON TRUE
            LEFT JOIN LATERAL (
              SELECT feq_inputs FROM feature_snapshots
@@ -317,6 +329,21 @@ def _market_decision_value_priority(
     else:
         tier = 3
     return tier, -quality
+
+
+def _market_provider_route(
+    *, competition: str, feq: float | None, freshness: FreshnessState
+) -> str:
+    """Choose acquisition by objective evidence value, never model edge or EV."""
+
+    if (
+        competition == "Ligue 2"
+        and feq is not None
+        and feq >= M9_MINIMUM_FEQ
+        and freshness in {FreshnessState.AGING, FreshnessState.STALE}
+    ):
+        return "the_odds_api"
+    return "odds_api_io"
 
 
 def _artifact_scope(
@@ -611,7 +638,7 @@ def _wh_root_cause_plan(
     rows = connection.execute(
         """SELECT fixture.id,fixture.kickoff_at,competition.canonical_name,
                   home.canonical_name,away.canonical_name,
-                  market.id,market.provider_event_id
+                  market.id,market.provider_event_id,feature.feq_inputs
            FROM fixtures fixture
            JOIN competition_seasons season ON season.id=fixture.competition_season_id
            JOIN competitions competition ON competition.id=season.competition_id
@@ -620,8 +647,14 @@ def _wh_root_cause_plan(
            LEFT JOIN LATERAL (
              SELECT id,provider_event_id FROM market_snapshots
              WHERE fixture_id=fixture.id AND market='MATCH_RESULT_1X2'
-             ORDER BY observed_at DESC,created_at DESC,id DESC LIMIT 1
+             ORDER BY COALESCE(provider_updated_at,retrieved_at) DESC,
+                      observed_at DESC,created_at DESC,id DESC LIMIT 1
            ) market ON TRUE
+           LEFT JOIN LATERAL (
+             SELECT feq_inputs FROM feature_snapshots
+             WHERE fixture_id=fixture.id
+             ORDER BY prediction_timestamp DESC,created_at DESC,id DESC LIMIT 1
+           ) feature ON TRUE
            WHERE competition.canonical_name=ANY(%s)
              AND fixture.fixture_status IN ('SCHEDULED','POSTPONED')
              AND fixture.kickoff_at>%s AND fixture.kickoff_at<=%s
@@ -632,7 +665,8 @@ def _wh_root_cause_plan(
     targets = [str(value) for value in selected_due_order]
     details = []
     missing_gain = freshness_gain = 0
-    for fixture_id, kickoff, competition, home, away, market_id, event_id in rows:
+    provider_routes: dict[str, list[str]] = {"odds_api_io": [], "the_odds_api": []}
+    for fixture_id, kickoff, competition, home, away, market_id, event_id, feq_inputs in rows:
         due_state = due.get(fixture_id)
         if market_id is not None and due_state is None:
             reason = "FRESH_NO_REQUEST"
@@ -682,6 +716,15 @@ def _wh_root_cause_plan(
             missing_gain += int(
                 market_id is None and reason == "PROVIDER_EVENT_KNOWN_NO_WH_SNAPSHOT"
             )
+            feq = ShadowService._product_feq(feq_inputs or {})
+            provider_route = _market_provider_route(
+                competition=competition,
+                feq=feq,
+                freshness=FreshnessState(due_state),
+            )
+            provider_routes[provider_route].append(str(fixture_id))
+        else:
+            provider_route = None
         details.append(
             {
                 "fixture_id": str(fixture_id),
@@ -691,18 +734,20 @@ def _wh_root_cause_plan(
                 "reason": reason,
                 "targeted": targeted,
                 "provider_event_id": event_id,
+                "provider_route": provider_route,
             }
         )
     return {
         "missing_reason_distribution": dict(sorted(distribution.items())),
         "fixtures_targeted": len(targets),
         "fixture_ids": targets,
+        "provider_routes": provider_routes,
         "expected_wh_fixture_gain_max": missing_gain,
         "expected_freshness_gain_max": freshness_gain,
         "priority_policy": "HIGH_FEQ_STALE_AGING_THEN_HIGH_FEQ_MISSING_THEN_FEQ_DESC",
         "batch_size": MARKET_DECISION_VALUE_BATCH_SIZE,
         "eligible_supported_due": sum(
-            competition in ODDS_API_IO_COMPETITION_ALIASES for _, competition, _ in due_rows
+            competition in THE_ODDS_API_SPORT_KEYS for _, competition, _ in due_rows
         ),
         "deferred_by_priority": max(
             0,
@@ -723,9 +768,7 @@ def build_product_refresh_plan(
     dates_due = 0 if recent else PRODUCT_HORIZON_DAYS + 1
     fixture_units = dates_due * FIXTURE_REQUESTS_PER_DATE
     market_due = _market_due_rows(connection, now, horizon_end)
-    mappable = sum(
-        competition in ODDS_API_IO_COMPETITION_ALIASES for _, competition, _ in market_due
-    )
+    mappable = sum(competition in THE_ODDS_API_SPORT_KEYS for _, competition, _ in market_due)
     usage = _usage_today(connection)
     forecast_gaps = _forecast_gap_diagnostics(connection, as_of=now, horizon_end=horizon_end)
     history_capacity = max(
@@ -740,14 +783,29 @@ def build_product_refresh_plan(
     )
     history_units = int(history["expected_units"])
     wh_plan = _wh_root_cause_plan(connection, as_of=now, horizon_end=horizon_end)
-    market_targets = int(wh_plan["fixtures_targeted"])
+    provider_routes = dict(wh_plan.get("provider_routes", {}))
+    oio_targets = list(provider_routes.get("odds_api_io", []))
+    toa_targets = list(provider_routes.get("the_odds_api", []))
+    market_targets = len(oio_targets) + len(toa_targets)
     if not market_targets and mappable:
-        market_targets = mappable
-    market_requests = (
-        0 if not market_targets else 1 + min(MAX_ODDS_BATCHES, ceil(market_targets / 10))
-    )
+        oio_targets = [
+            str(fixture_id)
+            for fixture_id, competition, _ in market_due
+            if competition in ODDS_API_IO_COMPETITION_ALIASES
+        ][:MARKET_DECISION_VALUE_BATCH_SIZE]
+        provider_routes["odds_api_io"] = oio_targets
+        wh_plan["provider_routes"] = provider_routes
+        market_targets = len(oio_targets)
+    oio_requests = 0 if not oio_targets else 1 + min(MAX_ODDS_BATCHES, ceil(len(oio_targets) / 10))
+    toa_competitions = {
+        detail["competition"]
+        for detail in wh_plan.get("details", [])
+        if detail.get("fixture_id") in toa_targets
+    }
+    toa_requests = len(toa_competitions)
+    market_requests = oio_requests + toa_requests
     highlightly_after = HIGHLIGHTLY_ALLOWANCE - usage["highlightly"] - fixture_units - history_units
-    odds_after = ODDS_API_IO_ALLOWANCE - usage["odds_api_io"] - market_requests
+    toa_after = THE_ODDS_API_ALLOWANCE - usage["the_odds_api"] - toa_requests
     return ProductRefreshPlan(
         now,
         now.date(),
@@ -763,9 +821,13 @@ def build_product_refresh_plan(
         market_requests,
         usage["highlightly"],
         usage["odds_api_io"],
+        usage["the_odds_api"],
         highlightly_after,
-        odds_after,
-        highlightly_after >= HIGHLIGHTLY_RESERVE and odds_after >= ODDS_API_IO_RESERVE,
+        ODDS_API_IO_ALLOWANCE - usage["odds_api_io"] - oio_requests,
+        toa_after,
+        highlightly_after >= HIGHLIGHTLY_RESERVE
+        and ODDS_API_IO_ALLOWANCE - usage["odds_api_io"] - oio_requests >= ODDS_API_IO_RESERVE
+        and toa_after >= THE_ODDS_API_RESERVE,
         {
             "forecast_gaps": forecast_gaps,
             "history": history,
@@ -1320,7 +1382,8 @@ def _coverage_metrics(
                LEFT JOIN LATERAL (
                  SELECT * FROM market_snapshots WHERE fixture_id = fixture.id
                    AND market = 'MATCH_RESULT_1X2'
-                 ORDER BY observed_at DESC, created_at DESC LIMIT 1
+                 ORDER BY COALESCE(provider_updated_at,retrieved_at) DESC,
+                          observed_at DESC, created_at DESC LIMIT 1
                ) market ON TRUE
                LEFT JOIN LATERAL (
                  SELECT id FROM feature_snapshots WHERE fixture_id = fixture.id
@@ -1649,10 +1712,14 @@ def _persist_refresh_run(
         if item["provider"] == "highlightly" and item["operation"] == "statistics"
     )
     market_requests = sum(
-        int(item["records"]) for item in operations if item["provider"] == "odds_api_io"
+        int(item["records"])
+        for item in operations
+        if item["provider"] in {"odds_api_io", "the_odds_api"}
     )
     market_units = sum(
-        int(item["units"]) for item in operations if item["provider"] == "odds_api_io"
+        int(item["units"])
+        for item in operations
+        if item["provider"] in {"odds_api_io", "the_odds_api"}
     )
     content = {
         "trigger_source": trigger_source,
@@ -1729,20 +1796,23 @@ def execute_product_refresh(
         raise RuntimeError("product refresh preflight did not protect free-tier reserves")
     if not environment.get("HIGHLIGHTLY_API_KEY", "").strip():
         raise RuntimeError("HIGHLIGHTLY_API_KEY is not configured")
-    if plan.market_fixtures_mappable and not environment.get("ODDS_API_IO_KEY", "").strip():
+    market_plan = dict(plan.diagnostics.get("market", {}))
+    provider_routes = dict(market_plan.get("provider_routes", {}))
+    odds_api_io_ids = [UUID(value) for value in provider_routes.get("odds_api_io", [])]
+    the_odds_api_ids = [UUID(value) for value in provider_routes.get("the_odds_api", [])]
+    if odds_api_io_ids and not environment.get("ODDS_API_IO_KEY", "").strip():
         raise RuntimeError("ODDS_API_IO_KEY is not configured")
+    if the_odds_api_ids and not environment.get("THE_ODDS_API_KEY", "").strip():
+        raise RuntimeError("THE_ODDS_API_KEY is not configured")
     executor = BootstrapExecutor(connection, environment)
     items, fixture_result, warnings = _refresh_fixture_horizon(connection, executor, plan)
     history_result = _refresh_team_process_evidence(connection, executor, plan)
     forecast_result = _materialize_forecasts(
         connection, as_of=started, horizon_end=plan.horizon_end
     )
-    market_fixture_ids = [
-        UUID(value) for value in plan.diagnostics.get("market", {}).get("fixture_ids", [])
-    ]
     market_snapshots = executor._markets(
-        market_fixture_ids, plan.horizon_start, PRODUCT_HORIZON_DAYS
-    )
+        odds_api_io_ids, plan.horizon_start, PRODUCT_HORIZON_DAYS
+    ) + executor._the_odds_api_markets(the_odds_api_ids)
     prospective = _capture_due_prospective(connection, as_of=started, trigger_source=trigger_source)
     product_evidence = ShadowService(connection).materialize_product_evidence(
         as_of=started, horizon_days=PRODUCT_HORIZON_DAYS
@@ -1753,6 +1823,7 @@ def execute_product_refresh(
         horizon_end=plan.horizon_end,
         items=items,
     )
+    coverage["market_provider_routing"] = market_plan
     provider_usage = _usage_delta(connection, started)
     unresolved = coverage["fixture_coverage"]["unresolved"]  # type: ignore[index]
     status = "PARTIAL" if warnings or unresolved else "COMPLETED"
