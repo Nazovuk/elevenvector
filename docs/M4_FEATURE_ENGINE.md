@@ -47,7 +47,9 @@ explicitly `NOT_APPLICABLE` in M4. M10/M11/M8 own them.
 ## Configuration and verification
 
 `FeatureConfiguration` centralises all M4 defaults under
-`feature-config-v1.0.0`; M6 will search/tune candidates. The V1 dictionary is
+`feature-config-v1.1.0`; M6 will search/tune candidates. Version 1.1 adds only
+exact, reconciled pass-completion and successful-tackle consumption from
+canonical team statistics; it does not change FEQ weights or thresholds. The V1 dictionary is
 enforced by `validate_feature_allowlist`, which rejects market, H2H and any
 undeclared production key.
 

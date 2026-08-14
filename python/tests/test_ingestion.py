@@ -65,6 +65,32 @@ def test_statistics_normalization_preserves_missingness_and_methodology_boundary
     assert parse_numeric("N/A") is None
 
 
+def test_actual_highlightly_pass_and_tackle_names_use_exact_safe_semantics() -> None:
+    payload = [
+        {
+            "team": {"id": "home"},
+            "statistics": [
+                {"displayName": "Total passes", "value": 400},
+                {"displayName": "Successful passes", "value": 320},
+                {"displayName": "Failed passes", "value": 80},
+                {"displayName": "Tackles", "value": 18},
+                {"displayName": "Successful Tackles", "value": 11},
+                {"displayName": "Dangerous attacks", "value": 42},
+                {"displayName": "Total pass", "value": 400},
+            ],
+        }
+    ]
+    by_name = {item.provider_stat_name: item for item in normalize_highlightly_statistics(payload)}
+
+    assert by_name["Total passes"].canonical_stat_key == "passes_total"
+    assert by_name["Successful passes"].canonical_stat_key == "passes_successful"
+    assert by_name["Failed passes"].canonical_stat_key == "passes_failed"
+    assert by_name["Tackles"].canonical_stat_key == "tackles_total"
+    assert by_name["Successful Tackles"].canonical_stat_key == "tackles_successful"
+    assert by_name["Dangerous attacks"].canonical_stat_key is None
+    assert by_name["Total pass"].canonical_stat_key is None
+
+
 def test_lineup_and_player_box_normalizers_flatten_tactical_rows() -> None:
     payload = historical_fixture()
     lineups = normalize_highlightly_lineups(payload["lineups"])

@@ -10,6 +10,7 @@ import pytest
 from psycopg import errors
 
 from elevenvector_quantitative.features import (
+    CutoffSafeEvidenceStore,
     FeatureEngine,
     FeatureState,
     PredictionStage,
@@ -222,6 +223,113 @@ def test_m3_historical_ingestion_is_idempotent_and_corrections_keep_lineage(
     ).fetchone()
     assert connection.execute("SELECT count(*) FROM fixture_results").fetchone()[0] == 2
     assert current == (2, 2)
+
+
+def test_cached_statistics_renormalization_is_append_only_idempotent_and_latest(
+    connection: DatabaseConnection,
+) -> None:
+    _season_id, home_team_id, away_team_id, fixture_id = seed_fixture(connection)
+    provider_fixture_id = f"fixture-{uuid4()}"
+    home_provider_id = f"home-{uuid4()}"
+    away_provider_id = f"away-{uuid4()}"
+    for entity_type, provider_id, canonical_id in (
+        (ProviderEntityType.FIXTURE, provider_fixture_id, fixture_id),
+        (ProviderEntityType.TEAM, home_provider_id, home_team_id),
+        (ProviderEntityType.TEAM, away_provider_id, away_team_id),
+    ):
+        write_provider_mapping(
+            connection,
+            ProviderMappingWrite(
+                provider="highlightly",
+                entity_type=entity_type,
+                provider_entity_id=provider_id,
+                state=IdentityResolutionState.VERIFIED,
+                mapping_version="provider-mapping-v1.0.0",
+                canonical_entity_id=canonical_id,
+                confidence=1.0,
+            ),
+        )
+    connection.execute("UPDATE fixtures SET fixture_status='COMPLETED' WHERE id=%s", (fixture_id,))
+    for team_id, provider_team_id in (
+        (home_team_id, home_provider_id),
+        (away_team_id, away_provider_id),
+    ):
+        for label in ("Tackles", "Successful Tackles"):
+            connection.execute(
+                """INSERT INTO team_match_statistics (
+                       fixture_id,team_id,canonical_stat_key,provider_stat_name,numeric_value,
+                       provider,provider_fixture_id,observed_at,methodology_version,content_hash
+                   ) VALUES (%s,%s,'tackles',%s,12,'highlightly',%s,
+                             '2026-08-12T00:00:00Z','highlightly-normalizer-v1.0.0',%s)""",
+                (
+                    fixture_id,
+                    team_id,
+                    label,
+                    provider_fixture_id,
+                    f"old-{provider_team_id}-{label}",
+                ),
+            )
+    connection.commit()
+    payload = [
+        {
+            "team": {"id": provider_team_id},
+            "statistics": [
+                {"displayName": "Total passes", "value": 400},
+                {"displayName": "Successful passes", "value": 320},
+                {"displayName": "Failed passes", "value": 80},
+                {"displayName": "Tackles", "value": 18},
+                {"displayName": "Successful Tackles", "value": 11},
+            ],
+        }
+        for provider_team_id in (home_provider_id, away_provider_id)
+    ]
+    service = HistoricalIngestionService(connection)
+
+    assert (
+        service.ingest_completed_statistics(
+            fixture_id=fixture_id,
+            provider="highlightly",
+            provider_fixture_id=provider_fixture_id,
+            statistics_payload=payload,
+            observed_at=datetime(2026, 8, 14, tzinfo=UTC),
+        )
+        == 10
+    )
+    assert (
+        service.ingest_completed_statistics(
+            fixture_id=fixture_id,
+            provider="highlightly",
+            provider_fixture_id=provider_fixture_id,
+            statistics_payload=payload,
+            observed_at=datetime(2026, 8, 14, tzinfo=UTC),
+        )
+        == 0
+    )
+    connection.commit()
+
+    assert (
+        connection.execute(
+            "SELECT count(*) FROM team_match_statistics WHERE fixture_id=%s", (fixture_id,)
+        ).fetchone()[0]
+        == 14
+    )
+    resolved = CutoffSafeEvidenceStore(connection).statistic_values(
+        (fixture_id,), datetime(2026, 8, 15, tzinfo=UTC)
+    )
+    assert resolved[(fixture_id, home_team_id, "passes_total")][0] == 400
+    assert resolved[(fixture_id, home_team_id, "passes_successful")][0] == 320
+    assert resolved[(fixture_id, home_team_id, "passes_failed")][0] == 80
+    assert resolved[(fixture_id, home_team_id, "tackles_total")][0] == 18
+    assert resolved[(fixture_id, home_team_id, "tackles_successful")][0] == 11
+    assert (fixture_id, home_team_id, "tackles") not in resolved
+    assert (
+        connection.execute(
+            """SELECT count(*) FROM historical_evidence_availability
+           WHERE fixture_id=%s AND availability_basis='INGESTED_CORRECTION_FALLBACK'""",
+            (fixture_id,),
+        ).fetchone()[0]
+        == 4
+    )
 
 
 def test_m3_local_history_and_schedule_include_official_cross_competition_only(

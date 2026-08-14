@@ -587,6 +587,12 @@ class ShadowService:
                  JOIN model_artifacts AS artifact ON artifact.id = value.model_artifact_id
                  WHERE value.fixture_id = upcoming.id
                    AND value.registry_role = 'CHALLENGER'
+                   AND value.prediction_timestamp >= COALESCE(
+                       (SELECT max(feature.prediction_timestamp)
+                        FROM feature_snapshots feature
+                        WHERE feature.fixture_id = upcoming.id),
+                       value.prediction_timestamp
+                   )
                    AND (%s::uuid IS NULL OR value.model_artifact_id = %s::uuid)
                  ORDER BY CASE WHEN artifact.fitting_configuration->>'route_kind' =
                                     'DIXON_COLES_TEAM_SPECIFIC_STRICT' THEN 1 ELSE 0 END DESC,

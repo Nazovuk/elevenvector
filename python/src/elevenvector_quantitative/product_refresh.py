@@ -342,6 +342,12 @@ def _forecast_gap_diagnostics(
            LEFT JOIN LATERAL (
              SELECT id FROM prediction_snapshots WHERE fixture_id=fixture.id
                AND registry_role='CHALLENGER'
+               AND prediction_timestamp >= COALESCE(
+                   (SELECT max(latest_feature.prediction_timestamp)
+                    FROM feature_snapshots latest_feature
+                    WHERE latest_feature.fixture_id=fixture.id),
+                   prediction_timestamp
+               )
              ORDER BY prediction_timestamp DESC,created_at DESC,id DESC LIMIT 1
            ) prediction ON TRUE
            WHERE competition.canonical_name=ANY(%s)

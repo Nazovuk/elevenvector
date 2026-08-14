@@ -265,6 +265,7 @@ def test_stats_enrichment_is_narrow_and_comparison_decision_funnel_remains_exist
     assert "materialize_product_evidence" in refresh
     assert '"decision_package_funnel"' in refresh
     assert '"F_currently_achievable_full_package"' in refresh
+    assert "max(latest_feature.prediction_timestamp)" in refresh
 
 
 def test_browser_read_models_contain_no_provider_adapter_or_live_transport() -> None:

@@ -1,11 +1,15 @@
 from __future__ import annotations
 
 import math
+from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 
 from elevenvector_quantitative.features import (
     FEATURE_ALLOWLIST,
+    FeatureConfiguration,
+    FeatureEngine,
     FeatureObservation,
     FeatureState,
     effective_sample_size,
@@ -42,3 +46,26 @@ def test_feature_allowlist_rejects_market_and_undeclared_features() -> None:
         validate_feature_allowlist(
             {"home": {"h2h.win_rate": FeatureObservation(1.0, FeatureState.DERIVED, "rate", "h2h")}}
         )
+
+
+def test_process_features_consume_reconciled_pass_and_successful_tackle_evidence() -> None:
+    engine = FeatureEngine(
+        None,
+        FeatureConfiguration(minimum_effective_sample_size=1.0),  # type: ignore[arg-type]
+    )
+    cutoff = datetime(2026, 8, 14, tzinfo=UTC)
+    records = [
+        {
+            "fixture": SimpleNamespace(kickoff_at=datetime(2026, 8, day, tzinfo=UTC)),
+            "pass_completion": (0.8, "highlightly-normalizer-v1.1.0"),
+            "tackles_successful": (10.0 + day, "highlightly-normalizer-v1.1.0"),
+        }
+        for day in (1, 4, 7)
+    ]
+
+    features = engine._process_features(records, cutoff)
+
+    assert features["process.pass_completion"].value == pytest.approx(0.8)
+    assert features["process.pass_completion"].unit == "proportion"
+    assert features["process.tackles_successful"].value is not None
+    assert features["process.tackles_successful"].sample_count == 3

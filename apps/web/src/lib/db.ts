@@ -229,6 +229,12 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
     FROM prediction_snapshots AS prediction
     JOIN model_artifacts AS artifact ON artifact.id = prediction.model_artifact_id
     WHERE prediction.fixture_id = fixture.id AND prediction.registry_role = '${role}'
+      AND prediction.prediction_timestamp >= COALESCE(
+        (SELECT max(latest_feature.prediction_timestamp)
+         FROM feature_snapshots AS latest_feature
+         WHERE latest_feature.fixture_id = fixture.id),
+        prediction.prediction_timestamp
+      )
     ORDER BY CASE WHEN artifact.fitting_configuration->>'route_kind' =
                        'DIXON_COLES_TEAM_SPECIFIC_STRICT' THEN 1 ELSE 0 END DESC,
              prediction.prediction_timestamp DESC,
@@ -881,6 +887,12 @@ export async function getProductCoverage(): Promise<DataEnvelope<ProductCoverage
          SELECT prediction.id FROM prediction_snapshots prediction
          JOIN model_artifacts artifact ON artifact.id = prediction.model_artifact_id
          WHERE prediction.fixture_id = fixture.id AND prediction.registry_role = 'CHALLENGER'
+           AND prediction.prediction_timestamp >= COALESCE(
+             (SELECT max(latest_feature.prediction_timestamp)
+              FROM feature_snapshots AS latest_feature
+              WHERE latest_feature.fixture_id = fixture.id),
+             prediction.prediction_timestamp
+           )
          ORDER BY CASE WHEN artifact.fitting_configuration->>'route_kind' =
                             'DIXON_COLES_TEAM_SPECIFIC_STRICT' THEN 1 ELSE 0 END DESC,
                   prediction.prediction_timestamp DESC, prediction.created_at DESC LIMIT 1
@@ -1307,6 +1319,12 @@ export async function getFixtureDetail(
          LEFT JOIN prediction_xi_adjustments AS xi ON xi.prediction_snapshot_id = prediction.id
          LEFT JOIN prediction_context_adjustments AS context ON context.prediction_snapshot_id = prediction.id
          WHERE prediction.fixture_id = $1::uuid AND prediction.registry_role = $2
+           AND prediction.prediction_timestamp >= COALESCE(
+             (SELECT max(latest_feature.prediction_timestamp)
+              FROM feature_snapshots AS latest_feature
+              WHERE latest_feature.fixture_id = $1::uuid),
+             prediction.prediction_timestamp
+           )
          ORDER BY CASE WHEN artifact.fitting_configuration->>'route_kind' =
                             'DIXON_COLES_TEAM_SPECIFIC_STRICT' THEN 1 ELSE 0 END DESC,
                   prediction.prediction_timestamp DESC,

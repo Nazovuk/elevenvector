@@ -23,7 +23,7 @@ from psycopg.rows import dict_row
 
 FEATURE_SCHEMA_VERSION = "features-v1.1.0"
 DATA_CONTRACT_VERSION = "data-v1.1.0-historical-availability"
-FEATURE_CONFIGURATION_VERSION = "feature-config-v1.0.0"
+FEATURE_CONFIGURATION_VERSION = "feature-config-v1.1.0"
 HISTORICAL_AVAILABILITY_POLICY_VERSION = "historical-availability-v1.0.0"
 
 
@@ -363,19 +363,30 @@ class CutoffSafeEvidenceStore:
         with self.connection.cursor(row_factory=dict_row) as cursor:
             cursor.execute(
                 """
-                SELECT statistic.fixture_id, statistic.team_id, statistic.canonical_stat_key,
-                       statistic.numeric_value, statistic.methodology_version,
-                       statistic.observed_at, statistic.id
-                FROM team_match_statistics AS statistic
-                LEFT JOIN historical_evidence_availability AS availability
-                  ON availability.source_domain = 'TEAM_STATS'
-                 AND availability.source_record_id = statistic.id
-                WHERE statistic.fixture_id = ANY(%s)
-                  AND COALESCE(availability.model_available_at, statistic.observed_at) <= %s
-                  AND canonical_stat_key IS NOT NULL AND numeric_value IS NOT NULL
-                ORDER BY statistic.fixture_id, statistic.team_id, statistic.canonical_stat_key,
-                         COALESCE(availability.model_available_at, statistic.observed_at) DESC,
-                         statistic.id DESC
+                WITH eligible AS (
+                    SELECT statistic.*,
+                           COALESCE(availability.model_available_at, statistic.observed_at)
+                               AS model_available_at
+                    FROM team_match_statistics AS statistic
+                    LEFT JOIN historical_evidence_availability AS availability
+                      ON availability.source_domain = 'TEAM_STATS'
+                     AND availability.source_record_id = statistic.id
+                    WHERE statistic.fixture_id = ANY(%s)
+                      AND COALESCE(availability.model_available_at, statistic.observed_at) <= %s
+                      AND canonical_stat_key IS NOT NULL AND numeric_value IS NOT NULL
+                ), latest_provider_name AS (
+                    SELECT DISTINCT ON (
+                               fixture_id, team_id, provider, provider_stat_name
+                           ) *
+                    FROM eligible
+                    ORDER BY fixture_id, team_id, provider, provider_stat_name,
+                             created_at DESC, model_available_at DESC, id DESC
+                )
+                SELECT fixture_id, team_id, canonical_stat_key, numeric_value,
+                       methodology_version, observed_at, id
+                FROM latest_provider_name
+                ORDER BY fixture_id, team_id, canonical_stat_key,
+                         model_available_at DESC, id DESC
                 """,
                 (list(fixture_ids), cutoff),
             )
@@ -773,7 +784,11 @@ class FeatureEngine:
             "possession",
             "key_passes",
             "passes_into_final_third",
-            "tackles",
+            "passes_total",
+            "passes_successful",
+            "passes_failed",
+            "tackles_successful",
+            "tackles_total",
             "interceptions",
         ):
             value = stats.get((match.fixture_id, team_id, key))
@@ -791,6 +806,12 @@ class FeatureEngine:
                 sum(row[key][0] for key in against_parts),
                 row[against_parts[0]][1],
             )
+        pass_parts = ("passes_total", "passes_successful", "passes_failed")
+        if all(key in row for key in pass_parts):
+            total, successful, failed = (row[key][0] for key in pass_parts)
+            methods = {row[key][1] for key in pass_parts}
+            if total > 0 and total == successful + failed and len(methods) == 1:
+                row["pass_completion"] = (successful / total, methods.pop())
         xg = row.get("expected_goals")
         if xg is not None and expected_xg is not None:
             row["xg_residual_for"] = xg[0] - expected_xg
@@ -1032,7 +1053,7 @@ class FeatureEngine:
             "process.key_passes_against": ("key_passes_against", "per_match"),
             "process.final_third_entries_for": ("passes_into_final_third", "per_match"),
             "process.final_third_entries_against": ("passes_into_final_third_against", "per_match"),
-            "process.tackles_successful": ("tackles", "per_match"),
+            "process.tackles_successful": ("tackles_successful", "per_match"),
             "process.interceptions": ("interceptions", "per_match"),
         }
         output: dict[str, FeatureObservation] = {}
@@ -1052,8 +1073,17 @@ class FeatureEngine:
                 aggregated.effective_sample_size,
                 aggregated.methodology_version,
             )
+        pass_completion = self._aggregate(
+            records, "pass_completion", cutoff, self.configuration.process_half_life_days
+        )
         output["process.pass_completion"] = FeatureObservation(
-            None, FeatureState.MISSING_PROVIDER_GAP, "proportion", "team_process"
+            pass_completion.value,
+            pass_completion.state,
+            "proportion",
+            "team_process",
+            pass_completion.sample_count,
+            pass_completion.effective_sample_size,
+            pass_completion.methodology_version,
         )
         return output
 

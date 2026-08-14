@@ -18,7 +18,7 @@ from uuid import UUID
 
 import psycopg
 
-HIGHLIGHTLY_NORMALIZER_VERSION = "highlightly-normalizer-v1.0.0"
+HIGHLIGHTLY_NORMALIZER_VERSION = "highlightly-normalizer-v1.1.0"
 PLAYER_MAPPING_VERSION = "provider-player-mapping-v1.0.0"
 HISTORICAL_AVAILABILITY_POLICY_VERSION = "historical-availability-v1.0.0"
 HISTORICAL_SETTLEMENT_DELAY = timedelta(hours=8)
@@ -87,8 +87,11 @@ _STAT_KEYS = {
     "bigchancescreated": "big_chances_created",
     "keypasses": "key_passes",
     "passesintofinalthird": "passes_into_final_third",
-    "successfultackles": "tackles",
-    "tackles": "tackles",
+    "totalpasses": "passes_total",
+    "successfulpasses": "passes_successful",
+    "failedpasses": "passes_failed",
+    "successfultackles": "tackles_successful",
+    "tackles": "tackles_total",
     "interceptions": "interceptions",
     "goalkeepersaves": "goalkeeper_saves",
 }
@@ -860,6 +863,12 @@ class HistoricalIngestionService:
             team_id = teams.get(stat.provider_team_id)
             if team_id is None:
                 continue
+            predecessor = self.connection.execute(
+                """SELECT 1 FROM team_match_statistics
+                   WHERE fixture_id=%s AND team_id=%s AND provider=%s
+                     AND provider_stat_name=%s LIMIT 1""",
+                (fixture_id, team_id, provider, stat.provider_stat_name),
+            ).fetchone()
             content_hash = _hash(
                 {
                     "key": stat.canonical_stat_key,
@@ -898,7 +907,7 @@ class HistoricalIngestionService:
                     fixture_id=fixture_id,
                     ingested_at=observed_at,
                     source_observed_at=None,
-                    correction=False,
+                    correction=predecessor is not None,
                 )
 
     def _resolve_player(self, provider: str, provider_player_id: str, name: str) -> UUID | None:
