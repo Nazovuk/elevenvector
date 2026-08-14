@@ -1547,6 +1547,9 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
       registry_version: string | null; countries: string; active_competitions: string;
       europe_t1: string; europe_t2: string; south_america_t1: string;
       special_targets: string; review_required: string; provider_unavailable: string;
+      pending_associations: string; catalogue_pages_complete: string;
+      catalogue_pages_pending: string; population_status: string;
+      expected_fixtures: string | null; provider_known_fixtures: string;
       canonical_fixtures: string; persisted_fixtures: string; visible_fixtures: string;
       forecasts: string; team_specific: string; pooled: string;
       unavailable_forecasts: string; market_priced: string;
@@ -1579,6 +1582,17 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
                               'DIXON_COLES_TEAM_SPECIFIC_STRICT' THEN 1 ELSE 0 END DESC,
                     value.prediction_timestamp DESC,value.created_at DESC,value.id DESC LIMIT 1
          ) prediction ON TRUE
+       ), catalogue AS (
+         SELECT count(*) FILTER (WHERE state='COMPLETE')::int AS complete_pages,
+                COALESCE(max(ceil(total_count::numeric/100)),0)::int AS required_pages
+         FROM provider_catalogue_pages WHERE provider='highlightly' AND season=2026
+       ), population AS (
+         SELECT count(*) FILTER (WHERE state='COMPLETE')::int AS complete_dates,
+                bool_or(state='BLOCKED_DEVELOPMENT_QUOTA') AS quota_blocked
+         FROM fixture_discovery_checkpoints,latest
+         WHERE registry_version=latest.registry_version
+           AND discovery_date BETWEEN (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/London')::date
+                                  AND (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/London')::date+7
        ) SELECT
          (SELECT registry_version FROM latest) AS registry_version,
          (SELECT count(*)::text FROM canonical_country_registry country,latest
@@ -1595,6 +1609,25 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
          (SELECT count(*)::text FROM canonical_country_registry country,latest
           WHERE country.registry_version=latest.registry_version
             AND country.tier_one_status='PROVIDER_UNAVAILABLE') AS provider_unavailable,
+         (SELECT count(*)::text FROM canonical_country_registry country,latest
+          WHERE country.registry_version=latest.registry_version
+            AND country.tier_one_status='CATALOGUE_EVIDENCE_PENDING') AS pending_associations,
+         (SELECT complete_pages::text FROM catalogue) AS catalogue_pages_complete,
+         (SELECT greatest(required_pages-complete_pages,0)::text FROM catalogue)
+           AS catalogue_pages_pending,
+         CASE
+           WHEN EXISTS (SELECT 1 FROM provider_catalogue_checkpoints
+                        WHERE state='DEFERRED_BY_DEVELOPMENT_QUOTA')
+             OR COALESCE((SELECT quota_blocked FROM population),FALSE)
+             THEN 'BLOCKED_DEVELOPMENT_QUOTA'
+           WHEN (SELECT required_pages=complete_pages AND required_pages>0 FROM catalogue)
+             AND (SELECT complete_dates=8 FROM population) THEN 'COMPLETE'
+           ELSE 'PARTIAL_RESUMABLE'
+         END AS population_status,
+         CASE WHEN (SELECT required_pages=complete_pages AND required_pages>0 FROM catalogue)
+                    AND (SELECT complete_dates=8 FROM population)
+              THEN (SELECT count(*)::text FROM horizon) ELSE NULL END AS expected_fixtures,
+         (SELECT count(*)::text FROM horizon) AS provider_known_fixtures,
          (SELECT count(*)::text FROM horizon) AS canonical_fixtures,
          (SELECT count(*)::text FROM horizon) AS persisted_fixtures,
          (SELECT count(*)::text FROM horizon) AS visible_fixtures,
@@ -1891,6 +1924,14 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
       specialTargetsActive: Number(universe.data[0]?.special_targets ?? 0),
       reviewRequired: Number(universe.data[0]?.review_required ?? 0),
       providerUnavailableCountries: Number(universe.data[0]?.provider_unavailable ?? 0),
+      pendingAssociations: Number(universe.data[0]?.pending_associations ?? 0),
+      cataloguePagesComplete: Number(universe.data[0]?.catalogue_pages_complete ?? 0),
+      cataloguePagesPending: Number(universe.data[0]?.catalogue_pages_pending ?? 0),
+      populationStatus: universe.data[0]?.population_status ?? "PARTIAL_RESUMABLE",
+      expectedFixtures: universe.data[0]?.expected_fixtures === null
+        || universe.data[0]?.expected_fixtures === undefined
+        ? null : Number(universe.data[0].expected_fixtures),
+      providerKnownFixtures: Number(universe.data[0]?.provider_known_fixtures ?? 0),
       canonicalFixtures: Number(universe.data[0]?.canonical_fixtures ?? 0),
       persistedFixtures: Number(universe.data[0]?.persisted_fixtures ?? 0),
       visibleFixtures: Number(universe.data[0]?.visible_fixtures ?? 0),

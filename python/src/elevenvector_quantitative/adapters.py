@@ -143,7 +143,10 @@ class HighlightlyAdapter:
         league_id: str | None = None,
         home_team_id: str | None = None,
         away_team_id: str | None = None,
+        country_code: str | None = None,
+        country_name: str | None = None,
         season: int | None = None,
+        timezone: str | None = None,
         mode: AcquisitionMode = AcquisitionMode.OFFLINE,
     ) -> AcquisitionResult:
         if limit < 1 or offset < 0:
@@ -157,8 +160,14 @@ class HighlightlyAdapter:
             query["homeTeamId"] = home_team_id
         if away_team_id:
             query["awayTeamId"] = away_team_id
+        if country_code:
+            query["countryCode"] = _non_empty(country_code, "country_code")
+        if country_name:
+            query["countryName"] = _non_empty(country_name, "country_name")
         if season is not None:
             query["season"] = season
+        if timezone:
+            query["timezone"] = _non_empty(timezone, "timezone")
         return self._execute("matches", "/matches", query, mode)
 
     def match_detail(

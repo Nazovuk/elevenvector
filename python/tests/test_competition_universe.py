@@ -43,7 +43,7 @@ def test_registry_includes_audited_south_america_and_special_targets_only() -> N
     report = registry_report()
     assert report["south_america_t1"] == 2
     assert report["special"] == {
-        "MLS": "PROVIDER_UNAVAILABLE",
+        "MLS": "CATALOGUE_EVIDENCE_PENDING",
         "J1 League": "ACTIVE",
         "K League 1": "ACTIVE",
         "Chinese Super League": "ACTIVE",
@@ -73,7 +73,7 @@ def test_fail_closed_classification_excludes_non_product_competitions() -> None:
 
 def test_registry_is_unique_current_and_country_scope_is_not_quota_shrunk() -> None:
     validate_registry()
-    assert REGISTRY_VERSION == "canonical-football-universe-v1.0.0"
+    assert REGISTRY_VERSION == "canonical-football-universe-v1.1.0"
     assert len(COUNTRIES) == 69
     assert len(ACTIVE_COMPETITIONS) == 38
     assert len({item.canonical_competition_id for item in COMPETITIONS}) == len(COMPETITIONS)
@@ -102,18 +102,24 @@ def test_product_reads_keep_fixtures_visible_without_forecast_or_market() -> Non
     )
 
 
-def test_refresh_uses_london_seven_day_dates_and_global_pagination() -> None:
+def test_refresh_uses_checkpointed_london_dates_and_global_pagination() -> None:
     refresh = (
         ROOT / "python" / "src" / "elevenvector_quantitative" / "product_refresh.py"
     ).read_text()
     discovery = refresh.split("def _refresh_fixture_horizon", 1)[1].split("def _code_commit", 1)[0]
     assert 'ZoneInfo("Europe/London")' in refresh
-    assert "PRODUCT_HORIZON_DAYS + 1" in refresh
+    assert "fixture_population" in refresh
     assert "date=day.isoformat()" in discovery
     assert "offset=offset" in discovery
     assert "league_id=" not in discovery
     assert "TARGET_BY_LEAGUE.get" in discovery
     assert "MAX_FIXTURE_PAGES_PER_DATE" in discovery
+    assert (
+        "RESUME_DURABLE_CHECKPOINT"
+        in (
+            ROOT / "python" / "src" / "elevenvector_quantitative" / "universe_population.py"
+        ).read_text()
+    )
 
 
 def test_browser_source_has_no_provider_transport() -> None:

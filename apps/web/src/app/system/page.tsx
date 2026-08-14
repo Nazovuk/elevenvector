@@ -39,13 +39,17 @@ export default async function SystemPage() {
       </dl></div></Section>
       <Section title="Canonical universe"><div className="panel-body"><dl className="definition-list">
         <Row label="Registry version"><span className="numeric">{system.universe.registryVersion ?? "Not available"}</span></Row>
-        <Row label="Countries / active competitions"><span className="numeric">{system.universe.countries} / {system.universe.activeCompetitions}</span></Row>
         <Row label="Europe Tier 1 / Tier 2"><span className="numeric">{system.universe.europeTierOne} / {system.universe.europeTierTwo}</span></Row>
         <Row label="South America Tier 1">{system.universe.southAmericaTierOne}</Row>
         <Row label="MLS / J1 / K1 / CSL active">{system.universe.specialTargetsActive} / 4</Row>
-        <Row label="Review required / provider pending"><span className="numeric">{system.universe.reviewRequired} / {system.universe.providerUnavailableCountries}</span></Row>
+        <Row label="Target / active associations"><span className="numeric">{system.universe.countries} / {system.universe.activeCompetitions}</span></Row>
+        <Row label="Pending catalogue evidence">{system.universe.pendingAssociations}</Row>
+        <Row label="Review required / proven unavailable"><span className="numeric">{system.universe.reviewRequired} / {system.universe.providerUnavailableCountries}</span></Row>
+        <Row label="Catalogue pages complete / pending"><span className="numeric">{system.universe.cataloguePagesComplete} / {system.universe.cataloguePagesPending}</span></Row>
+        <Row label="Population status"><Badge value={system.universe.populationStatus} /></Row>
       </dl></div></Section>
       <Section title="Current canonical horizon"><div className="panel-body"><dl className="definition-list">
+        <Row label="Expected / provider-known"><span className="numeric">{system.universe.expectedFixtures ?? "Pending"} / {system.universe.providerKnownFixtures}</span></Row>
         <Row label="Canonical / persisted / visible"><span className="numeric">{system.universe.canonicalFixtures} / {system.universe.persistedFixtures} / {system.universe.visibleFixtures}</span></Row>
         <Row label="Forecasts / unavailable"><span className="numeric">{system.universe.forecasts} / {system.universe.unavailableForecasts}</span></Row>
         <Row label="Team-specific / pooled"><span className="numeric">{system.universe.teamSpecific} / {system.universe.pooled}</span></Row>

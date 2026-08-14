@@ -333,6 +333,12 @@ export interface SystemStatus {
     specialTargetsActive: number;
     reviewRequired: number;
     providerUnavailableCountries: number;
+    pendingAssociations: number;
+    cataloguePagesComplete: number;
+    cataloguePagesPending: number;
+    populationStatus: string;
+    expectedFixtures: number | null;
+    providerKnownFixtures: number;
     canonicalFixtures: number;
     persistedFixtures: number;
     visibleFixtures: number;

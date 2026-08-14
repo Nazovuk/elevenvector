@@ -25,8 +25,8 @@ from .db_safety import DatabaseEnvironment, require_safe_migration
 from .identity import IdentityResolutionState, ProviderEntityType
 from .persistence import ProviderMappingWrite, write_provider_mapping
 
-REGISTRY_VERSION = "canonical-football-universe-v1.0.0"
-CATALOGUE_AUDIT_VERSION = "highlightly-catalogue-2026-08-14-page-0-v1.0.0"
+REGISTRY_VERSION = "canonical-football-universe-v1.1.0"
+CATALOGUE_AUDIT_VERSION = "highlightly-catalogue-2026-partial-resumable-v1.1.0"
 ACTIVE_SEASON = 2026
 PROVIDER = "highlightly"
 
@@ -313,13 +313,17 @@ def _country_target(country: str, code: str, confederation: str = "UEFA") -> Cou
             "REVIEW_REQUIRED",
             "PROFESSIONAL_STATUS_NOT_CONFIRMED",
         )
-    t1 = "ACTIVE" if code in _ACTIVE_CODES else "PROVIDER_UNAVAILABLE"
-    t2 = "ACTIVE" if code in _ACTIVE_T2_CODES else "PROVIDER_UNAVAILABLE"
-    reason = (
-        "EXACT_AUDITED_CURRENT_SEASON_PROVIDER_MAPPING"
-        if t1 == "ACTIVE"
-        else "CATALOGUE_PAGE_NOT_YET_ACQUIRED_WITHIN_FREE_RESERVE"
-    )
+    t1 = "ACTIVE" if code in _ACTIVE_CODES else "CATALOGUE_EVIDENCE_PENDING"
+    if confederation == "UEFA":
+        t2 = "ACTIVE" if code in _ACTIVE_T2_CODES else "CATALOGUE_EVIDENCE_PENDING"
+    else:
+        t2 = "NO_T2_IDENTIFIED"
+    if t1 == "ACTIVE" and t2 == "CATALOGUE_EVIDENCE_PENDING":
+        reason = "TIER_ONE_EXACT_TIER_TWO_CATALOGUE_EVIDENCE_PENDING"
+    elif t1 == "ACTIVE":
+        reason = "EXACT_AUDITED_CURRENT_SEASON_PROVIDER_MAPPING"
+    else:
+        reason = "CATALOGUE_PAGE_NOT_YET_ACQUIRED_WITHIN_FREE_RESERVE"
     return CountryTarget(country, code, confederation, t1, t2, reason)
 
 
@@ -734,7 +738,7 @@ def registry_report() -> dict[str, object]:
         "special": {
             name: next(
                 (item.registry_status for item in COMPETITIONS if item.canonical_name == name),
-                "PROVIDER_UNAVAILABLE",
+                "CATALOGUE_EVIDENCE_PENDING",
             )
             for name in ("MLS", "J1 League", "K League 1", "Chinese Super League")
         },
@@ -742,6 +746,14 @@ def registry_report() -> dict[str, object]:
         "provider_unavailable_countries": [
             item.country for item in COUNTRIES if item.tier_one_status == "PROVIDER_UNAVAILABLE"
         ],
+        "catalogue_evidence_pending_countries": [
+            item.country
+            for item in COUNTRIES
+            if item.tier_one_status == "CATALOGUE_EVIDENCE_PENDING"
+            or item.tier_two_status == "CATALOGUE_EVIDENCE_PENDING"
+        ],
+        "target_associations": len(COUNTRIES),
+        "catalogue_completion_state": "PARTIAL_RESUMABLE",
         "cost_gbp": "0.00",
     }
 

@@ -14,7 +14,6 @@ from elevenvector_quantitative.bootstrap import (
     _exact_odds_api_io_alias,
     _exact_the_odds_api_alias,
 )
-from elevenvector_quantitative.competition_universe import REGISTRY_VERSION
 from elevenvector_quantitative.decision import DecisionPolicy
 from elevenvector_quantitative.market import FreshnessState
 from elevenvector_quantitative.product_refresh import (
@@ -58,10 +57,14 @@ class _PlanConnection:
         usage: list[tuple[Any, ...]] | None = None,
         market_rows: list[tuple[Any, ...]] | None = None,
         recent: tuple[Any, ...] | None = None,
+        fixture_checkpoints: list[tuple[Any, ...]] | None = None,
+        persisted_dates: list[tuple[Any, ...]] | None = None,
     ) -> None:
         self.usage = usage or []
         self.market_rows = market_rows or []
         self.recent = recent
+        self.fixture_checkpoints = fixture_checkpoints or []
+        self.persisted_dates = persisted_dates or []
 
     class _Cursor:
         def __init__(self, connection: _PlanConnection) -> None:
@@ -89,6 +92,12 @@ class _PlanConnection:
             return _Result(one=self.recent)
         if "FROM usage_ledger" in sql:
             return _Result(rows=self.usage)
+        if "FROM fixture_discovery_checkpoints" in sql:
+            return _Result(rows=self.fixture_checkpoints)
+        if "SELECT registry_version FROM canonical_country_registry" in sql:
+            return _Result(one=("canonical-football-universe-v1.1.0",))
+        if "SELECT DISTINCT (fixture.kickoff_at AT TIME ZONE" in sql:
+            return _Result(rows=self.persisted_dates)
         if (
             "FROM fixtures fixture" in sql
             and "market_snapshots" in sql
@@ -147,12 +156,22 @@ def test_plan_is_bounded_and_blocks_highlightly_reserve_pressure() -> None:
     assert plan.serializable()["expected_monetary_cost_gbp"] == "0.00"
 
 
-def test_completed_refresh_reuses_schedule_but_date_scoped_discovery_is_explicit() -> None:
+def test_complete_date_checkpoints_reuse_schedule_but_stale_dates_are_selective() -> None:
     now = datetime(2026, 8, 14, 9, tzinfo=UTC)
+    complete = [
+        (
+            now.date() + timedelta(days=offset),
+            "BOOTSTRAP",
+            300,
+            250,
+            "COMPLETE",
+            now - timedelta(minutes=5),
+            now + timedelta(hours=1),
+        )
+        for offset in range(8)
+    ]
     plan = build_product_refresh_plan(
-        _PlanConnection(
-            recent=(now - timedelta(minutes=5), now + timedelta(days=8), REGISTRY_VERSION)
-        ),  # type: ignore[arg-type]
+        _PlanConnection(fixture_checkpoints=complete),  # type: ignore[arg-type]
         as_of=now,
     )
     source = (
@@ -165,20 +184,14 @@ def test_completed_refresh_reuses_schedule_but_date_scoped_discovery_is_explicit
     )
     assert "FIXTURE_DATE_PAGINATION_BOUND_EXCEEDED" in source
 
-    near_boundary = build_product_refresh_plan(
-        _PlanConnection(
-            recent=(now - timedelta(hours=1), now + timedelta(days=7, hours=9), REGISTRY_VERSION)
-        ),  # type: ignore[arg-type]
+    stale = list(complete)
+    stale[0] = (*stale[0][:-1], now - timedelta(minutes=1))
+    expired = build_product_refresh_plan(
+        _PlanConnection(fixture_checkpoints=stale),  # type: ignore[arg-type]
         as_of=now,
     )
-    expired_boundary = build_product_refresh_plan(
-        _PlanConnection(
-            recent=(now - timedelta(hours=1), now + timedelta(days=7, hours=7), REGISTRY_VERSION)
-        ),  # type: ignore[arg-type]
-        as_of=now,
-    )
-    assert near_boundary.fixture_requests_max == 0
-    assert expired_boundary.fixture_requests_max == 80
+    assert expired.fixture_dates_due == 1
+    assert expired.fixture_requests_max == 3
 
 
 def test_fresh_market_needs_no_request_but_aging_market_is_selectively_due() -> None:
@@ -463,7 +476,7 @@ def test_feq_decomposition_uses_existing_product_dimensions_and_m9_floor() -> No
         M9_MINIMUM_FEQ
         == DecisionPolicy().thresholds[next(iter(DecisionPolicy().thresholds))].minimum_feq
     )
-    assert PRODUCT_REFRESH_POLICY_VERSION == "product-refresh-v1.5.0"
+    assert PRODUCT_REFRESH_POLICY_VERSION == "product-refresh-v1.6.0"
 
 
 def test_stats_enrichment_is_narrow_and_comparison_decision_funnel_remains_existing_path() -> None:

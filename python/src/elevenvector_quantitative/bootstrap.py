@@ -703,7 +703,9 @@ class BootstrapExecutor:
     def _provider_usage_today(self) -> dict[str, int]:
         rows = self.connection.execute(
             "SELECT provider, COALESCE(sum(actual_units), 0)::int FROM usage_ledger "
-            "WHERE occurred_at >= date_trunc('day', CURRENT_TIMESTAMP) GROUP BY provider"
+            "WHERE occurred_at >= CASE WHEN provider='the_odds_api' "
+            "THEN date_trunc('month', CURRENT_TIMESTAMP) "
+            "ELSE date_trunc('day', CURRENT_TIMESTAMP) END GROUP BY provider"
         ).fetchall()
         used = {"highlightly": 0, "odds_api_io": 0, "the_odds_api": 0}
         used.update({str(provider).lower(): int(units) for provider, units in rows})

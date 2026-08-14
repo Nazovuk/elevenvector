@@ -70,8 +70,13 @@ from .registry import (
     infer_with_artifact,
 )
 from .shadow import ShadowService, ShadowStatus, StageSchedulePolicy
+from .universe_population import (
+    build_fixture_population_plan,
+    current_registry_version,
+    schedule_refresh_ttl,
+)
 
-PRODUCT_REFRESH_POLICY_VERSION = "product-refresh-v1.5.0"
+PRODUCT_REFRESH_POLICY_VERSION = "product-refresh-v1.6.0"
 PRODUCT_HORIZON_DAYS = 7
 SCHEDULE_REFRESH_TTL = timedelta(hours=6)
 MAX_FIXTURE_PAGES_PER_DATE = 10
@@ -136,6 +141,7 @@ class ProductRefreshPlan:
                 "requests_per_date": FIXTURE_REQUESTS_PER_DATE,
                 "pagination_bound_per_date": MAX_FIXTURE_PAGES_PER_DATE,
                 "strategy": "DATE_SCOPED_GLOBAL_FEED_EXACT_REGISTRY_FILTER",
+                "population": self.diagnostics.get("fixture_population", {}),
             },
             "history": {
                 "requests": self.history_requests,
@@ -170,7 +176,7 @@ class ProductRefreshPlan:
                     "allowance_after_max": self.odds_api_io_allowance_after,
                 },
                 "the_odds_api": {
-                    "used_today": self.the_odds_api_used_today,
+                    "used_month_to_date": self.the_odds_api_used_today,
                     "allowance": THE_ODDS_API_ALLOWANCE,
                     "reserve": THE_ODDS_API_RESERVE,
                     "allowance_after_max": self.the_odds_api_allowance_after,
@@ -230,7 +236,9 @@ def _usage_today(connection: psycopg.Connection[Any]) -> dict[str, int]:
     rows = connection.execute(
         """SELECT provider, COALESCE(sum(actual_units), 0)::int
            FROM usage_ledger
-           WHERE occurred_at >= date_trunc('day', CURRENT_TIMESTAMP)
+           WHERE occurred_at >= CASE WHEN provider='the_odds_api'
+                  THEN date_trunc('month', CURRENT_TIMESTAMP)
+                  ELSE date_trunc('day', CURRENT_TIMESTAMP) END
            GROUP BY provider"""
     ).fetchall()
     result.update({str(provider): int(units) for provider, units in rows})
@@ -949,12 +957,17 @@ def build_product_refresh_plan(
         datetime.min.time(),
         tzinfo=london,
     ).astimezone(UTC)
-    recent = _recent_product_refresh(connection, now, horizon_end)
-    dates_due = 0 if recent else PRODUCT_HORIZON_DAYS + 1
-    fixture_units = dates_due * FIXTURE_REQUESTS_PER_DATE
+    usage = _usage_today(connection)
+    fixture_population = build_fixture_population_plan(
+        connection,
+        as_of=now,
+        used_today=usage["highlightly"],
+        catalogue_units=0,
+    )
+    dates_due = len(fixture_population.work)
+    fixture_units = fixture_population.requests_max
     market_due = _market_due_rows(connection, now, horizon_end)
     mappable = sum(competition in THE_ODDS_API_SPORT_KEYS for _, competition, _ in market_due)
-    usage = _usage_today(connection)
     forecast_gaps = _forecast_gap_diagnostics(connection, as_of=now, horizon_end=horizon_end)
     history_capacity = max(
         0,
@@ -1028,6 +1041,7 @@ def build_product_refresh_plan(
         and toa_after >= THE_ODDS_API_RESERVE,
         {
             "forecast_gaps": forecast_gaps,
+            "fixture_population": fixture_population.serializable(),
             "history": history,
             "market": wh_plan,
             "prediction_synchronization": synchronization,
@@ -1071,6 +1085,57 @@ def _competition_id(connection: psycopg.Connection[Any], competition_name: str) 
         (competition_name,),
     ).fetchone()
     return row[0] if row else None
+
+
+def _checkpoint_fixture_page(
+    connection: psycopg.Connection[Any],
+    *,
+    day: date,
+    mode: str,
+    next_offset: int,
+    total_count: int | None,
+    state: str,
+    observed_at: datetime | None,
+    refresh_after: datetime | None,
+    fingerprint: str | None,
+) -> None:
+    response_hash = None
+    if fingerprint:
+        row = connection.execute(
+            "SELECT response_hash FROM provider_response_cache WHERE request_fingerprint=%s",
+            (fingerprint,),
+        ).fetchone()
+        response_hash = str(row[0]) if row else None
+    connection.execute(
+        """INSERT INTO fixture_discovery_checkpoints
+           (provider,registry_version,discovery_date,operation_mode,next_offset,
+            total_count,state,last_successful_at,refresh_after,
+            last_cache_fingerprint,last_response_hash)
+           VALUES ('highlightly',%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
+           ON CONFLICT (provider,registry_version,discovery_date) DO UPDATE SET
+             operation_mode=EXCLUDED.operation_mode,next_offset=EXCLUDED.next_offset,
+             total_count=EXCLUDED.total_count,state=EXCLUDED.state,
+             last_successful_at=COALESCE(EXCLUDED.last_successful_at,
+                                         fixture_discovery_checkpoints.last_successful_at),
+             refresh_after=EXCLUDED.refresh_after,
+             last_cache_fingerprint=COALESCE(EXCLUDED.last_cache_fingerprint,
+                                              fixture_discovery_checkpoints.last_cache_fingerprint),
+             last_response_hash=COALESCE(EXCLUDED.last_response_hash,
+                                          fixture_discovery_checkpoints.last_response_hash),
+             updated_at=CURRENT_TIMESTAMP""",
+        (
+            current_registry_version(connection),
+            day,
+            mode,
+            next_offset,
+            total_count,
+            state,
+            observed_at,
+            refresh_after,
+            fingerprint,
+            response_hash,
+        ),
+    )
 
 
 def _refresh_fixture_horizon(
@@ -1132,12 +1197,19 @@ def _refresh_fixture_horizon(
     horizon_start_at = datetime.combine(
         plan.horizon_start, datetime.min.time(), tzinfo=london
     ).astimezone(UTC)
-    for day_offset in range(PRODUCT_HORIZON_DAYS + 1):
-        day = plan.horizon_start + timedelta(days=day_offset)
-        offset = 0
+    population = dict(plan.diagnostics.get("fixture_population", {}))
+    work = list(population.get("work", []))
+    for entry in work:
+        if not isinstance(entry, dict):
+            continue
+        day = date.fromisoformat(str(entry["date"]))
+        day_offset = (day - plan.horizon_start).days
+        mode = str(entry["mode"])
+        offset = int(entry["next_offset"])
+        page_bound = min(MAX_FIXTURE_PAGES_PER_DATE, int(entry["requests_max"]))
         pages_for_date = 0
         total = 0
-        while pages_for_date < MAX_FIXTURE_PAGES_PER_DATE:
+        while pages_for_date < page_bound:
             result = executor.highlightly.matches(
                 limit=PAGE_LIMIT,
                 offset=offset,
@@ -1150,6 +1222,21 @@ def _refresh_fixture_horizon(
             units += result.request_units
             if result.status not in SUCCESS_STATES:
                 warnings.append(f"FIXTURE_SOURCE_{day.isoformat()}:{result.status.value}")
+                _checkpoint_fixture_page(
+                    connection,
+                    day=day,
+                    mode=mode,
+                    next_offset=offset,
+                    total_count=total or None,
+                    state=(
+                        "BLOCKED_DEVELOPMENT_QUOTA"
+                        if result.status is AcquisitionStatus.QUOTA_BLOCKED
+                        else "FAILED_RETRYABLE"
+                    ),
+                    observed_at=None,
+                    refresh_after=None,
+                    fingerprint=None,
+                )
                 break
             page_rows = _rows(result.payload)
             total = _pagination_total(result.payload, len(page_rows), offset)
@@ -1230,10 +1317,25 @@ def _refresh_fixture_horizon(
                         )
                 except (KeyError, TypeError, ValueError, psycopg.Error) as error:
                     warnings.append(f"FIXTURE_IDENTITY_{day.isoformat()}:{type(error).__name__}")
-            if not page_rows or offset + len(page_rows) >= total:
+            complete = not page_rows or offset + len(page_rows) >= total
+            next_offset = offset + PAGE_LIMIT
+            _checkpoint_fixture_page(
+                connection,
+                day=day,
+                mode=mode,
+                next_offset=next_offset,
+                total_count=total,
+                state="COMPLETE" if complete else "PARTIAL_RESUMABLE",
+                observed_at=result.observed_at,
+                refresh_after=(
+                    result.observed_at + schedule_refresh_ttl(day_offset) if complete else None
+                ),
+                fingerprint=result.fingerprint,
+            )
+            if complete:
                 break
-            offset += PAGE_LIMIT
-        if pages_for_date == MAX_FIXTURE_PAGES_PER_DATE and offset + PAGE_LIMIT < total:
+            offset = next_offset
+        if pages_for_date == page_bound and offset + PAGE_LIMIT < total:
             warnings.append(f"FIXTURE_DATE_PAGINATION_BOUND_EXCEEDED:{day.isoformat()}")
     return (
         list(items.values()),
@@ -1833,7 +1935,7 @@ def _coverage_metrics(
         (as_of, as_of, horizon_end),
     ).fetchone()[0]
     return {
-        "registry_version": REGISTRY_VERSION,
+        "registry_version": current_registry_version(connection),
         "canonical_universe": registry_report(),
         "covered_competitions": len(TARGETS),
         "competition_fixture_coverage": [
