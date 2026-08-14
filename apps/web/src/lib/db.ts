@@ -1312,13 +1312,14 @@ export async function getFixtureDetail(
         [id],
       ),
       query<IntelligenceRow>(
-        `SELECT id, market, outcome, comparison_scope, comparison_state,
+        `SELECT DISTINCT ON (market, outcome)
+                id, market, outcome, comparison_scope, comparison_state,
                 probability_source, model_probability, market_fair_probability,
                 offered_decimal_odds, model_fair_odds, edge_pp, expected_value,
                 freshness_state
          FROM market_intelligence_snapshots WHERE fixture_id = $1::uuid
            AND comparison_scope = $2
-         ORDER BY created_at DESC`,
+         ORDER BY market, outcome, created_at DESC, id DESC`,
         [id, mode],
       ),
       query<DecisionRow>(`${DECISION_SELECT} WHERE decision.fixture_id = $1::uuid AND decision.mode = $2 ORDER BY decision.decided_at`, [id, mode]),

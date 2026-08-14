@@ -141,6 +141,15 @@ def test_shadow_opportunities_use_persisted_decisions_and_canonical_multifactor_
     assert "ORDER BY edge DESC, expected_value DESC" not in query
 
 
+def test_fixture_drawer_uses_only_latest_comparison_per_market_outcome() -> None:
+    source = (ROOT / "apps" / "web" / "src" / "lib" / "db.ts").read_text(encoding="utf-8")
+    detail = source.split("export async function getFixtureDetail", 1)[1].split(
+        "const predictionRow", 1
+    )[0]
+    assert "SELECT DISTINCT ON (market, outcome)" in detail
+    assert "ORDER BY market, outcome, created_at DESC, id DESC" in detail
+
+
 def test_free_daily_product_cron_and_manual_intraday_command_are_explicit() -> None:
     configuration = json.loads((ROOT / "vercel.json").read_text(encoding="utf-8"))
     product = next(item for item in configuration["crons"] if item["path"] == "/api/cron/product")
