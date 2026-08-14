@@ -89,6 +89,8 @@ def test_product_reads_keep_fixtures_visible_without_forecast_or_market() -> Non
         "export async function getDailyFixtures", 1
     )[0]
     assert "JOIN canonical_competition_registry" in fixture_select
+    assert "product_registry.registry_version" in fixture_select
+    assert "FROM canonical_country_registry" in fixture_select
     assert "LEFT JOIN LATERAL" in fixture_select
     assert "market.freshness_state IS NOT NULL AS market_available" in fixture_select
     assert "unique(fixtures.data.map((fixture) => fixture.competition))" in today

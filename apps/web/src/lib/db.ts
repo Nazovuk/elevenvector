@@ -223,6 +223,10 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
   JOIN competitions AS competition ON competition.id = season.competition_id
   JOIN canonical_competition_registry AS product_registry
     ON product_registry.competition_id = competition.id
+   AND product_registry.registry_version = (
+     SELECT registry_version FROM canonical_country_registry
+     ORDER BY created_at DESC, registry_version DESC LIMIT 1
+   )
    AND product_registry.product_enabled
    AND product_registry.registry_status = 'ACTIVE'
   JOIN teams AS home ON home.id = fixture.home_team_id
@@ -349,6 +353,10 @@ export async function getNextFixtureDate(): Promise<DataEnvelope<string | null>>
      JOIN competition_seasons season ON season.id=fixture.competition_season_id
      JOIN canonical_competition_registry registry
        ON registry.competition_id=season.competition_id
+      AND registry.registry_version = (
+        SELECT registry_version FROM canonical_country_registry
+        ORDER BY created_at DESC, registry_version DESC LIMIT 1
+      )
       AND registry.product_enabled AND registry.registry_status='ACTIVE'
      WHERE fixture.fixture_status IN ('SCHEDULED','POSTPONED')
        AND fixture.kickoff_at > CURRENT_TIMESTAMP`,
@@ -889,6 +897,10 @@ export async function getProductCoverage(): Promise<DataEnvelope<ProductCoverage
        JOIN competitions AS competition ON competition.id = season.competition_id
        JOIN canonical_competition_registry AS registry
          ON registry.competition_id = competition.id
+        AND registry.registry_version = (
+          SELECT registry_version FROM canonical_country_registry
+          ORDER BY created_at DESC, registry_version DESC LIMIT 1
+        )
         AND registry.product_enabled AND registry.registry_status = 'ACTIVE'
        WHERE fixture.fixture_status IN ('SCHEDULED','POSTPONED')
          AND fixture.kickoff_at > CURRENT_TIMESTAMP
@@ -1590,7 +1602,7 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
          SELECT count(*) FILTER (WHERE state='COMPLETE')::int AS complete_dates,
                 bool_or(state='BLOCKED_DEVELOPMENT_QUOTA') AS quota_blocked
          FROM fixture_discovery_checkpoints,latest
-         WHERE registry_version=latest.registry_version
+         WHERE fixture_discovery_checkpoints.registry_version=latest.registry_version
            AND discovery_date BETWEEN (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/London')::date
                                   AND (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/London')::date+7
        ) SELECT
@@ -1772,6 +1784,10 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
          JOIN competitions competition ON competition.id=season.competition_id
          JOIN canonical_competition_registry registry
            ON registry.competition_id=competition.id
+          AND registry.registry_version = (
+            SELECT registry_version FROM canonical_country_registry
+            ORDER BY created_at DESC, registry_version DESC LIMIT 1
+          )
           AND registry.product_enabled AND registry.registry_status='ACTIVE'
          WHERE fixture.fixture_status IN ('SCHEDULED','POSTPONED')
            AND fixture.kickoff_at>CURRENT_TIMESTAMP
