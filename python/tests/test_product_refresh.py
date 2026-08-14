@@ -6,11 +6,20 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from elevenvector_quantitative.bootstrap import TARGETS
+from elevenvector_quantitative.bootstrap import (
+    ODDS_API_IO_TEAM_ALIASES,
+    TARGETS,
+    _exact_odds_api_io_alias,
+)
+from elevenvector_quantitative.decision import DecisionPolicy
 from elevenvector_quantitative.product_refresh import (
     FIXTURE_REQUESTS_PER_DATE,
     HIGHLIGHTLY_RESERVE,
+    M9_MINIMUM_FEQ,
     PRODUCT_HORIZON_DAYS,
+    PRODUCT_REFRESH_POLICY_VERSION,
+    _artifact_scope,
+    _mean_feq_dimension,
     build_product_refresh_plan,
 )
 
@@ -49,8 +58,18 @@ class _PlanConnection:
             return _Result(one=self.recent)
         if "FROM usage_ledger" in sql:
             return _Result(rows=self.usage)
-        if "FROM fixtures fixture" in sql and "market_snapshots" in sql:
+        if (
+            "FROM fixtures fixture" in sql
+            and "market_snapshots" in sql
+            and "SELECT fixture.id, competition.canonical_name, fixture.kickoff_at" in sql
+        ):
             return _Result(rows=self.market_rows)
+        if "FROM model_artifacts" in sql:
+            return _Result(rows=[])
+        if "FROM provider_response_cache" in sql:
+            return _Result(one=None)
+        if "FROM fixtures fixture" in sql:
+            return _Result(rows=[])
         raise AssertionError(f"unexpected planning SQL: {sql[:80]}")
 
 
@@ -171,3 +190,85 @@ def test_free_daily_product_cron_and_manual_intraday_command_are_explicit() -> N
     assert 'choices=("plan", "live")' in module
     assert "RegistryRole.CHALLENGER" in module
     assert '"production_champion_promotions": 0' in module
+
+
+def test_forecast_gap_targeting_rejects_history_when_current_artifact_scope_cannot_convert() -> (
+    None
+):
+    competition_id, home_id, away_id = uuid4(), uuid4(), uuid4()
+    compatible, failures = _artifact_scope(
+        [
+            (
+                uuid4(),
+                "INDEPENDENT_POISSON",
+                None,
+                {
+                    "competition_intercepts": {str(competition_id): 0.1},
+                    "attack": {str(home_id): 0.0},
+                    "defence": {str(home_id): 0.0},
+                },
+            )
+        ],
+        competition_id=competition_id,
+        home_team_id=home_id,
+        away_team_id=away_id,
+    )
+    assert not compatible
+    assert failures[0]["missing"] == ["away_team"]
+
+
+def test_new_wh_aliases_reconcile_only_exact_observed_provider_names() -> None:
+    assert ODDS_API_IO_TEAM_ALIASES[("England - Championship", "Bolton Wanderers")] == "Bolton"
+    assert _exact_odds_api_io_alias(
+        canonical_name="Bolton",
+        provider_name="Bolton Wanderers",
+        provider_league_name="England - Championship",
+    )
+    assert not _exact_odds_api_io_alias(
+        canonical_name="Bolton",
+        provider_name="Bolton Wanderers",
+        provider_league_name="Germany - 2. Bundesliga",
+    )
+
+
+def test_feq_decomposition_uses_existing_product_dimensions_and_m9_floor() -> None:
+    feq_inputs = {
+        "home": {"history": {"value": 80.0}, "team_process": {"value": 100.0}},
+        "away": {"history": {"value": 60.0}, "team_process": {"value": 100.0}},
+    }
+    assert _mean_feq_dimension(feq_inputs, "history") == 70.0
+    assert _mean_feq_dimension(feq_inputs, "team_process") == 100.0
+    assert (
+        M9_MINIMUM_FEQ
+        == DecisionPolicy().thresholds[next(iter(DecisionPolicy().thresholds))].minimum_feq
+    )
+    assert PRODUCT_REFRESH_POLICY_VERSION == "product-refresh-v1.1.0"
+
+
+def test_stats_enrichment_is_narrow_and_comparison_decision_funnel_remains_existing_path() -> None:
+    ingestion = (ROOT / "python" / "src" / "elevenvector_quantitative" / "ingestion.py").read_text(
+        encoding="utf-8"
+    )
+    narrow = ingestion.split("def ingest_completed_statistics", 1)[1].split(
+        "def _persist_result", 1
+    )[0]
+    assert "_persist_statistics" in narrow
+    assert "_persist_lineups" not in narrow
+    assert "_persist_player_box" not in narrow
+    assert "UPDATE fixtures" not in narrow
+
+    refresh = (
+        ROOT / "python" / "src" / "elevenvector_quantitative" / "product_refresh.py"
+    ).read_text(encoding="utf-8")
+    assert "materialize_product_evidence" in refresh
+    assert '"decision_package_funnel"' in refresh
+    assert '"F_currently_achievable_full_package"' in refresh
+
+
+def test_browser_read_models_contain_no_provider_adapter_or_live_transport() -> None:
+    web_source = "\n".join(
+        path.read_text(encoding="utf-8") for path in (ROOT / "apps" / "web" / "src").rglob("*.ts*")
+    )
+    assert "HighlightlyAdapter" not in web_source
+    assert "OddsApiIoAdapter" not in web_source
+    assert "UrllibTransport" not in web_source

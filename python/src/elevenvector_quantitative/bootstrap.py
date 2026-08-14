@@ -66,8 +66,8 @@ from .market import (
 from .persistence import PostgresAcquisitionStore, ProviderMappingWrite, write_provider_mapping
 from .research import ResearchDatasetBuilder, ResearchStatus
 
-BOOTSTRAP_POLICY_VERSION = "hosted-bootstrap-v1.1.0-free-only"
-IDENTITY_MAPPING_VERSION = "hosted-bootstrap-identity-v1.1.0"
+BOOTSTRAP_POLICY_VERSION = "hosted-bootstrap-v1.2.0-free-only"
+IDENTITY_MAPPING_VERSION = "hosted-bootstrap-identity-v1.2.0"
 NEON_STORAGE_BUDGET_BYTES = 500_000_000
 HISTORY_SAMPLE_THRESHOLD = 120
 HISTORY_RESULT_TARGET = 140
@@ -106,11 +106,34 @@ ODDS_API_IO_COMPETITION_ALIASES = {
     "Ligue 2": "France - Ligue 2",
 }
 ODDS_API_IO_TEAM_ALIASES = {
+    ("England - Championship", "Bolton Wanderers"): "Bolton",
+    ("England - Championship", "Preston North End"): "Preston",
+    ("England - Championship", "Millwall FC"): "Millwall",
+    ("England - Championship", "Charlton Athletic"): "Charlton",
+    ("England - Championship", "Derby County"): "Derby",
+    ("England - Championship", "Middlesbrough FC"): "Middlesbrough",
+    ("England - Championship", "Lincoln City"): "Lincoln",
+    ("England - Championship", "West Bromwich Albion"): "West Brom",
+    ("England - Championship", "Queens Park Rangers"): "QPR",
+    ("England - Championship", "Swansea City"): "Swansea",
+    ("England - Championship", "Sheffield United"): "Sheffield United",
+    ("England - Championship", "Birmingham City"): "Birmingham",
+    ("England - Championship", "Watford FC"): "Watford",
+    ("England - Championship", "Southampton FC"): "Southampton",
+    ("England - Championship", "Burnley FC"): "Burnley",
+    ("England - Championship", "West Ham United"): "West Ham",
     ("England - Championship", "Wolverhampton Wanderers"): "Wolves",
     ("England - Championship", "Blackburn Rovers"): "Blackburn",
     ("England - Championship", "Cardiff City"): "Cardiff",
     ("England - Championship", "Wrexham AFC"): "Wrexham",
     ("Germany - 2. Bundesliga", "1 FC Kaiserslautern"): "FC Kaiserslautern",
+    ("Germany - 2. Bundesliga", "Hertha BSC"): "Hertha Berlin",
+    ("Germany - 2. Bundesliga", "1. FC Heidenheim"): "FC Heidenheim",
+    ("Germany - 2. Bundesliga", "Greuther Furth"): "SpVgg Greuther Fürth",
+    ("Germany - 2. Bundesliga", "1 FC Nuremberg"): "FC Nurnberg",
+    ("Germany - 2. Bundesliga", "VfL 1899 Osnabruck"): "VfL Osnabrück",
+    ("Germany - 2. Bundesliga", "1. FC Magdeburg"): "FC Magdeburg",
+    ("Germany - 2. Bundesliga", "VFL Wolfsburg"): "VfL Wolfsburg",
     ("France - Ligue 2", "AS Saint-Etienne"): "Saint-Étienne",
     ("France - Ligue 2", "Clermont Foot 63"): "Clermont Foot",
     ("France - Ligue 2", "Dijon FCO"): "Dijon",

@@ -634,6 +634,73 @@ class HistoricalIngestionService:
             )
         return coverage
 
+    def ingest_completed_statistics(
+        self,
+        *,
+        fixture_id: UUID,
+        provider: str,
+        provider_fixture_id: str,
+        statistics_payload: object,
+        observed_at: datetime,
+    ) -> int:
+        """Append real team statistics for an already reconciled completed fixture.
+
+        This narrow path deliberately does not rewrite the result or manufacture
+        lineup/player evidence.  It is used when current FEQ can materially
+        improve from existing completed-match process evidence alone.
+        """
+
+        observed_at = _require_aware(observed_at)
+        statistics = normalize_highlightly_statistics(statistics_payload)
+        with self.connection.transaction():
+            self._require_fixture_mapping(fixture_id, provider, provider_fixture_id)
+            status = self.connection.execute(
+                "SELECT fixture_status FROM fixtures WHERE id = %s", (fixture_id,)
+            ).fetchone()
+            if status is None or status[0] != "COMPLETED":
+                raise ValueError("team-statistics enrichment requires a completed fixture")
+            teams = self._fixture_team_mappings(fixture_id, provider)
+            before = self.connection.execute(
+                "SELECT count(*) FROM team_match_statistics WHERE fixture_id = %s",
+                (fixture_id,),
+            ).fetchone()[0]
+            self._persist_statistics(
+                fixture_id,
+                provider,
+                provider_fixture_id,
+                statistics,
+                teams,
+                observed_at,
+            )
+            after = self.connection.execute(
+                "SELECT count(*) FROM team_match_statistics WHERE fixture_id = %s",
+                (fixture_id,),
+            ).fetchone()[0]
+            self._write_state(
+                fixture_id,
+                provider,
+                provider_fixture_id,
+                IngestionDomain.TEAM_STATS,
+                (
+                    IngestionState.COMPLETE
+                    if statistics and all(stat.provider_team_id in teams for stat in statistics)
+                    else (IngestionState.PARTIAL if statistics else IngestionState.UNAVAILABLE)
+                ),
+                {
+                    "stat_count": len(statistics),
+                    "unmapped_team_count": len(
+                        {
+                            stat.provider_team_id
+                            for stat in statistics
+                            if stat.provider_team_id not in teams
+                        }
+                    ),
+                    "acquisition_scope": "TEAM_STATS_ONLY",
+                },
+                observed_at,
+            )
+        return int(after - before)
+
     def _require_fixture_mapping(
         self, fixture_id: UUID, provider: str, provider_fixture_id: str
     ) -> None:

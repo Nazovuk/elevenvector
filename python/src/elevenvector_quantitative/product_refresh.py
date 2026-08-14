@@ -11,12 +11,14 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import subprocess
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
+from itertools import combinations
 from math import ceil
 from pathlib import Path
 from typing import Any
@@ -34,7 +36,10 @@ from .bootstrap import (
     TARGET_BY_LEAGUE,
     TARGETS,
     BootstrapExecutor,
+    _exact_odds_api_io_alias,
     _fixture_status,
+    _league_name_from_event,
+    _name_from_event,
     _provider_id,
     _rows,
     persist_highlightly_fixture,
@@ -42,9 +47,16 @@ from .bootstrap import (
 from .config import load_local_environment
 from .context import ContextEngine
 from .db_safety import DatabaseEnvironment, require_safe_migration
+from .decision import assess_baq
 from .features import FeatureEngine, PredictionStage
 from .ingestion import HistoricalIngestionService
-from .market import FreshnessPolicy, FreshnessState
+from .market import (
+    CompletionState,
+    EvidenceQualityState,
+    FreshnessPolicy,
+    FreshnessState,
+    WilliamHillEvidenceState,
+)
 from .registry import (
     CalibrationBundle,
     CompatibilityError,
@@ -56,7 +68,7 @@ from .registry import (
 )
 from .shadow import ShadowService, ShadowStatus, StageSchedulePolicy
 
-PRODUCT_REFRESH_POLICY_VERSION = "product-refresh-v1.0.0"
+PRODUCT_REFRESH_POLICY_VERSION = "product-refresh-v1.1.0"
 PRODUCT_HORIZON_DAYS = 7
 SCHEDULE_REFRESH_TTL = timedelta(hours=6)
 MAX_FIXTURE_PAGES_PER_COMPETITION_DATE = 1
@@ -74,6 +86,9 @@ SUCCESS_STATES = {
     AcquisitionStatus.SUCCESS_EMPTY,
     AcquisitionStatus.CACHE_HIT,
 }
+PROCESS_KEYS = ("shots_on_target", "possession", "key_passes")
+PROCESS_PRIORS_REQUIRED = 3
+M9_MINIMUM_FEQ = 70.0
 
 
 @dataclass(frozen=True)
@@ -95,6 +110,7 @@ class ProductRefreshPlan:
     highlightly_allowance_after: int
     odds_api_io_allowance_after: int
     allowed: bool
+    diagnostics: dict[str, object] = field(default_factory=dict)
 
     def serializable(self) -> dict[str, object]:
         return {
@@ -115,14 +131,18 @@ class ProductRefreshPlan:
             "history": {
                 "requests": self.history_requests,
                 "expected_units": self.history_units,
-                "policy": "ONLY_AFTER_POST_REFRESH_ROUTE_DIAGNOSTIC",
+                "policy": "TARGETED_EXISTING_COMPLETED_MATCH_EVIDENCE_ONLY",
+                **dict(self.diagnostics.get("history", {})),
             },
             "market": {
                 "fixtures_due": self.market_fixtures_due,
                 "fixtures_with_governed_alias_scope": self.market_fixtures_mappable,
                 "requests_max": self.market_requests_max,
                 "expected_units_max": self.market_units_max,
+                **dict(self.diagnostics.get("market", {})),
             },
+            "forecast_gaps": self.diagnostics.get("forecast_gaps", {}),
+            "decision_evidence": self.diagnostics.get("decision_evidence", {}),
             "quota": {
                 "highlightly": {
                     "used_today": self.highlightly_used_today,
@@ -250,6 +270,377 @@ def _market_due_rows(
     return due
 
 
+def _artifact_scope(
+    artifacts: Sequence[tuple[Any, ...]],
+    *,
+    competition_id: UUID,
+    home_team_id: UUID,
+    away_team_id: UUID,
+) -> tuple[bool, list[dict[str, object]]]:
+    failures: list[dict[str, object]] = []
+    for artifact_id, variant, route_kind, parameters in artifacts:
+        values = parameters or {}
+        intercepts = values.get("competition_intercepts", {})
+        attack = values.get("attack", {})
+        defence = values.get("defence", {})
+        missing = []
+        if str(competition_id) not in intercepts:
+            missing.append("competition")
+        for label, team_id in (("home_team", home_team_id), ("away_team", away_team_id)):
+            if str(team_id) not in attack or str(team_id) not in defence:
+                missing.append(label)
+        if not missing:
+            return True, failures
+        failures.append(
+            {
+                "artifact_id": str(artifact_id),
+                "variant": str(variant),
+                "route_kind": route_kind,
+                "missing": missing,
+            }
+        )
+    return False, failures
+
+
+def _forecast_gap_diagnostics(
+    connection: psycopg.Connection[Any], *, as_of: datetime, horizon_end: datetime
+) -> dict[str, object]:
+    artifacts = connection.execute(
+        """SELECT id, model_variant, fitting_configuration->>'route_kind', fitted_parameters
+           FROM model_artifacts
+           WHERE status IN ('SHADOW_ELIGIBLE','PRODUCTION_ELIGIBLE')
+             AND data_class='MODEL_BASIC' AND prediction_stage='EARLY'
+           ORDER BY created_at DESC,id DESC"""
+    ).fetchall()
+    rows = connection.execute(
+        """SELECT fixture.id, fixture.kickoff_at, competition.canonical_name,
+                  season.competition_id, fixture.home_team_id, fixture.away_team_id,
+                  home.canonical_name, away.canonical_name, feature.data_class,
+                  prediction.id,
+                  (SELECT count(*)::int FROM fixture_current_results result
+                   JOIN fixtures past ON past.id=result.fixture_id
+                   WHERE past.kickoff_at < fixture.kickoff_at
+                     AND fixture.home_team_id IN (
+                         past.home_team_id,past.away_team_id
+                     )) home_history,
+                  (SELECT count(*)::int FROM fixture_current_results result
+                   JOIN fixtures past ON past.id=result.fixture_id
+                   WHERE past.kickoff_at < fixture.kickoff_at
+                     AND fixture.away_team_id IN (past.home_team_id,past.away_team_id)) away_history
+           FROM fixtures fixture
+           JOIN competition_seasons season ON season.id=fixture.competition_season_id
+           JOIN competitions competition ON competition.id=season.competition_id
+           JOIN teams home ON home.id=fixture.home_team_id
+           JOIN teams away ON away.id=fixture.away_team_id
+           LEFT JOIN LATERAL (
+             SELECT data_class FROM feature_snapshots WHERE fixture_id=fixture.id
+             ORDER BY prediction_timestamp DESC,created_at DESC,id DESC LIMIT 1
+           ) feature ON TRUE
+           LEFT JOIN LATERAL (
+             SELECT id FROM prediction_snapshots WHERE fixture_id=fixture.id
+               AND registry_role='CHALLENGER'
+             ORDER BY prediction_timestamp DESC,created_at DESC,id DESC LIMIT 1
+           ) prediction ON TRUE
+           WHERE competition.canonical_name=ANY(%s)
+             AND fixture.fixture_status IN ('SCHEDULED','POSTPONED')
+             AND fixture.kickoff_at>%s AND fixture.kickoff_at<=%s
+           ORDER BY fixture.kickoff_at,fixture.id""",
+        (list(target.canonical_name for target in TARGETS), as_of, horizon_end),
+    ).fetchall()
+    details = []
+    reasons = Counter()
+    result_requests = 0
+    for row in rows:
+        if row[9] is not None:
+            continue
+        scope_compatible, scope_failures = _artifact_scope(
+            artifacts,
+            competition_id=row[3],
+            home_team_id=row[4],
+            away_team_id=row[5],
+        )
+        base_reason = (
+            "TEAM_HISTORY_UNAVAILABLE"
+            if row[8] == "MODEL_DEGRADED"
+            else "ARTIFACT_SCOPE_INCOMPATIBLE"
+        )
+        missing_priors = {
+            "home": int(int(row[10]) == 0),
+            "away": int(int(row[11]) == 0),
+        }
+        convertible = bool(scope_compatible and sum(missing_priors.values()) > 0)
+        minimum_fix = (
+            f"{sum(missing_priors.values())} RESULT_ONLY_TEAM_PRIOR_REQUESTS"
+            if convertible
+            else "NO_LEGITIMATE_FIX_UNDER_CURRENT_ARTIFACTS"
+        )
+        result_requests += sum(missing_priors.values()) if convertible else 0
+        reasons[base_reason] += 1
+        details.append(
+            {
+                "fixture_id": str(row[0]),
+                "fixture": f"{row[6]} v {row[7]}",
+                "kickoff": row[1].isoformat(),
+                "competition": row[2],
+                "reason": base_reason,
+                "data_class": row[8],
+                "history_counts": {"home": int(row[10]), "away": int(row[11])},
+                "minimum_missing_result_priors": missing_priors,
+                "artifact_scope_compatible_after_history": scope_compatible,
+                "minimum_legitimate_fix": minimum_fix,
+                "artifact_scope_failures": scope_failures,
+            }
+        )
+    return {
+        "count": len(details),
+        "reason_distribution": dict(sorted(reasons.items())),
+        "targetable_result_requests": result_requests,
+        "details": details,
+    }
+
+
+def _mean_feq_dimension(feq_inputs: dict[str, Any], dimension: str) -> float | None:
+    values = [feq_inputs.get(side, {}).get(dimension, {}).get("value") for side in ("home", "away")]
+    numeric = [float(value) for value in values if isinstance(value, (int, float))]
+    return math.fsum(numeric) / len(numeric) if numeric else None
+
+
+def _team_process_plan(
+    connection: psycopg.Connection[Any],
+    *,
+    as_of: datetime,
+    horizon_end: datetime,
+    unit_capacity: int,
+) -> dict[str, object]:
+    rows = connection.execute(
+        """SELECT fixture.id,fixture.kickoff_at,competition.canonical_name,
+                  fixture.home_team_id,fixture.away_team_id,
+                  home.canonical_name,away.canonical_name,feature.feq_inputs
+           FROM fixtures fixture
+           JOIN competition_seasons season ON season.id=fixture.competition_season_id
+           JOIN competitions competition ON competition.id=season.competition_id
+           JOIN teams home ON home.id=fixture.home_team_id
+           JOIN teams away ON away.id=fixture.away_team_id
+           JOIN LATERAL (
+             SELECT feq_inputs FROM feature_snapshots WHERE fixture_id=fixture.id
+             ORDER BY prediction_timestamp DESC,created_at DESC,id DESC LIMIT 1
+           ) feature ON TRUE
+           WHERE competition.canonical_name=ANY(%s)
+             AND fixture.fixture_status IN ('SCHEDULED','POSTPONED')
+             AND fixture.kickoff_at>%s AND fixture.kickoff_at<=%s
+             AND EXISTS (SELECT 1 FROM prediction_snapshots prediction
+                         WHERE prediction.fixture_id=fixture.id
+                           AND prediction.registry_role='CHALLENGER')
+           ORDER BY fixture.kickoff_at,fixture.id""",
+        (list(ODDS_API_IO_COMPETITION_ALIASES), as_of, horizon_end),
+    ).fetchall()
+    candidates: list[dict[str, object]] = []
+    for row in rows:
+        history = _mean_feq_dimension(row[7] or {}, "history") or 0.0
+        schedule = _mean_feq_dimension(row[7] or {}, "schedule") or 0.0
+        projected_feq = round(
+            (0.14 * history + 0.16 * 100.0 + 0.08 * schedule) / 0.38,
+            6,
+        )
+        if projected_feq < M9_MINIMUM_FEQ:
+            continue
+        provider_fixture_ids: set[str] = set()
+        team_details = []
+        feasible = True
+        for team_id, team_name in ((row[3], row[5]), (row[4], row[6])):
+            priors = connection.execute(
+                """SELECT mapping.provider_entity_id,
+                          count(DISTINCT CASE WHEN statistic.canonical_stat_key=ANY(%s)
+                                             THEN statistic.canonical_stat_key END)::int
+                   FROM fixture_current_results result
+                   JOIN fixtures past ON past.id=result.fixture_id
+                   JOIN provider_entity_mappings mapping ON mapping.fixture_id=past.id
+                     AND mapping.provider='highlightly' AND mapping.entity_type='FIXTURE'
+                     AND mapping.valid_to IS NULL
+                   LEFT JOIN team_match_statistics statistic ON statistic.fixture_id=past.id
+                     AND statistic.team_id=%s
+                   WHERE past.kickoff_at<%s AND %s IN (past.home_team_id,past.away_team_id)
+                   GROUP BY past.id,past.kickoff_at,mapping.provider_entity_id
+                   ORDER BY past.kickoff_at DESC,past.id""",
+                (list(PROCESS_KEYS), team_id, row[1], team_id),
+            ).fetchall()
+            complete = sum(int(item[1]) == len(PROCESS_KEYS) for item in priors)
+            needed = max(0, PROCESS_PRIORS_REQUIRED - complete)
+            selected = [str(item[0]) for item in priors if int(item[1]) < len(PROCESS_KEYS)][
+                :needed
+            ]
+            feasible = feasible and len(selected) == needed
+            provider_fixture_ids.update(selected)
+            team_details.append(
+                {
+                    "team": str(team_name),
+                    "complete_process_priors": complete,
+                    "additional_statistics_fixtures": needed,
+                }
+            )
+        if feasible and provider_fixture_ids:
+            candidates.append(
+                {
+                    "fixture_id": str(row[0]),
+                    "fixture": f"{row[5]} v {row[6]}",
+                    "kickoff": row[1].isoformat(),
+                    "competition": row[2],
+                    "projected_feq": projected_feq,
+                    "provider_fixture_ids": sorted(provider_fixture_ids),
+                    "teams": team_details,
+                }
+            )
+    selected: list[dict[str, object]] = []
+    selected_ids: set[str] = set()
+    if candidates and unit_capacity > 0:
+        pool = candidates[:18]
+        best: tuple[tuple[object, ...], tuple[dict[str, object], ...], set[str]] | None = None
+        for size in range(1, len(pool) + 1):
+            for subset in combinations(pool, size):
+                request_ids = {
+                    provider_id
+                    for candidate in subset
+                    for provider_id in candidate["provider_fixture_ids"]  # type: ignore[union-attr]
+                }
+                if len(request_ids) > unit_capacity:
+                    continue
+                key: tuple[object, ...] = (
+                    len(subset),
+                    -len(request_ids),
+                    tuple(sorted(str(candidate["kickoff"]) for candidate in subset)),
+                )
+                if best is None or key > best[0]:
+                    best = (key, subset, request_ids)
+        if best is not None:
+            selected = list(best[1])
+            selected_ids = best[2]
+    return {
+        "purpose": "EXISTING_FEQ_TEAM_PROCESS_COMPONENT",
+        "candidate_fixtures": len(candidates),
+        "target_fixtures": selected,
+        "target_fixture_count": len(selected),
+        "provider_fixture_ids": sorted(selected_ids),
+        "requests": len(selected_ids),
+        "expected_units": len(selected_ids),
+        "expected_decision_ready_gain_max": len(selected),
+        "quota_capacity_after_schedule_and_reserve": max(0, unit_capacity),
+        "result_only_requests": 0,
+        "lineup_requests": 0,
+        "player_box_requests": 0,
+    }
+
+
+def _cached_odds_events(
+    connection: psycopg.Connection[Any],
+) -> tuple[list[dict[str, Any]], datetime | None]:
+    row = connection.execute(
+        """SELECT payload,observed_at FROM provider_response_cache
+           WHERE provider='odds_api_io' AND operation='william_hill_event_discovery'
+           ORDER BY observed_at DESC LIMIT 1"""
+    ).fetchone()
+    return (_rows(row[0]), row[1]) if row else ([], None)
+
+
+def _wh_root_cause_plan(
+    connection: psycopg.Connection[Any], *, as_of: datetime, horizon_end: datetime
+) -> dict[str, object]:
+    events, cache_observed_at = _cached_odds_events(connection)
+    due = {item[0]: item[2] for item in _market_due_rows(connection, as_of, horizon_end)}
+    rows = connection.execute(
+        """SELECT fixture.id,fixture.kickoff_at,competition.canonical_name,
+                  home.canonical_name,away.canonical_name,
+                  market.id,market.provider_event_id
+           FROM fixtures fixture
+           JOIN competition_seasons season ON season.id=fixture.competition_season_id
+           JOIN competitions competition ON competition.id=season.competition_id
+           JOIN teams home ON home.id=fixture.home_team_id
+           JOIN teams away ON away.id=fixture.away_team_id
+           LEFT JOIN LATERAL (
+             SELECT id,provider_event_id FROM market_snapshots
+             WHERE fixture_id=fixture.id AND market='MATCH_RESULT_1X2'
+             ORDER BY observed_at DESC,created_at DESC,id DESC LIMIT 1
+           ) market ON TRUE
+           WHERE competition.canonical_name=ANY(%s)
+             AND fixture.fixture_status IN ('SCHEDULED','POSTPONED')
+             AND fixture.kickoff_at>%s AND fixture.kickoff_at<=%s
+           ORDER BY fixture.kickoff_at,fixture.id""",
+        (list(target.canonical_name for target in TARGETS), as_of, horizon_end),
+    ).fetchall()
+    distribution = Counter()
+    targets = []
+    details = []
+    missing_gain = freshness_gain = 0
+    for fixture_id, kickoff, competition, home, away, market_id, event_id in rows:
+        due_state = due.get(fixture_id)
+        if market_id is not None and due_state is None:
+            reason = "FRESH_NO_REQUEST"
+        elif competition not in ODDS_API_IO_COMPETITION_ALIASES:
+            reason = "UNSUPPORTED_FIXTURE_PROVIDER_COVERAGE_GAP"
+        elif market_id is not None:
+            reason = f"{due_state}_SNAPSHOT_TARGETED_FOR_REFRESH"
+        else:
+            provider_league = ODDS_API_IO_COMPETITION_ALIASES[competition]
+            exact = []
+            kickoff_candidates = []
+            for event in events:
+                if _league_name_from_event(event) != provider_league:
+                    continue
+                try:
+                    event_kickoff = datetime.fromisoformat(
+                        str(event.get("date") or event.get("commence_time")).replace("Z", "+00:00")
+                    ).astimezone(UTC)
+                except (TypeError, ValueError):
+                    continue
+                if abs(event_kickoff - kickoff.astimezone(UTC)) > timedelta(minutes=10):
+                    continue
+                kickoff_candidates.append(event)
+                if _exact_odds_api_io_alias(
+                    canonical_name=home,
+                    provider_name=_name_from_event(event, "home"),
+                    provider_league_name=provider_league,
+                ) and _exact_odds_api_io_alias(
+                    canonical_name=away,
+                    provider_name=_name_from_event(event, "away"),
+                    provider_league_name=provider_league,
+                ):
+                    exact.append(event)
+            if exact:
+                reason = "PROVIDER_EVENT_KNOWN_NO_WH_SNAPSHOT"
+                event_id = _provider_id(exact[0])
+            elif kickoff_candidates:
+                reason = "EVENT_MAPPING_MISSING_EXACT_TEAM_ALIAS"
+            else:
+                reason = "PROVIDER_EVENT_UNAVAILABLE"
+        distribution[reason] += 1
+        targeted = fixture_id in due and competition in ODDS_API_IO_COMPETITION_ALIASES
+        if targeted:
+            targets.append(str(fixture_id))
+            freshness_gain += 1
+            missing_gain += int(
+                market_id is None and reason == "PROVIDER_EVENT_KNOWN_NO_WH_SNAPSHOT"
+            )
+        details.append(
+            {
+                "fixture_id": str(fixture_id),
+                "fixture": f"{home} v {away}",
+                "competition": competition,
+                "kickoff": kickoff.isoformat(),
+                "reason": reason,
+                "targeted": targeted,
+                "provider_event_id": event_id,
+            }
+        )
+    return {
+        "missing_reason_distribution": dict(sorted(distribution.items())),
+        "fixtures_targeted": len(targets),
+        "fixture_ids": targets,
+        "expected_wh_fixture_gain_max": missing_gain,
+        "expected_freshness_gain_max": freshness_gain,
+        "event_cache_observed_at": cache_observed_at.isoformat() if cache_observed_at else None,
+        "details": details,
+    }
+
+
 def build_product_refresh_plan(
     connection: psycopg.Connection[Any], *, as_of: datetime
 ) -> ProductRefreshPlan:
@@ -262,9 +653,27 @@ def build_product_refresh_plan(
     mappable = sum(
         competition in ODDS_API_IO_COMPETITION_ALIASES for _, competition, _ in market_due
     )
-    market_requests = 0 if not mappable else 1 + min(MAX_ODDS_BATCHES, ceil(mappable / 10))
     usage = _usage_today(connection)
-    highlightly_after = HIGHLIGHTLY_ALLOWANCE - usage["highlightly"] - fixture_units
+    forecast_gaps = _forecast_gap_diagnostics(connection, as_of=now, horizon_end=horizon_end)
+    history_capacity = max(
+        0,
+        HIGHLIGHTLY_ALLOWANCE - usage["highlightly"] - fixture_units - HIGHLIGHTLY_RESERVE,
+    )
+    history = _team_process_plan(
+        connection,
+        as_of=now,
+        horizon_end=horizon_end,
+        unit_capacity=history_capacity,
+    )
+    history_units = int(history["expected_units"])
+    wh_plan = _wh_root_cause_plan(connection, as_of=now, horizon_end=horizon_end)
+    market_targets = int(wh_plan["fixtures_targeted"])
+    if not market_targets and mappable:
+        market_targets = mappable
+    market_requests = (
+        0 if not market_targets else 1 + min(MAX_ODDS_BATCHES, ceil(market_targets / 10))
+    )
+    highlightly_after = HIGHLIGHTLY_ALLOWANCE - usage["highlightly"] - fixture_units - history_units
     odds_after = ODDS_API_IO_ALLOWANCE - usage["odds_api_io"] - market_requests
     return ProductRefreshPlan(
         now,
@@ -273,8 +682,8 @@ def build_product_refresh_plan(
         dates_due,
         fixture_units,
         fixture_units,
-        0,
-        0,
+        history_units,
+        history_units,
         len(market_due),
         mappable,
         market_requests,
@@ -284,6 +693,16 @@ def build_product_refresh_plan(
         highlightly_after,
         odds_after,
         highlightly_after >= HIGHLIGHTLY_RESERVE and odds_after >= ODDS_API_IO_RESERVE,
+        {
+            "forecast_gaps": forecast_gaps,
+            "history": history,
+            "market": wh_plan,
+            "decision_evidence": {
+                "existing_m9_minimum_feq": M9_MINIMUM_FEQ,
+                "threshold_changes": 0,
+                "expected_decision_ready_gain_max": history["expected_decision_ready_gain_max"],
+            },
+        },
     )
 
 
@@ -490,6 +909,66 @@ def _code_commit() -> str:
         ).stdout.strip()
     except (OSError, subprocess.CalledProcessError):
         return "deployed-commit-unavailable"
+
+
+def _refresh_team_process_evidence(
+    connection: psycopg.Connection[Any],
+    executor: BootstrapExecutor,
+    plan: ProductRefreshPlan,
+) -> dict[str, object]:
+    history = dict(plan.diagnostics.get("history", {}))
+    provider_ids = [str(value) for value in history.get("provider_fixture_ids", [])]
+    ingestion = HistoricalIngestionService(connection)
+    outcomes = []
+    for provider_fixture_id in provider_ids:
+        row = connection.execute(
+            """SELECT fixture.id FROM provider_entity_mappings mapping
+               JOIN fixtures fixture ON fixture.id=mapping.fixture_id
+               WHERE mapping.provider='highlightly' AND mapping.entity_type='FIXTURE'
+                 AND mapping.provider_entity_id=%s AND mapping.valid_to IS NULL
+                 AND fixture.fixture_status='COMPLETED'""",
+            (provider_fixture_id,),
+        ).fetchone()
+        if row is None:
+            outcomes.append(
+                {
+                    "provider_fixture_id": provider_fixture_id,
+                    "state": "SKIPPED",
+                    "reason": "CANONICAL_COMPLETED_FIXTURE_MAPPING_MISSING",
+                }
+            )
+            continue
+        result = executor.highlightly.statistics(
+            provider_fixture_id, mode=AcquisitionMode.FREE_ONLY
+        )
+        outcome = {
+            "provider_fixture_id": provider_fixture_id,
+            "fixture_id": str(row[0]),
+            "state": result.status.value,
+            "cache": result.cache_state.value,
+            "units": result.request_units,
+            "observations_added": 0,
+        }
+        if result.status in SUCCESS_STATES:
+            outcome["observations_added"] = ingestion.ingest_completed_statistics(
+                fixture_id=row[0],
+                provider="highlightly",
+                provider_fixture_id=provider_fixture_id,
+                statistics_payload=result.payload,
+                observed_at=result.observed_at,
+            )
+        outcomes.append(outcome)
+    return {
+        "planned_requests": len(provider_ids),
+        "executed_records": len(outcomes),
+        "units": sum(int(item.get("units", 0)) for item in outcomes),
+        "cache_hits": sum(item.get("cache") == CacheState.HIT.value for item in outcomes),
+        "observations_added": sum(int(item.get("observations_added", 0)) for item in outcomes),
+        "outcomes": outcomes,
+        "result_only_requests": 0,
+        "lineup_requests": 0,
+        "player_box_requests": 0,
+    }
 
 
 def _materialize_forecasts(
@@ -703,13 +1182,16 @@ def _coverage_metrics(
                       competition.canonical_name AS competition,
                       home.canonical_name AS home_team, away.canonical_name AS away_team,
                       prediction.id AS prediction_id,
+                      prediction.feq_snapshot,
                       COALESCE(artifact.fitting_configuration->>'route_label',
                         CASE WHEN artifact.model_variant = 'DIXON_COLES' THEN %s
                              WHEN artifact.model_variant = 'INDEPENDENT_POISSON' THEN %s END
                       ) AS route_label,
-                      market.id AS market_id, market.completion_state,
+                      market.id AS market_id, market.evidence_state,
+                      market.completion_state,
                       market.evidence_quality_state, market.overround_state,
-                      market.provider_updated_at, market.retrieved_at,
+                      market.provider_updated_at, market.observed_at AS market_observed_at,
+                      market.retrieved_at,
                       EXISTS (SELECT 1 FROM market_intelligence_snapshots intelligence
                               WHERE intelligence.fixture_id = fixture.id
                                 AND intelligence.comparison_scope = 'SHADOW'
@@ -718,6 +1200,10 @@ def _coverage_metrics(
                       EXISTS (SELECT 1 FROM decision_snapshots decision
                               WHERE decision.fixture_id = fixture.id AND decision.mode = 'SHADOW'
                                 AND decision.decided_at >= %s) AS decided,
+                      decision.state AS decision_state,
+                      decision.reason_codes AS decision_reason_codes,
+                      decision.feq AS decision_feq,
+                      decision.baq AS decision_baq,
                       (SELECT count(*) FROM fixture_current_results result
                        JOIN fixtures past ON past.id = result.fixture_id
                        WHERE past.kickoff_at < fixture.kickoff_at
@@ -736,14 +1222,22 @@ def _coverage_metrics(
                       feature.id IS NOT NULL AS schedule_state,
                       context.id IS NOT NULL AS context_state,
                       EXISTS (SELECT 1 FROM expected_xi_snapshots xi
-                              WHERE xi.fixture_id = fixture.id) AS xi_available
+                              WHERE xi.fixture_id = fixture.id) AS xi_available,
+                      EXISTS (SELECT 1 FROM provider_entity_mappings mapping
+                              WHERE mapping.provider='highlightly' AND mapping.entity_type='TEAM'
+                                AND mapping.team_id=fixture.home_team_id
+                                AND mapping.valid_to IS NULL) AS home_identity_mapped,
+                      EXISTS (SELECT 1 FROM provider_entity_mappings mapping
+                              WHERE mapping.provider='highlightly' AND mapping.entity_type='TEAM'
+                                AND mapping.team_id=fixture.away_team_id
+                                AND mapping.valid_to IS NULL) AS away_identity_mapped
                FROM fixtures fixture
                JOIN competition_seasons season ON season.id = fixture.competition_season_id
                JOIN competitions competition ON competition.id = season.competition_id
                JOIN teams home ON home.id = fixture.home_team_id
                JOIN teams away ON away.id = fixture.away_team_id
                LEFT JOIN LATERAL (
-                 SELECT value.id, value.model_artifact_id
+                 SELECT value.id, value.model_artifact_id, value.feq_snapshot
                  FROM prediction_snapshots value
                  JOIN model_artifacts candidate ON candidate.id = value.model_artifact_id
                  WHERE value.fixture_id = fixture.id AND value.registry_role = 'CHALLENGER'
@@ -765,6 +1259,11 @@ def _coverage_metrics(
                  SELECT id FROM fixture_context_snapshots WHERE fixture_id = fixture.id
                  ORDER BY prediction_timestamp DESC, created_at DESC LIMIT 1
                ) context ON TRUE
+               LEFT JOIN LATERAL (
+                 SELECT state,reason_codes,feq,baq FROM decision_snapshots
+                 WHERE fixture_id=fixture.id AND mode='SHADOW' AND decided_at >= %s
+                 ORDER BY decided_at DESC,created_at DESC,id DESC LIMIT 1
+               ) decision ON TRUE
                WHERE competition.canonical_name = ANY(%s)
                  AND fixture.fixture_status IN ('SCHEDULED','POSTPONED')
                  AND fixture.kickoff_at > %s AND fixture.kickoff_at <= %s
@@ -775,6 +1274,7 @@ def _coverage_metrics(
                 as_of,
                 as_of,
                 TEAM_SPECIFIC_ROUTE,
+                as_of,
                 list(target.canonical_name for target in TARGETS),
                 as_of,
                 horizon_end,
@@ -782,6 +1282,11 @@ def _coverage_metrics(
         )
         fixtures = [dict(row) for row in cursor.fetchall()]
     freshness = Counter()
+    feq_blockers = Counter()
+    baq_blockers = Counter()
+    decision_states = Counter()
+    decision_reasons = Counter()
+    last5_root_causes = Counter()
     admissible_wh = 0
     policy = FreshnessPolicy()
     for fixture in fixtures:
@@ -797,14 +1302,70 @@ def _coverage_metrics(
         )
         freshness[state.value if fixture["market_id"] else "UNAVAILABLE"] += 1
         fixture["market_freshness"] = state.value if fixture["market_id"] else "UNAVAILABLE"
-        admissible = bool(
-            fixture["market_id"]
-            and state in {FreshnessState.FRESH, FreshnessState.AGING}
-            and fixture["completion_state"] == "COMPLETE"
-            and fixture["evidence_quality_state"] in {"SINGLE_SOURCE", "CONSISTENT"}
-            and fixture["overround_state"] == "NORMAL"
+        feq = (
+            ShadowService._product_feq(fixture["feq_snapshot"] or {})
+            if fixture["prediction_id"]
+            else None
         )
+        feq_components = {
+            dimension: _mean_feq_dimension(fixture["feq_snapshot"] or {}, dimension)
+            for dimension in ("history", "team_process", "advanced", "schedule")
+        }
+        for dimension in ("history", "team_process", "schedule"):
+            value = feq_components[dimension]
+            if value is None or value < 100:
+                feq_blockers[dimension] += 1
+        baq = assess_baq(
+            evidence_state=(
+                WilliamHillEvidenceState(fixture["evidence_state"])
+                if fixture["market_id"]
+                else WilliamHillEvidenceState.UNAVAILABLE
+            ),
+            freshness_state=state,
+            completion_state=(
+                CompletionState(fixture["completion_state"])
+                if fixture["market_id"]
+                else CompletionState.INCOMPLETE
+            ),
+            identity_valid=bool(fixture["market_id"]),
+            consistency_state=(
+                EvidenceQualityState(fixture["evidence_quality_state"])
+                if fixture["market_id"]
+                else EvidenceQualityState.INCOMPLETE
+            ),
+            timestamp_integrity=bool(
+                not fixture["market_id"] or fixture["market_observed_at"] <= as_of
+            ),
+            overround_valid=fixture["overround_state"] == "NORMAL",
+        )
+        baq_blockers.update(item.value for item in baq.blockers)
+        admissible = bool(not baq.blockers and baq.score >= 70)
         fixture["wh_admissible"] = admissible
+        fixture["feq"] = feq
+        fixture["feq_components"] = feq_components
+        fixture["baq"] = baq.score
+        fixture["baq_components"] = baq.components
+        fixture["baq_blockers"] = [item.value for item in baq.blockers]
+        fixture["decision_ready"] = bool(
+            fixture["prediction_id"]
+            and feq is not None
+            and feq >= M9_MINIMUM_FEQ
+            and admissible
+            and fixture["compared"]
+        )
+        if fixture["decision_state"]:
+            decision_states[str(fixture["decision_state"])] += 1
+        decision_reasons.update(str(item) for item in (fixture["decision_reason_codes"] or []))
+        for side in ("home", "away"):
+            if int(fixture[f"{side}_history"]) >= 5:
+                continue
+            cause = (
+                "IDENTITY_MAPPING_MISSING"
+                if not fixture[f"{side}_identity_mapped"]
+                else "CANONICAL_HISTORY_DEPTH_LT5"
+            )
+            last5_root_causes[cause] += 1
+            fixture[f"{side}_last5_gap_reason"] = cause
         admissible_wh += int(admissible)
     persisted = len(fixtures)
     forecast = sum(item["prediction_id"] is not None for item in fixtures)
@@ -821,10 +1382,41 @@ def _coverage_metrics(
     schedule = sum(bool(item["schedule_state"]) for item in fixtures)
     context = sum(bool(item["context_state"]) for item in fixtures)
     xi = sum(bool(item["xi_available"]) for item in fixtures)
-    unresolved = Counter(item.reason for item in expected_items if item.fixture_id is None)
-    forecast_unavailable = Counter(
-        "FORECAST_NOT_MATERIALIZED" for item in fixtures if item["prediction_id"] is None
+    useful_history = sum(
+        bool(item["prediction_id"])
+        and int(item["home_history"]) >= 5
+        and int(item["away_history"]) >= 5
+        for item in fixtures
     )
+    forecast_wh = sum(
+        bool(item["prediction_id"]) and bool(item["wh_admissible"]) for item in fixtures
+    )
+    forecast_wh_comparison = sum(
+        bool(item["prediction_id"]) and bool(item["wh_admissible"]) and bool(item["compared"])
+        for item in fixtures
+    )
+    decision_ready = sum(bool(item["decision_ready"]) for item in fixtures)
+    unresolved = Counter(item.reason for item in expected_items if item.fixture_id is None)
+    forecast_diagnostics = _forecast_gap_diagnostics(
+        connection, as_of=as_of, horizon_end=horizon_end
+    )
+    forecast_reason_by_fixture = {
+        item["fixture_id"]: item["reason"]
+        for item in forecast_diagnostics["details"]  # type: ignore[index]
+    }
+    forecast_unavailable = Counter()
+    for item in fixtures:
+        if item["prediction_id"] is None:
+            reason = forecast_reason_by_fixture.get(str(item["id"]), "FORECAST_NOT_MATERIALIZED")
+            item["forecast_unavailable_reason"] = reason
+            forecast_unavailable[reason] += 1
+    wh_diagnostics = _wh_root_cause_plan(connection, as_of=as_of, horizon_end=horizon_end)
+    wh_reason_by_fixture = {
+        item["fixture_id"]: item["reason"]
+        for item in wh_diagnostics["details"]  # type: ignore[index]
+    }
+    for item in fixtures:
+        item["wh_reason"] = wh_reason_by_fixture.get(str(item["id"]), "UNCLASSIFIED")
     competition_expected = Counter(item.competition_name for item in expected_items)
     competition_persisted = Counter(
         item.competition_name for item in expected_items if item.fixture_id is not None
@@ -882,6 +1474,7 @@ def _coverage_metrics(
             "denominator": persisted,
             "percent": _percentage(forecast, persisted),
             "unavailable": dict(sorted(forecast_unavailable.items())),
+            "diagnostics": forecast_diagnostics,
         },
         "team_specific_coverage": {
             "numerator": team_specific,
@@ -898,6 +1491,7 @@ def _coverage_metrics(
             "denominator": persisted,
             "percent": _percentage(admissible_wh, persisted),
             "freshness": dict(sorted(freshness.items())),
+            "diagnostics": wh_diagnostics,
         },
         "comparison_coverage": {
             "numerator": comparisons,
@@ -909,6 +1503,25 @@ def _coverage_metrics(
             "denominator": persisted,
             "percent": _percentage(decisions, persisted),
         },
+        "decision_states": dict(sorted(decision_states.items())),
+        "decision_reason_distribution": dict(sorted(decision_reasons.items())),
+        "decision_ready_coverage": {
+            "numerator": decision_ready,
+            "denominator": persisted,
+            "percent": _percentage(decision_ready, persisted),
+            "definition": "FORECAST_AND_FEQ_GTE_70_AND_ADMISSIBLE_BAQ_AND_COMPARISON",
+        },
+        "decision_package_funnel": {
+            "A_fixture": persisted,
+            "B_fixture_forecast": forecast,
+            "C_forecast_useful_history": useful_history,
+            "D_forecast_admissible_wh": forecast_wh,
+            "E_forecast_wh_comparison": forecast_wh_comparison,
+            "F_currently_achievable_full_package": decision_ready,
+            "xi_optional_under_current_policy": True,
+        },
+        "feq_component_blockers": dict(sorted(feq_blockers.items())),
+        "baq_component_blockers": dict(sorted(baq_blockers.items())),
         "opportunity_fixtures": int(opportunity_count),
         "analysis": {
             "last5_home": last5_home,
@@ -920,6 +1533,7 @@ def _coverage_metrics(
             "xi": xi,
             "denominator": persisted,
             "rich_analysis_percent": _percentage(last5_both, persisted),
+            "last5_root_causes": dict(sorted(last5_root_causes.items())),
         },
         "by_date_competition": [
             {"date": day, "competition": competition, "fixtures": count}
@@ -953,6 +1567,16 @@ def _persist_refresh_run(
         for item in operations
         if item["provider"] == "highlightly" and item["operation"] == "matches"
     )
+    history_requests = sum(
+        int(item["records"])
+        for item in operations
+        if item["provider"] == "highlightly" and item["operation"] == "statistics"
+    )
+    history_units = sum(
+        int(item["units"])
+        for item in operations
+        if item["provider"] == "highlightly" and item["operation"] == "statistics"
+    )
     market_requests = sum(
         int(item["records"]) for item in operations if item["provider"] == "odds_api_io"
     )
@@ -977,7 +1601,7 @@ def _persist_refresh_run(
             horizon_start, horizon_end, fixture_requests, fixture_units,
             history_requests, history_units, market_requests, market_units,
             coverage_metrics, provider_usage, warnings, monetary_cost_gbp, content_hash)
-           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0,0,%s,%s,%s,%s,%s,0,%s)""",
+           VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,0,%s)""",
         (
             run_id,
             trigger_source,
@@ -989,6 +1613,8 @@ def _persist_refresh_run(
             plan.horizon_end,
             fixture_requests,
             fixture_units,
+            history_requests,
+            history_units,
             market_requests,
             market_units,
             Jsonb(_json_safe(coverage)),
@@ -1036,6 +1662,7 @@ def execute_product_refresh(
         raise RuntimeError("ODDS_API_IO_KEY is not configured")
     executor = BootstrapExecutor(connection, environment)
     items, fixture_result, warnings = _refresh_fixture_horizon(connection, executor, plan)
+    history_result = _refresh_team_process_evidence(connection, executor, plan)
     forecast_result = _materialize_forecasts(
         connection, as_of=started, horizon_end=plan.horizon_end
     )
@@ -1080,6 +1707,7 @@ def execute_product_refresh(
         "policy_version": PRODUCT_REFRESH_POLICY_VERSION,
         "plan": plan.serializable(),
         "fixture_refresh": fixture_result,
+        "targeted_history": history_result,
         "forecast_materialization": forecast_result,
         "market_snapshots_persisted": market_snapshots,
         "product_evidence": product_evidence,
@@ -1087,8 +1715,8 @@ def execute_product_refresh(
         "coverage": coverage,
         "provider_usage": provider_usage,
         "warnings": warnings,
-        "history_requests": 0,
-        "history_units": 0,
+        "history_requests": history_result["executed_records"],
+        "history_units": history_result["units"],
         "ai_calls": 0,
         "automatic_bets": 0,
         "production_champion_promotions": 0,
