@@ -94,6 +94,12 @@ def test_product_reads_keep_fixtures_visible_without_forecast_or_market() -> Non
     assert "unique(fixtures.data.map((fixture) => fixture.competition))" in today
     assert "competitions.map" in controls
     assert "analysed" in today and "market-priced" in today
+    assert (
+        'fixture.marketAvailable ? "William Hill available" : "Market unavailable"'
+        in (
+            ROOT / "apps" / "web" / "src" / "components" / "fixture-intelligence-card.tsx"
+        ).read_text()
+    )
 
 
 def test_refresh_uses_london_seven_day_dates_and_global_pagination() -> None:
