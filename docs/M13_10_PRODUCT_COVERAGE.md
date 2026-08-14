@@ -21,10 +21,12 @@ let William Hill define product coverage.
 ## Horizon and completeness
 
 The product horizon is execution time through seven days ahead, inclusive of
-the execution date. Fixture discovery uses Highlightly's date route with
-bounded pagination of at most five 100-row pages per date. Every provider row
-is first filtered by exact governed league ID and exact canonical league name.
-No substring or fuzzy competition matching is permitted.
+the execution date. Fixture discovery uses exactly one bounded 100-row
+Highlightly request for each governed league and date: five requests per date,
+40 requests at most. This avoids unrelated global-feed pagination while keeping
+the same protected ceiling. Every provider row is checked against exact
+governed league ID and exact canonical league name. No substring or fuzzy
+competition matching is permitted.
 
 The latest append-only `product_refresh_runs` and `product_refresh_items` rows
 retain the provider-visible denominator, canonical fixture link, exact identity

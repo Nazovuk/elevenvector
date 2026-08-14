@@ -8,8 +8,8 @@ from uuid import uuid4
 
 from elevenvector_quantitative.bootstrap import TARGETS
 from elevenvector_quantitative.product_refresh import (
+    FIXTURE_REQUESTS_PER_DATE,
     HIGHLIGHTLY_RESERVE,
-    MAX_FIXTURE_PAGES_PER_DATE,
     PRODUCT_HORIZON_DAYS,
     build_product_refresh_plan,
 )
@@ -45,6 +45,7 @@ class _PlanConnection:
 
     def execute(self, sql: str, _params: object = None) -> _Result:
         if "FROM product_refresh_runs" in sql:
+            assert "status = 'COMPLETED'" in sql
             return _Result(one=self.recent)
         if "FROM usage_ledger" in sql:
             return _Result(rows=self.usage)
@@ -69,10 +70,24 @@ def test_plan_is_bounded_and_blocks_highlightly_reserve_pressure() -> None:
         _PlanConnection(usage=[("highlightly", 41)]),  # type: ignore[arg-type]
         as_of=now,
     )
-    assert plan.fixture_requests_max == (PRODUCT_HORIZON_DAYS + 1) * MAX_FIXTURE_PAGES_PER_DATE
+    assert plan.fixture_requests_max == (PRODUCT_HORIZON_DAYS + 1) * FIXTURE_REQUESTS_PER_DATE
     assert plan.highlightly_allowance_after < HIGHLIGHTLY_RESERVE
     assert not plan.allowed
     assert plan.serializable()["expected_monetary_cost_gbp"] == "0.00"
+
+
+def test_completed_refresh_reuses_schedule_but_league_scoped_discovery_is_explicit() -> None:
+    now = datetime(2026, 8, 14, 9, tzinfo=UTC)
+    plan = build_product_refresh_plan(
+        _PlanConnection(recent=(now - timedelta(minutes=5), now + timedelta(days=7))),  # type: ignore[arg-type]
+        as_of=now,
+    )
+    source = (
+        ROOT / "python" / "src" / "elevenvector_quantitative" / "product_refresh.py"
+    ).read_text(encoding="utf-8")
+    assert plan.fixture_requests_max == 0
+    assert "league_id=target.highlightly_league_id" in source
+    assert "FIXTURE_COMPETITION_DATE_BOUND_EXCEEDED" in source
 
 
 def test_fresh_market_needs_no_request_but_aging_market_is_selectively_due() -> None:
