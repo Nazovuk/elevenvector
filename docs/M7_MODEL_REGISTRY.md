@@ -40,6 +40,14 @@ promoted. Separate executable schema versions describe the new contracts.
 
 ## M6 bridges and compatibility
 
+M13.13 adds one versioned compatibility rule for the unchanged M5 input
+contract. A `MODEL_BASIC` `goal-model-v1.0.0` artifact may serve a
+`MODEL_BROAD` feature snapshot because Broad-only process fields affect FEQ but
+do not enter that model's fitted input vector. The prediction remains
+`MODEL_BROAD`, and diagnostics must distinguish model inputs from supporting
+evidence. All other class pairs remain exact and fail closed. See
+`M13_13_BROAD_EVIDENCE_ROUTING.md`.
+
 The model bridge validates M6 report identity, feature/data/model versions,
 selected hyperparameters, dataset fingerprint and final-holdout sufficiency.
 An ordinary insufficient report may create only `RESEARCH_ONLY` artifacts. A

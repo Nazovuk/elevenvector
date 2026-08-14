@@ -110,7 +110,7 @@ interface FixtureRow extends QueryResultRow {
   data_class: string | null;
   prediction_stage: string | null;
   prediction_role: string | null;
-  route_label: "Team-specific" | "Pooled baseline" | null;
+  route_label: "Team-specific" | "Team-specific · Broad evidence" | "Pooled baseline" | "Pooled baseline · Broad evidence" | null;
   wh_state: string | null;
   market_freshness: string | null;
   decision_state: string | null;
@@ -208,7 +208,12 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
              WHEN NOT EXISTS (
                SELECT 1 FROM model_artifacts artifact
                WHERE artifact.status IN ('SHADOW_ELIGIBLE','PRODUCTION_ELIGIBLE')
-                 AND artifact.data_class = feature.data_class
+                 AND (
+                   artifact.data_class = feature.data_class
+                   OR (artifact.data_class = 'MODEL_BASIC'
+                       AND feature.data_class = 'MODEL_BROAD'
+                       AND artifact.model_specification_version = 'goal-model-v1.0.0')
+                 )
                  AND artifact.prediction_stage = 'EARLY'
              ) THEN 'NO_COMPATIBLE_SHADOW_ARTIFACT'
              ELSE 'FORECAST_NOT_CAPTURED'
@@ -220,9 +225,11 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
   JOIN teams AS away ON away.id = fixture.away_team_id
   LEFT JOIN LATERAL (
     SELECT prediction.data_class, prediction.prediction_stage, prediction.registry_role,
-           CASE WHEN artifact.fitting_configuration->>'route_kind' =
+           (CASE WHEN artifact.fitting_configuration->>'route_kind' =
                           'DIXON_COLES_TEAM_SPECIFIC_STRICT'
-                THEN 'Team-specific' ELSE 'Pooled baseline' END AS route_label,
+                 THEN 'Team-specific' ELSE 'Pooled baseline' END) ||
+           (CASE WHEN prediction.data_class = 'MODEL_BROAD'
+                 THEN ' · Broad evidence' ELSE '' END) AS route_label,
            CASE WHEN calibrated_probabilities IS NULL THEN 'RAW' ELSE 'CALIBRATED' END AS probability_source,
            COALESCE(calibrated_probabilities, raw_probabilities) AS probabilities,
            raw_lambdas
@@ -953,6 +960,7 @@ interface PredictionRow extends QueryResultRow {
   model_variant: string;
   fitted_parameters: Record<string, unknown>;
   fitting_configuration: Record<string, unknown>;
+  model_diagnostics: Record<string, unknown>;
   xi_adjustments: Record<string, number> | null;
   context_adjustments: Record<string, number> | null;
 }
@@ -1304,6 +1312,7 @@ export async function getFixtureDetail(
                 prediction.prediction_stage, prediction.registry_role,
                 calibration_state, raw_probabilities, calibrated_probabilities,
                 raw_lambdas, prediction.data_class, feq_snapshot,
+                prediction.model_diagnostics,
                 prediction.model_specification_version,
                 prediction.model_artifact_id::text,
                 artifact.fitting_configuration->>'fit_sample_count' AS fit_sample_count,
@@ -1374,15 +1383,16 @@ export async function getFixtureDetail(
         fitSampleCount: numberOrNull(predictionRow.fit_sample_count),
         evidenceClassification: predictionRow.evidence_classification,
         selectionBasis: predictionRow.selection_basis,
-        routeLabel: predictionRow.route_label ?? (
+        routeLabel: `${predictionRow.route_label ?? (
           predictionRow.model_variant === "DIXON_COLES"
             ? "Dixon–Coles · Team-specific"
             : "Independent Poisson · Pooled baseline"
-        ),
+        )}${predictionRow.data_class === "MODEL_BROAD" ? " · Broad evidence" : ""}`,
         featureSnapshotId: predictionRow.feature_snapshot_id,
         artifactVariant: predictionRow.model_variant,
         fittedParameters: predictionRow.fitted_parameters,
         fittingConfiguration: predictionRow.fitting_configuration,
+        modelDiagnostics: predictionRow.model_diagnostics,
         xiAdjustments: predictionRow.xi_adjustments,
         contextAdjustments: predictionRow.context_adjustments,
       }

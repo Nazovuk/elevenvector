@@ -1039,8 +1039,6 @@ def _materialize_forecasts(
         result = None
         compatibility_reasons = []
         for artifact in artifacts:
-            if artifact.data_class is not feature.data_class:
-                continue
             try:
                 result = infer_with_artifact(
                     artifact,

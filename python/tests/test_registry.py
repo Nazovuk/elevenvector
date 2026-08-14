@@ -39,6 +39,7 @@ from elevenvector_quantitative.registry import (
     evaluate_promotion,
     infer_with_artifact,
     model_artifact_from_m6,
+    model_artifact_supports_feature_snapshot,
 )
 from elevenvector_quantitative.research import FittedGoalParameters
 
@@ -386,6 +387,65 @@ def test_artifact_inference_requires_exact_feature_and_data_compatibility() -> N
     with pytest.raises(CompatibilityError, match="specification"):
         infer_with_artifact(
             replace(artifact, model_specification_version="goal-model-v9.0.0"),
+            feature_snapshot(),
+            competition_id=COMPETITION_ID,
+            home_team_id=HOME_TEAM_ID,
+            away_team_id=AWAY_TEAM_ID,
+        )
+
+
+def test_broad_evidence_reuses_identical_b3_inputs_without_downgrade() -> None:
+    artifact = model_artifact(status=ArtifactStatus.SHADOW_ELIGIBLE)
+    basic = feature_snapshot()
+    broad = feature_snapshot(data_class=DataClass.MODEL_BROAD)
+    assert model_artifact_supports_feature_snapshot(artifact, broad)
+
+    basic_result = infer_with_artifact(
+        artifact,
+        basic,
+        competition_id=COMPETITION_ID,
+        home_team_id=HOME_TEAM_ID,
+        away_team_id=AWAY_TEAM_ID,
+    )
+    broad_result = infer_with_artifact(
+        artifact,
+        broad,
+        competition_id=COMPETITION_ID,
+        home_team_id=HOME_TEAM_ID,
+        away_team_id=AWAY_TEAM_ID,
+    )
+    assert broad_result.data_class is DataClass.MODEL_BROAD
+    assert basic_result.lambda_home == broad_result.lambda_home
+    assert basic_result.lambda_away == broad_result.lambda_away
+    assert basic_result.one_x_two == broad_result.one_x_two
+    assert basic_result.btts == broad_result.btts
+    assert basic_result.over_under_2_5 == broad_result.over_under_2_5
+
+    application = apply_calibrators(broad_result, artifact)
+    snapshot = build_prediction_snapshot(
+        feature_snapshot_id=FEATURE_SNAPSHOT_ID,
+        feature_snapshot=broad,
+        model_artifact=artifact,
+        result=broad_result,
+        calibration=application,
+        calibrators=CalibrationBundle(),
+        registry_role=RegistryRole.CHALLENGER,
+        code_commit="m13-13-test",
+    )
+    assert snapshot.data_class is DataClass.MODEL_BROAD
+    provenance = snapshot.model_diagnostics["evidence_compatibility"]
+    assert provenance["artifact_data_class"] == "MODEL_BASIC"
+    assert provenance["prediction_data_class"] == "MODEL_BROAD"
+    assert provenance["supporting_football_evidence"] == ["shots", "possession", "passing"]
+    assert provenance["supporting_evidence_consumed_by_model"] is False
+
+
+def test_broad_compatibility_is_narrow_and_cannot_relabel_other_classes() -> None:
+    broad_artifact = model_artifact(data_class=DataClass.MODEL_BROAD)
+    assert not model_artifact_supports_feature_snapshot(broad_artifact, feature_snapshot())
+    with pytest.raises(CompatibilityError, match="data class"):
+        infer_with_artifact(
+            broad_artifact,
             feature_snapshot(),
             competition_id=COMPETITION_ID,
             home_team_id=HOME_TEAM_ID,

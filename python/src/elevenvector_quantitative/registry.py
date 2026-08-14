@@ -57,6 +57,7 @@ CALIBRATION_ARTIFACT_SCHEMA_VERSION = "calibration-artifact-v1.0.0"
 REGISTRY_POLICY_VERSION = "registry-policy-v1.0.0"
 PROMOTION_POLICY_VERSION = "promotion-policy-v1.0.0"
 PREDICTION_SNAPSHOT_SCHEMA_VERSION = "prediction-snapshot-v1.0.0"
+BROAD_EVIDENCE_COMPATIBILITY_POLICY_VERSION = "broad-evidence-compatibility-v1.0.0"
 ARTIFACT_NAMESPACE = UUID("7c9304d7-940e-508a-80dd-a307cd10efca")
 PROBABILITY_TOLERANCE = 1e-10
 INSUFFICIENT_HISTORY_STATE = "INSUFFICIENT_REAL_HISTORY_FOR_MODEL_SELECTION"
@@ -840,6 +841,25 @@ def _artifact_number_map(artifact: ModelArtifact, key: str) -> dict[str, float]:
     return result
 
 
+def model_artifact_supports_feature_snapshot(
+    artifact: ModelArtifact, feature_snapshot: FeatureSnapshot
+) -> bool:
+    """Return governed M5 input compatibility without changing evidence class.
+
+    MODEL_BROAD adds process evidence used by M4 FEQ, but goal-model-v1.0.0
+    inference reads only the artifact's fitted competition and team parameters.
+    A Basic artifact can therefore serve a Broad snapshot under this explicit
+    policy. Rich and Degraded remain exact-class only.
+    """
+    if feature_snapshot.data_class is artifact.data_class:
+        return True
+    return (
+        artifact.data_class is DataClass.MODEL_BASIC
+        and feature_snapshot.data_class is DataClass.MODEL_BROAD
+        and artifact.model_specification_version == GOAL_MODEL_SPECIFICATION_VERSION
+    )
+
+
 def infer_with_artifact(
     artifact: ModelArtifact,
     feature_snapshot: FeatureSnapshot,
@@ -854,7 +874,7 @@ def infer_with_artifact(
         raise CompatibilityError("feature schema is incompatible with model artifact")
     if feature_snapshot.data_contract_version != artifact.data_contract_version:
         raise CompatibilityError("data contract is incompatible with model artifact")
-    if feature_snapshot.data_class is not artifact.data_class:
+    if not model_artifact_supports_feature_snapshot(artifact, feature_snapshot):
         raise CompatibilityError("data class is incompatible with model artifact")
     if feature_snapshot.prediction_stage is not artifact.prediction_stage:
         raise CompatibilityError("prediction stage is incompatible with model artifact")
@@ -877,7 +897,9 @@ def infer_with_artifact(
         home_defence_log_strength=defence[keys[1]],
         away_attack_log_strength=attack[keys[2]],
         away_defence_log_strength=defence[keys[2]],
-        data_class=artifact.data_class,
+        # Preserve the evidence class. This is compatibility, never a Broad-to-Basic
+        # relabel or a claim that process evidence entered the B3 input vector.
+        data_class=feature_snapshot.data_class,
         configuration_version=artifact.fitting_configuration.get(
             "goal_model_configuration_version", GOAL_MODEL_CONFIGURATION_VERSION
         ),
@@ -906,8 +928,10 @@ def build_prediction_snapshot(
         raise RegistryError("feature snapshot content hash is required")
     if result.model_specification_version != model_artifact.model_specification_version:
         raise CompatibilityError("prediction result model specification mismatch")
-    if result.data_class is not model_artifact.data_class:
+    if result.data_class is not feature_snapshot.data_class:
         raise CompatibilityError("prediction result data class mismatch")
+    if not model_artifact_supports_feature_snapshot(model_artifact, feature_snapshot):
+        raise CompatibilityError("data class is incompatible with model artifact")
     if feature_snapshot.feature_schema_version != model_artifact.feature_schema_version:
         raise CompatibilityError("feature schema is incompatible with model artifact")
     if feature_snapshot.data_contract_version != model_artifact.data_contract_version:
@@ -956,6 +980,26 @@ def build_prediction_snapshot(
             "score_grid_max": result.score_grid_max,
             "omitted_joint_tail_probability": result.omitted_joint_tail_probability,
             "normalization_residual": result.normalization_residual,
+            "evidence_compatibility": {
+                "policy_version": BROAD_EVIDENCE_COMPATIBILITY_POLICY_VERSION,
+                "artifact_data_class": model_artifact.data_class.value,
+                "prediction_data_class": feature_snapshot.data_class.value,
+                "model_inputs": [
+                    "competition_intercept",
+                    "home_advantage",
+                    "home_team_attack",
+                    "home_team_defence",
+                    "away_team_attack",
+                    "away_team_defence",
+                    "dixon_coles_rho",
+                ],
+                "supporting_football_evidence": (
+                    ["shots", "possession", "passing"]
+                    if feature_snapshot.data_class is DataClass.MODEL_BROAD
+                    else []
+                ),
+                "supporting_evidence_consumed_by_model": False,
+            },
         },
         "calibration_artifact_ids": {
             domain.value: str(artifact.id)

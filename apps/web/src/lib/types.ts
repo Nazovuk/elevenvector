@@ -17,7 +17,7 @@ export interface DailyFixture {
   dataClass: string | null;
   predictionStage: string | null;
   predictionRole: string | null;
-  routeLabel: "Team-specific" | "Pooled baseline" | null;
+  routeLabel: "Team-specific" | "Team-specific · Broad evidence" | "Pooled baseline" | "Pooled baseline · Broad evidence" | null;
   whState: string;
   marketFreshness: string | null;
   decisionState: string;
@@ -64,6 +64,7 @@ export interface PredictionView {
   artifactVariant: string;
   fittedParameters: Record<string, unknown>;
   fittingConfiguration: Record<string, unknown>;
+  modelDiagnostics: Record<string, unknown>;
   xiAdjustments: Record<string, number> | null;
   contextAdjustments: Record<string, number> | null;
 }

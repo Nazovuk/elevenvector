@@ -282,11 +282,32 @@ def test_shadow_cards_expose_compact_route_without_registry_or_artifact_terms() 
     card = (
         ROOT / "apps" / "web" / "src" / "components" / "fixture-intelligence-card.tsx"
     ).read_text(encoding="utf-8")
-    assert "THEN 'Team-specific' ELSE 'Pooled baseline' END AS route_label" in database
+    assert "THEN 'Team-specific' ELSE 'Pooled baseline' END" in database
+    assert "THEN ' · Broad evidence' ELSE '' END" in database
     assert "fixture.routeLabel" in card
     assert "fixture.probabilities" in card
     assert "artifactId" not in card
     assert "registryRole" not in card
+
+
+def test_broad_refresh_uses_governed_compatibility_and_never_networks_for_routing() -> None:
+    refresh = (
+        ROOT / "python" / "src" / "elevenvector_quantitative" / "product_refresh.py"
+    ).read_text(encoding="utf-8")
+    registry = (ROOT / "python" / "src" / "elevenvector_quantitative" / "registry.py").read_text(
+        encoding="utf-8"
+    )
+    shadow = (ROOT / "python" / "src" / "elevenvector_quantitative" / "shadow.py").read_text(
+        encoding="utf-8"
+    )
+    drawer = (ROOT / "apps" / "web" / "src" / "components" / "match-intelligence.tsx").read_text(
+        encoding="utf-8"
+    )
+    assert "artifact.data_class is not feature.data_class" not in refresh
+    assert "model_artifact_supports_feature_snapshot" in registry
+    assert "data_class = 'MODEL_BASIC' AND %s = 'MODEL_BROAD'" in shadow
+    assert "supporting_evidence_consumed_by_model" in registry
+    assert "Shots, possession and passing improve football evidence quality" in drawer
 
 
 def test_refresh_audit_payload_serializes_database_decimals_without_precision_loss() -> None:

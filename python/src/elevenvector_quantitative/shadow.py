@@ -1148,10 +1148,18 @@ class ShadowService:
             if artifact_ids is None:
                 cursor.execute(
                     """SELECT id FROM model_artifacts
-                       WHERE prediction_stage = %s AND data_class = %s
+                       WHERE prediction_stage = %s
+                         AND (data_class = %s OR (
+                           data_class = 'MODEL_BASIC' AND %s = 'MODEL_BROAD'
+                           AND model_specification_version = 'goal-model-v1.0.0'
+                         ))
                          AND status IN ('SHADOW_ELIGIBLE', 'PRODUCTION_ELIGIBLE')
                        ORDER BY created_at, id""",
-                    (plan.stage.value, feature.data_class.value),
+                    (
+                        plan.stage.value,
+                        feature.data_class.value,
+                        feature.data_class.value,
+                    ),
                 )
                 selected_artifact_ids = [row["id"] for row in cursor.fetchall()]
             else:
@@ -1180,10 +1188,7 @@ class ShadowService:
                 ArtifactStatus.PRODUCTION_ELIGIBLE,
             ):
                 continue
-            if (
-                artifact.prediction_stage is not plan.stage
-                or artifact.data_class is not feature.data_class
-            ):
+            if artifact.prediction_stage is not plan.stage:
                 continue
             try:
                 result = infer_with_artifact(
