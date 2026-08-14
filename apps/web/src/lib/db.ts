@@ -1615,6 +1615,9 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
       status: string | null;
       ended_at: Date | null;
       next_scheduled_refresh: Date;
+      live_upcoming: string;
+      live_forecasts: string;
+      live_team_specific: string;
       coverage_metrics: {
         covered_competitions?: number;
         persisted_upcoming_fixtures?: number;
@@ -1626,12 +1629,44 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
       } | null;
     }>(
       `SELECT latest.status, latest.ended_at, latest.coverage_metrics,
+              live.upcoming::text AS live_upcoming,
+              live.forecasts::text AS live_forecasts,
+              live.team_specific::text AS live_team_specific,
               CASE WHEN CURRENT_TIMESTAMP < date_trunc('day', CURRENT_TIMESTAMP) + INTERVAL '3 hours 17 minutes'
                    THEN date_trunc('day', CURRENT_TIMESTAMP) + INTERVAL '3 hours 17 minutes'
                    ELSE date_trunc('day', CURRENT_TIMESTAMP) + INTERVAL '1 day 3 hours 17 minutes'
               END AS next_scheduled_refresh
        FROM (SELECT status, ended_at, coverage_metrics FROM product_refresh_runs
-             ORDER BY ended_at DESC LIMIT 1) latest`,
+             ORDER BY ended_at DESC LIMIT 1) latest
+       CROSS JOIN LATERAL (
+         SELECT count(*)::int AS upcoming,
+                count(prediction.id)::int AS forecasts,
+                count(*) FILTER (WHERE prediction.route_kind='DIXON_COLES_TEAM_SPECIFIC_STRICT')::int
+                  AS team_specific
+         FROM fixtures fixture
+         JOIN competition_seasons season ON season.id=fixture.competition_season_id
+         JOIN competitions competition ON competition.id=season.competition_id
+         LEFT JOIN LATERAL (
+           SELECT value.id,artifact.fitting_configuration->>'route_kind' AS route_kind
+           FROM prediction_snapshots value
+           JOIN model_artifacts artifact ON artifact.id=value.model_artifact_id
+           WHERE value.fixture_id=fixture.id AND value.registry_role='CHALLENGER'
+             AND value.prediction_timestamp >= COALESCE(
+               (SELECT max(latest_feature.prediction_timestamp)
+                FROM feature_snapshots latest_feature
+                WHERE latest_feature.fixture_id=fixture.id),
+               value.prediction_timestamp
+             )
+           ORDER BY CASE WHEN artifact.fitting_configuration->>'route_kind'=
+                              'DIXON_COLES_TEAM_SPECIFIC_STRICT' THEN 1 ELSE 0 END DESC,
+                    value.prediction_timestamp DESC,value.created_at DESC,value.id DESC LIMIT 1
+         ) prediction ON TRUE
+         WHERE competition.canonical_name=ANY(ARRAY[
+           'Championship','2. Bundesliga','Ligue 2','K League 1','Eliteserien'
+         ]) AND fixture.fixture_status IN ('SCHEDULED','POSTPONED')
+           AND fixture.kickoff_at>CURRENT_TIMESTAMP
+           AND fixture.kickoff_at<=CURRENT_TIMESTAMP+INTERVAL '7 days'
+       ) live`,
     ),
   ]);
   const databaseState = [migration, fixture, historical, quote, providerUsage, coverage, research, scheduler, storage, largestTables, champion, m10, m11, prospective, shadowRegistry, product].find(
@@ -1664,13 +1699,16 @@ export const getSystemStatus = cache(async function getSystemStatus(): Promise<S
     product: (() => {
       const row = product.data[0];
       const metrics = row?.coverage_metrics;
+      const liveUpcoming = Number(row?.live_upcoming ?? 0);
+      const liveForecasts = Number(row?.live_forecasts ?? 0);
+      const liveTeamSpecific = Number(row?.live_team_specific ?? 0);
       return {
         status: row?.status ?? "NOT_RUN",
         coveredCompetitions: Number(metrics?.covered_competitions ?? 0),
-        upcomingFixtures: Number(metrics?.persisted_upcoming_fixtures ?? 0),
+        upcomingFixtures: liveUpcoming,
         fixtureCoveragePercent: Number(metrics?.fixture_coverage?.percent ?? 0),
-        forecastCoveragePercent: Number(metrics?.forecast_coverage?.percent ?? 0),
-        teamSpecificCoveragePercent: Number(metrics?.team_specific_coverage?.percent ?? 0),
+        forecastCoveragePercent: liveUpcoming > 0 ? 100 * liveForecasts / liveUpcoming : 0,
+        teamSpecificCoveragePercent: liveUpcoming > 0 ? 100 * liveTeamSpecific / liveUpcoming : 0,
         whCoveragePercent: Number(metrics?.wh_coverage?.percent ?? 0),
         decisionCoveragePercent: Number(metrics?.decision_coverage?.percent ?? 0),
         latestRefreshAt: row?.ended_at ? iso(row.ended_at) : null,

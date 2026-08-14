@@ -164,4 +164,6 @@ The final existing-policy funnel is:
 Production remains `NO_CHAMPION`. The replay appended 136 corrected statistics
 rows and then proved idempotency with a second replay that appended zero.
 Production database size moved from 27,443,200 to 28,696,576 bytes. No usage
-ledger row was added during recovery.
+ledger row was added during recovery. System forecast and team-specific
+coverage are calculated live against the latest feature snapshot so a prior
+product-refresh run cannot reintroduce stale forecast counts.
