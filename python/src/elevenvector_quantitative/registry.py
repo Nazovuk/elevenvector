@@ -1963,6 +1963,7 @@ def prepare_team_specific_shadow_activation(
                 connection,
                 persist_feature_snapshots=False,
                 snapshot_created_before=canonical_snapshot_cutoff,
+                canonical_created_before=canonical_snapshot_cutoff,
             ).build()
         )
         verification_samples = tuple(

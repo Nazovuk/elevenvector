@@ -580,12 +580,14 @@ class ResearchDatasetBuilder:
         persist_feature_snapshots: bool = True,
         reuse_cached_snapshots: bool = True,
         snapshot_created_before: datetime | None = None,
+        canonical_created_before: datetime | None = None,
     ) -> None:
         self.connection = connection
         self.cutoff_policy = cutoff_policy
         self.persist_feature_snapshots = persist_feature_snapshots
         self.reuse_cached_snapshots = reuse_cached_snapshots
         self.snapshot_created_before = snapshot_created_before
+        self.canonical_created_before = canonical_created_before
         self.feature_engine = FeatureEngine(connection)
 
     def build(
@@ -616,6 +618,14 @@ class ResearchDatasetBuilder:
         if to_date is not None:
             clauses.append("fixture.kickoff_at < %s")
             parameters.append(to_date)
+        if self.canonical_created_before is not None:
+            clauses.extend(
+                (
+                    "fixture.created_at <= %s",
+                    "result.created_at <= %s",
+                )
+            )
+            parameters.extend((self.canonical_created_before, self.canonical_created_before))
         where = " AND ".join(clauses)
         with self.connection.cursor(row_factory=dict_row) as cursor:
             cursor.execute(
