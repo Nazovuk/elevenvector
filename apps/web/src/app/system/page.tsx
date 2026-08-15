@@ -4,8 +4,8 @@ import type { ReactNode } from "react";
 import { Badge } from "@/components/badge";
 import { PageHeader, Section } from "@/components/ui";
 import { foundationVersionManifest } from "@/foundation-version";
-import { displayTimestamp } from "@/lib/format";
-import { getProspectivePerformance, getSystemStatus } from "@/lib/db";
+import { displayTimestamp, reasonLabel } from "@/lib/format";
+import { getProductCoverage, getProspectivePerformance, getSystemStatus } from "@/lib/db";
 
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "System" };
@@ -24,8 +24,9 @@ function Row({ label, children }: { label: string; children: ReactNode }) {
 }
 
 export default async function SystemPage() {
-  const [system, performance] = await Promise.all([getSystemStatus(), getProspectivePerformance()]);
+  const [system, performance, productCoverage] = await Promise.all([getSystemStatus(), getProspectivePerformance(), getProductCoverage()]);
   const storageMb = system.storage.bytes / 1_000_000;
+  const unavailableReasons = [...productCoverage.data.unavailable].sort((left, right) => right.count - left.count).slice(0, 3);
   return <>
     <PageHeader eyebrow="Operational provenance" title="System" description="Compact health and executable version state. Environment values and credentials are never displayed." />
     <div className="two-column">
@@ -53,6 +54,7 @@ export default async function SystemPage() {
         <Row label="Canonical / persisted / visible"><span className="numeric">{system.universe.canonicalFixtures} / {system.universe.persistedFixtures} / {system.universe.visibleFixtures}</span></Row>
         <Row label="Forecasts / unavailable"><span className="numeric">{system.universe.forecasts} / {system.universe.unavailableForecasts}</span></Row>
         <Row label="Team-specific / pooled"><span className="numeric">{system.universe.teamSpecific} / {system.universe.pooled}</span></Row>
+        <Row label="Upcoming unavailable reasons">{unavailableReasons.length ? unavailableReasons.map((item) => `${reasonLabel(item.reason)}: ${item.count}`).join(" · ") : "None"}</Row>
         <Row label="Market-priced">{system.universe.marketPriced}</Row>
       </dl></div></Section>
       <Section title="Persisted evidence"><div className="panel-body"><dl className="definition-list">
