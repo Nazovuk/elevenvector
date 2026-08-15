@@ -97,7 +97,7 @@ The expanded B3 shadow artifact is `59231d2b-7d8d-57b8-9731-5488d4b56575`, with 
 | Odds-API.io | 31 | 31 | 0 | GBP 0.00 |
 | The Odds API | 2 | 2 | 0 | GBP 0.00 |
 
-Neon storage changed from 33,046,528 to 38,797,312 bytes, a 5,750,784-byte increase. This includes append-only canonical results, rebuilt feature snapshots, the shadow artifact, evaluations, and forecast materialization. Eight forecasts were gained at zero provider units; a finite requests-per-forecast ratio is therefore not applicable.
+Neon storage changed from 33,046,528 to 38,797,312 bytes, a 5,750,784-byte increase. This includes append-only canonical results, rebuilt feature snapshots, the shadow artifact, evaluations, and forecast materialization. Eight forecasts were gained at zero provider requests and units, so requests/new forecast and units/new forecast are both zero; the inverse forecasts/provider-unit ratio is undefined.
 
 ## Deferred positive-quota candidates
 
