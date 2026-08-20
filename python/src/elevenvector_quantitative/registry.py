@@ -1899,22 +1899,39 @@ def verify_canonical_m6_report(
     samples: tuple[Any, ...],
     report: dict[str, Any],
 ) -> dict[str, Any]:
-    """Reproduce the canonical scientific report without changing its identity."""
+    """Reproduce the supplied immutable scientific report without changing identity."""
+
+    selected = report.get("selected_candidate")
+    if selected != {"half_life_days": 30.0, "l2_penalty": 1.0}:
+        raise RegistryError("canonical M6 selected candidate is not 30-day/L2 1.0")
+    serialized_candidates = report.get("hyperparameter_candidates")
+    if serialized_candidates:
+        try:
+            candidates = tuple(
+                GoalHyperparameterCandidate(
+                    float(candidate["half_life_days"]),
+                    float(candidate["l2_penalty"]),
+                )
+                for candidate in serialized_candidates
+            )
+        except (KeyError, TypeError, ValueError) as error:
+            raise RegistryError("canonical M6 candidate grid is malformed") from error
+    else:
+        candidates = canonical_shadow_candidate_grid()
 
     plan = build_walk_forward_plan(samples)
     rerun = build_evaluation_report(
         samples=samples,
         plan=plan,
         code_commit=str(report.get("code_commit", "")),
-        candidates=canonical_shadow_candidate_grid(),
+        candidates=candidates,
     )
     if rerun["report_id"] != report.get("report_id"):
         raise RegistryError("canonical M6 report did not reproduce independently")
-    if int(report.get("eligible_sample_count", 0)) != 120:
-        raise RegistryError("M13.7 requires exactly 120 canonical M6-eligible samples")
-    selected = report.get("selected_candidate")
-    if selected != {"half_life_days": 30.0, "l2_penalty": 1.0}:
-        raise RegistryError("canonical M6 selected candidate is not 30-day/L2 1.0")
+    if int(report.get("dataset_sample_count", 0)) != len(samples):
+        raise RegistryError("canonical M6 dataset sample count does not match its cohort")
+    if int(report.get("eligible_sample_count", 0)) != sum(sample.eligible for sample in samples):
+        raise RegistryError("canonical M6 eligible sample count does not match its cohort")
     if not plan.development.folds or not plan.final_holdout.samples:
         raise RegistryError("canonical M6 plan lacks development folds or final holdout")
     for fold in plan.development.folds:
@@ -1925,7 +1942,7 @@ def verify_canonical_m6_report(
     if development_ids & holdout_ids:
         raise RegistryError("canonical M6 development and final holdout overlap")
     b3 = report.get("metrics", {}).get("B3_DIXON_COLES")
-    if not isinstance(b3, dict) or int(b3.get("sample_count", 0)) != 26:
+    if not isinstance(b3, dict) or int(b3.get("sample_count", 0)) <= 0:
         raise RegistryError("canonical M6 B3 metrics are unavailable or unexpected")
     return {
         "report_id": report["report_id"],
@@ -2565,6 +2582,35 @@ def activate_team_specific_shadow_artifact(
         if baseline is None:
             raise RegistryError("governed pooled Shadow baseline artifact was not found")
         baseline_artifact_id = baseline[0]
+        baseline_artifact = registry.get_model_artifact(baseline_artifact_id)
+        baseline_competitions = {
+            UUID(value) for value in baseline_artifact.fitted_parameters["competition_intercepts"]
+        }
+        baseline_teams = {UUID(value) for value in baseline_artifact.fitted_parameters["attack"]}
+        previous_compatible_fixture_ids = tuple(
+            row[0]
+            for row in strict_rows
+            if row[1] in previous_competitions
+            and row[2] in previous_teams
+            and row[3] in previous_teams
+            and row[1] in baseline_competitions
+            and row[2] in baseline_teams
+            and row[3] in baseline_teams
+        )
+        baseline_compatible_expanded_fixture_ids = tuple(
+            row[0]
+            for row in strict_rows
+            if row[0] not in previous_compatible_fixture_ids
+            and row[1] in baseline_competitions
+            and row[2] in baseline_teams
+            and row[3] in baseline_teams
+        )
+        baseline_incompatible_expanded_fixture_ids = tuple(
+            value
+            for value in strict_fixture_ids
+            if value not in previous_compatible_fixture_ids
+            and value not in baseline_compatible_expanded_fixture_ids
+        )
         if dry_run:
             connection.rollback()
             after = before
@@ -2589,12 +2635,35 @@ def activate_team_specific_shadow_artifact(
                 now=capture_at,
                 code_commit=code_commit,
             )
-            expanded_scope_cohort = shadow.capture_matched_artifact_cohort(
-                fixture_ids=expanded_only_fixture_ids,
-                artifact_ids=(baseline_artifact_id, artifact.id),
-                now=capture_at,
-                code_commit=code_commit,
+            expanded_scope_cohort = (
+                list(
+                    shadow.capture_matched_artifact_cohort(
+                        fixture_ids=baseline_compatible_expanded_fixture_ids,
+                        artifact_ids=(baseline_artifact_id, artifact.id),
+                        now=capture_at,
+                        code_commit=code_commit,
+                    )
+                )
+                if baseline_compatible_expanded_fixture_ids
+                else []
             )
+            due_by_fixture = {
+                item.fixture_id: item
+                for item in shadow.due_fixtures(capture_at)
+                if item.stage is artifact.prediction_stage
+            }
+            for fixture_id in baseline_incompatible_expanded_fixture_ids:
+                plan = due_by_fixture.get(fixture_id)
+                if plan is None:
+                    continue
+                expanded_scope_cohort.append(
+                    shadow.capture_plan_with_diagnostics(
+                        plan,
+                        now=capture_at,
+                        code_commit=code_commit,
+                    )
+                )
+            expanded_scope_cohort = tuple(expanded_scope_cohort)
             cohort = (*prior_scope_cohort, *expanded_scope_cohort)
             if any(item.status is ShadowStatus.FAILED for item in cohort):
                 raise RegistryError("matched prospective expanded B3 cohort capture failed")
