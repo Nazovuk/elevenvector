@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections.abc import Sequence
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -29,15 +30,28 @@ from .bootstrap import _fixture_status, _provider_id, _rows, persist_highlightly
 from .competition_universe import TARGET_BY_PROVIDER_ID
 from .config import load_local_environment
 from .db_safety import DatabaseEnvironment, require_safe_migration
+from .features import PredictionStage
 from .ingestion import HistoricalIngestionService
 from .persistence import PostgresAcquisitionStore
 from .research import ResearchDatasetBuilder
+from .shadow import StageSchedulePolicy
 from .targeted_history import HIGHLIGHTLY_DAILY_ALLOWANCE, HIGHLIGHTLY_PROTECTED_RESERVE
 
 POLICY_VERSION = "m13-20-wave2-v1.0.0"
 LEAGUE_ID = "84182"
 SEASON = 2025
 PAGE_LIMIT = 100
+
+
+def early_stage_open_count(
+    kickoffs: Sequence[datetime],
+    now: datetime,
+    *,
+    policy: StageSchedulePolicy = StageSchedulePolicy(),
+) -> int:
+    """Count fixtures currently inside the governed EARLY capture window."""
+
+    return sum(policy.due(PredictionStage.EARLY, kickoff, now) for kickoff in kickoffs)
 
 
 def plan(connection: psycopg.Connection[Any]) -> dict[str, object]:
@@ -48,16 +62,19 @@ def plan(connection: psycopg.Connection[Any]) -> dict[str, object]:
         ).fetchone()[0]
     )
     target = TARGET_BY_PROVIDER_ID[LEAGUE_ID]
-    fixture = connection.execute(
+    fixture_rows = connection.execute(
         """WITH j1 AS (
              SELECT fixture.id, fixture.kickoff_at
              FROM fixtures fixture JOIN competition_seasons season ON season.id=fixture.competition_season_id
              JOIN competitions competition ON competition.id=season.competition_id
              WHERE competition.canonical_name='J1 League'
-           ) SELECT count(*)::int,
-                    count(*) FILTER (WHERE kickoff_at <= CURRENT_TIMESTAMP + INTERVAL '48 hours')::int
-           FROM j1"""
-    ).fetchone()
+           ) SELECT CURRENT_TIMESTAMP, kickoff_at FROM j1"""
+    ).fetchall()
+    current_time = (
+        fixture_rows[0][0]
+        if fixture_rows
+        else connection.execute("SELECT CURRENT_TIMESTAMP").fetchone()[0]
+    )
     existing = int(
         connection.execute(
             """SELECT count(*)::int FROM provider_requests
@@ -77,8 +94,10 @@ def plan(connection: psycopg.Connection[Any]) -> dict[str, object]:
             "requests": 1,
             "units": 1,
             "existing_request_count": existing,
-            "horizon_fixtures": int(fixture[0]),
-            "stage_open_upper_bound": int(fixture[1]),
+            "horizon_fixtures": len(fixture_rows),
+            "stage_open_upper_bound": early_stage_open_count(
+                [row[1] for row in fixture_rows], current_time
+            ),
         },
         "quota": {
             "used_today": used,
