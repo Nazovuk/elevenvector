@@ -43,6 +43,13 @@ For market/decision work also read:
 - Never overwrite historical prediction/quote snapshots.
 - Never refetch immutable historical evidence during normal page views.
 - Prefer cache, local derivation, batching and progressive enrichment before external calls.
+- Treat hosted Neon as a canonical persistence plane, never as an M6 research workspace.
+- Run historical research from immutable local snapshots; hosted research reads require an
+  explicitly bounded export command and are not a recurring workflow.
+- Every production read must have an explicit projection, positive row bound, purpose,
+  frequency, and environment. New `SELECT *` queries are prohibited.
+- On a quota or transfer error, stop retries and escalation. Do not upgrade Neon, reacquire
+  provider data, or fall back to an unbounded query.
 
 ## Architecture direction
 

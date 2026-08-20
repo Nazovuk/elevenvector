@@ -20,6 +20,7 @@ from uuid import UUID
 import psycopg
 from psycopg.rows import dict_row
 
+from .db_safety import is_local_database
 from .features import (
     DATA_CONTRACT_VERSION,
     FEATURE_SCHEMA_VERSION,
@@ -2117,6 +2118,26 @@ def _git_commit() -> str:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="ElevenVector local M6 research harness")
     parser.add_argument("--database-url", default=os.environ.get("ELEVENVECTOR_DATABASE_URL"))
+    parser.add_argument(
+        "--snapshot",
+        type=Path,
+        help="run M6 entirely from an immutable local research snapshot",
+    )
+    parser.add_argument(
+        "--export-snapshot",
+        type=Path,
+        help="write one bounded local snapshot after a database read",
+    )
+    parser.add_argument(
+        "--base-snapshot",
+        type=Path,
+        help="merge only newly exported samples into an existing immutable snapshot",
+    )
+    parser.add_argument(
+        "--allow-production-read",
+        action="store_true",
+        help="explicitly permit one bounded export from a hosted database",
+    )
     parser.add_argument("--competition-id", type=UUID)
     parser.add_argument("--from-date")
     parser.add_argument("--to-date")
@@ -2136,7 +2157,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.dry_run and args.persist_snapshots_only:
         parser.error("--dry-run and --persist-snapshots-only are mutually exclusive")
-    if not args.database_url:
+    if args.snapshot and (args.competition_id or args.from_date or args.to_date):
+        parser.error("snapshot runs cannot apply database cohort filters")
+    if args.snapshot and (args.export_snapshot or args.base_snapshot):
+        parser.error("--snapshot cannot be combined with snapshot export options")
+    if args.base_snapshot and not args.export_snapshot:
+        parser.error("--base-snapshot requires --export-snapshot")
+    if not args.snapshot and not args.database_url:
         parser.error("--database-url or ELEVENVECTOR_DATABASE_URL is required")
     configuration = WalkForwardConfiguration(
         minimum_training_samples=args.minimum_training_samples,
@@ -2144,19 +2171,59 @@ def main(argv: Sequence[str] | None = None) -> int:
         step_samples=args.validation_samples,
         final_holdout_samples=args.final_holdout_samples,
     )
-    with psycopg.connect(args.database_url) as connection:
-        samples = ResearchDatasetBuilder(
-            connection, persist_feature_snapshots=args.persist_snapshots_only
-        ).build(
-            competition_id=args.competition_id,
-            from_date=_parse_datetime(args.from_date),
-            to_date=_parse_datetime(args.to_date),
-        )
+    snapshot_fingerprint = None
+    if args.snapshot:
+        from .research_snapshot import load_research_snapshot
+
+        snapshot = load_research_snapshot(args.snapshot)
+        samples = snapshot.samples
+        snapshot_fingerprint = snapshot.fingerprint
         audit = ResearchDatasetBuilder.eligibility_audit(samples)
-        traces = ResearchDatasetBuilder(
-            connection, persist_feature_snapshots=False
-        ).temporal_traces(samples)
-        connection.commit()
+        traces = {
+            "mode": "LOCAL_IMMUTABLE_SNAPSHOT",
+            "snapshot_fingerprint": snapshot.fingerprint,
+            "source_high_water": snapshot.source_high_water,
+        }
+    else:
+        if not is_local_database(args.database_url):
+            if not args.allow_production_read or not args.export_snapshot:
+                parser.error(
+                    "hosted database reads require one explicit --allow-production-read "
+                    "--export-snapshot command"
+                )
+        with psycopg.connect(args.database_url, autocommit=True) as connection:
+            samples = ResearchDatasetBuilder(
+                connection, persist_feature_snapshots=args.persist_snapshots_only
+            ).build(
+                competition_id=args.competition_id,
+                from_date=_parse_datetime(args.from_date),
+                to_date=_parse_datetime(args.to_date),
+            )
+            audit = ResearchDatasetBuilder.eligibility_audit(samples)
+            traces = ResearchDatasetBuilder(
+                connection, persist_feature_snapshots=False
+            ).temporal_traces(samples)
+        if args.export_snapshot:
+            from .research_snapshot import (
+                build_research_snapshot,
+                load_research_snapshot,
+                merge_research_snapshots,
+                write_research_snapshot,
+            )
+
+            snapshot = build_research_snapshot(samples)
+            if args.base_snapshot:
+                snapshot = merge_research_snapshots(
+                    load_research_snapshot(args.base_snapshot), tuple(samples)
+                )
+            snapshot_path = write_research_snapshot(snapshot, args.export_snapshot)
+            snapshot_fingerprint = snapshot.fingerprint
+            traces = {
+                "mode": "BOUNDED_DATABASE_EXPORT",
+                "snapshot_path": str(snapshot_path),
+                "snapshot_fingerprint": snapshot.fingerprint,
+                "source_high_water": snapshot.source_high_water,
+            }
     plan = build_walk_forward_plan(samples, configuration)
     candidates = canonical_shadow_candidate_grid()
     if args.dry_run:
@@ -2174,6 +2241,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     ],
                     "estimated_external_cost_gbp": 0.0,
                     "provider_calls": 0,
+                    "snapshot_fingerprint": snapshot_fingerprint,
                     "eligibility_audit": audit,
                     "temporal_traces": traces,
                 },
@@ -2193,6 +2261,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "provider_calls": 0,
                     "estimated_external_cost_gbp": 0.0,
                     "operation": "M4_SNAPSHOT_CACHE_REFRESH_ONLY",
+                    "snapshot_fingerprint": snapshot_fingerprint,
                 },
                 indent=2,
                 sort_keys=True,
@@ -2212,6 +2281,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "report_id": report["report_id"],
                 "json": str(json_path),
                 "markdown": str(markdown_path),
+                "snapshot_fingerprint": snapshot_fingerprint,
             }
         )
     )
