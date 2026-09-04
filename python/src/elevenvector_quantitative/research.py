@@ -9,7 +9,7 @@ import math
 import os
 import subprocess
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -915,10 +915,14 @@ def _fit_goal_parameters_from_samples(
     learning_rate: float = 0.18,
     fit_dixon_coles_rho: bool = True,
     training_cutoff: datetime | None = None,
+    checkpoint_iterations: frozenset[int] = frozenset(),
+    checkpoint_callback: Callable[[FittedGoalParameters], None] | None = None,
 ) -> FittedGoalParameters:
     eligible = tuple(eligible)
     if not eligible:
         raise ValueError("goal fitting requires eligible historical samples")
+    if iterations <= 0 or any(not 1 <= value <= iterations for value in checkpoint_iterations):
+        raise ValueError("fitting iterations/checkpoints must be positive and bounded")
     competition_samples: dict[UUID, list[ResearchSample]] = defaultdict(list)
     teams: set[UUID] = set()
     for sample in eligible:
@@ -985,6 +989,25 @@ def _fit_goal_parameters_from_samples(
         defence = {team: value - mean_defence for team, value in defence.items()}
         for competition_id in intercepts:
             intercepts[competition_id] += mean_attack - mean_defence
+        if checkpoint_callback is not None and iteration + 1 in checkpoint_iterations:
+            checkpoint_rho = (
+                _fit_rho(eligible, intercepts, advantages, attack, defence, weights)
+                if fit_dixon_coles_rho
+                else 0.0
+            )
+            checkpoint_callback(
+                FittedGoalParameters(
+                    dict(intercepts),
+                    dict(advantages),
+                    dict(attack),
+                    dict(defence),
+                    checkpoint_rho,
+                    candidate.half_life_days,
+                    candidate.l2_penalty,
+                    training_cutoff or max(sample.kickoff for sample in eligible),
+                    iteration + 1,
+                )
+            )
     rho = (
         _fit_rho(eligible, intercepts, advantages, attack, defence, weights)
         if fit_dixon_coles_rho
@@ -1157,8 +1180,20 @@ def predict_goal_model(
     sample: ResearchSample,
     parameters: FittedGoalParameters,
     variant: GoalModelVariant,
+    *,
+    strict_team_scope: bool = False,
 ) -> GoalModelResult | None:
     if sample.competition_id not in parameters.competition_intercepts:
+        return None
+    # Legacy replay remains available to explain immutable historical reports.
+    # Strict research must reject missing parameters before constructing an input.
+    if strict_team_scope and (
+        sample.competition_id not in parameters.home_advantages
+        or any(
+            team not in parameters.attack or team not in parameters.defence
+            for team in (sample.home_team_id, sample.away_team_id)
+        )
+    ):
         return None
     model_input = GoalModelInput(
         competition_scoring_intercept=parameters.competition_intercepts[sample.competition_id],
@@ -1239,10 +1274,13 @@ def benchmark_predictions(
     training: Sequence[ResearchSample],
     evaluation: Sequence[ResearchSample],
     candidate: GoalHyperparameterCandidate,
+    *,
+    strict_team_scope: bool = False,
+    fitted_parameters: FittedGoalParameters | None = None,
 ) -> tuple[BenchmarkPrediction, ...]:
     priors = fit_competition_priors(training)
     elo = fit_elo(training)
-    parameters = fit_goal_parameters(training, candidate)
+    parameters = fitted_parameters or fit_goal_parameters(training, candidate)
     predictions: list[BenchmarkPrediction] = []
     for sample in evaluation:
         prior = priors.get(sample.competition_id)
@@ -1293,7 +1331,9 @@ def benchmark_predictions(
             (GoalModelVariant.INDEPENDENT_POISSON, BenchmarkModel.B2_INDEPENDENT_POISSON),
             (GoalModelVariant.DIXON_COLES, BenchmarkModel.B3_DIXON_COLES),
         ):
-            result = predict_goal_model(sample, parameters, variant)
+            result = predict_goal_model(
+                sample, parameters, variant, strict_team_scope=strict_team_scope
+            )
             if result is None:
                 continue
             predictions.append(

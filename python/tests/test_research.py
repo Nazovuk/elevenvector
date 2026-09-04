@@ -542,3 +542,130 @@ def test_small_development_research_run_completes_promptly() -> None:
     elapsed = time.monotonic() - started
     assert selection.evaluations
     assert elapsed < 5.0
+
+
+def test_strict_goal_prediction_rejects_unseen_and_incomplete_team_maps() -> None:
+    from elevenvector_quantitative.goal_model import GoalModelVariant
+    from elevenvector_quantitative.research import predict_goal_model
+
+    parameters = fit_goal_parameters(
+        tuple(sample(i) for i in range(8)), GoalHyperparameterCandidate(30, 1), iterations=10
+    )
+    unseen = replace(sample(9), home_team_id=uuid5(NAMESPACE, "unseen"))
+    assert (
+        predict_goal_model(
+            unseen, parameters, GoalModelVariant.INDEPENDENT_POISSON, strict_team_scope=True
+        )
+        is None
+    )
+    assert (
+        predict_goal_model(
+            unseen, parameters, GoalModelVariant.INDEPENDENT_POISSON, strict_team_scope=False
+        )
+        is not None
+    )
+    missing_defence = replace(parameters, defence={})
+    assert (
+        predict_goal_model(
+            sample(9), missing_defence, GoalModelVariant.INDEPENDENT_POISSON, strict_team_scope=True
+        )
+        is None
+    )
+
+
+def test_checkpoint_observation_preserves_fitter_and_initialization() -> None:
+    from elevenvector_quantitative.research import _fit_goal_parameters_from_samples
+
+    values = tuple(sample(i) for i in range(12))
+    candidate = GoalHyperparameterCandidate(30, 1)
+    checkpoints = []
+    traced = _fit_goal_parameters_from_samples(
+        values,
+        candidate,
+        iterations=20,
+        checkpoint_iterations=frozenset({10, 20}),
+        checkpoint_callback=checkpoints.append,
+    )
+    assert checkpoints[0] == _fit_goal_parameters_from_samples(values, candidate, iterations=10)
+    assert (
+        checkpoints[1]
+        == traced
+        == _fit_goal_parameters_from_samples(values, candidate, iterations=20)
+    )
+    with pytest.raises(ValueError, match="bounded"):
+        _fit_goal_parameters_from_samples(
+            values, candidate, iterations=20, checkpoint_iterations=frozenset({21})
+        )
+
+
+def test_strict_matching_intersects_models_and_candidates_without_fabrication() -> None:
+    from elevenvector_quantitative.research import benchmark_predictions
+    from elevenvector_quantitative.strict_research import matched_ids, scope_exclusions
+
+    training = tuple(sample(i) for i in range(8))
+    known = sample(9)
+    unseen = replace(sample(10), away_team_id=uuid5(NAMESPACE, "unseen"))
+    rows = benchmark_predictions(
+        training, (known, unseen), GoalHyperparameterCandidate(30, 1), strict_team_scope=True
+    )
+    assert matched_ids([rows]) == frozenset({known.fixture_id})
+    incomplete = tuple(p for p in rows if p.model is not BenchmarkModel.B3_DIXON_COLES)
+    assert not matched_ids([rows, incomplete])
+    exclusions = scope_exclusions(training, (known, unseen))
+    assert len(exclusions) == 1 and exclusions[0]["unseen"] == "AWAY"
+    assert exclusions[0]["legacy_zero_fallback"] is True
+
+
+def test_strict_research_selection_is_holdout_blind_and_local(monkeypatch) -> None:
+    import elevenvector_quantitative.strict_research as strict
+
+    values = tuple(sample(i) for i in range(24))
+    plan = build_walk_forward_plan(values, small_configuration())
+    monkeypatch.setattr(strict, "build_walk_forward_plan", lambda _: plan)
+    monkeypatch.setattr(
+        strict, "canonical_shadow_candidate_grid", lambda: (GoalHyperparameterCandidate(30, 1),)
+    )
+    monkeypatch.setattr(
+        socket,
+        "create_connection",
+        lambda *args, **kwargs: pytest.fail("strict research attempted network access"),
+    )
+    first = strict.build_strict_report(values)
+    plan = replace(
+        plan,
+        final_holdout=replace(
+            plan.final_holdout,
+            samples=tuple(
+                replace(
+                    s, actual_home_goals=20, actual_away_goals=0, actual_outcome=ActualOutcome.HOME
+                )
+                for s in plan.final_holdout.samples
+            ),
+        ),
+    )
+    second = strict.build_strict_report(values)
+    assert first["strict_ranking"] == second["strict_ranking"]
+    assert first["selected_model"] == second["selected_model"]
+    assert first["selected_candidate"] == second["selected_candidate"]
+    assert first["holdout"] != second["holdout"]
+    assert first["holdout_used_for_selection"] is False
+    assert first["database_calls"] == first["provider_calls"] == 0
+
+
+def test_legacy_b3_selection_is_not_confused_with_family_winner() -> None:
+    from elevenvector_quantitative.strict_research import finalize_selection_report
+
+    payload = {
+        "strict_b3_ranking": [{"candidate": {"half_life_days": 30.0, "l2_penalty": 1.0}}],
+        "selected_model": "B1_ELO",
+        "holdout": {
+            "30/1": {"candidate": {"half_life_days": 30.0, "l2_penalty": 1.0}},
+            "30/0.01": {"candidate": {"half_life_days": 30.0, "l2_penalty": 0.01}},
+        },
+    }
+    report = finalize_selection_report(payload)
+    assert report["selection_verdict"] == "LEGACY_SELECTION_STILL_VALID"
+    assert report["b3_wins_strict_family_comparison"] is False
+    assert set(report["holdout"]) == {"30/1"}
+    payload["strict_b3_ranking"][0]["candidate"]["half_life_days"] = 90.0
+    assert finalize_selection_report(payload)["selection_verdict"] == "LEGACY_SELECTION_INVALIDATED"
