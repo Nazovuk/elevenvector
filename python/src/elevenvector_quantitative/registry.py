@@ -23,6 +23,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 from .features import DataClass, FeatureEngine, FeatureSnapshot, PredictionStage
+from .finite_support import FINITE_SUPPORT_POLICY_VERSION
 from .goal_model import (
     GOAL_MODEL_CONFIGURATION_VERSION,
     GOAL_MODEL_SPECIFICATION_VERSION,
@@ -885,6 +886,17 @@ def infer_with_artifact(
     attack = _artifact_number_map(artifact, "attack")
     defence = _artifact_number_map(artifact, "defence")
     keys = (str(competition_id), str(home_team_id), str(away_team_id))
+    scope_policy = artifact.fitting_configuration.get("scope_policy_version")
+    if scope_policy is not None:
+        if scope_policy != FINITE_SUPPORT_POLICY_VERSION:
+            raise CompatibilityError("unsupported artifact finite-scope policy")
+        members = (
+            artifact.fitting_configuration.get("inference_scope", {})
+            .get("competition_team_ids", {})
+            .get(keys[0], ())
+        )
+        if any(key not in members for key in keys[1:]):
+            raise CompatibilityError("fixture is outside immutable finite competition/team scope")
     if keys[0] not in intercepts or keys[0] not in advantages:
         raise CompatibilityError("model artifact has no parameters for the fixture competition")
     if any(key not in attack or key not in defence for key in keys[1:]):

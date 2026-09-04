@@ -187,3 +187,17 @@ At minimum:
 ## 20. Cost rule
 
 All score-matrix mathematics runs locally/server-side from frozen model artifacts. No AI/API call is permitted for deterministic probability calculation.
+
+## 21. Finite competition support for staged B3 fitting
+
+For the existing Poisson-stage objective with positive L2 on every team effect
+and unpenalized competition intercept/home advantage, each admitted competition
+must have strictly positive total home goals and total away goals in its eligible
+training evidence. With strictly positive recency weights this condition is
+necessary and sufficient for a finite optimum. Disconnected team graphs do not
+invalidate it under positive team L2. It is not a minimum-match confidence rule.
+
+`b3-finite-competition-support-v1.0.0` excludes only unsupported competition
+scope from new finite-scope B3 fits; canonical M6 evidence stays immutable.
+The existing inference mathematics and specification version remain unchanged.
+See [M13.30 derivation, scope, certification and recovery](M13_30_FINITE_B3_SCOPE.md).

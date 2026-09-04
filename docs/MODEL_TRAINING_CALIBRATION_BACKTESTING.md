@@ -1,5 +1,11 @@
 # ElevenVector Model Training, Calibration & Backtesting Protocol
 
+M13.30 finite-scope B3 implementation: see
+[finite competition support and matched research v2](M13_30_FINITE_B3_SCOPE.md).
+New scope decisions use only each fold's training partition. The 1,832-row M6
+evidence authority remains immutable; fit eligibility is a separate versioned
+policy. Statistical confidence and promotion remain independent gates.
+
 **Status:** Gate 1/2 bridge — canonical research design draft
 
 ## Objective
