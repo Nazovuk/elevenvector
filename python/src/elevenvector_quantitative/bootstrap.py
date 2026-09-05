@@ -74,7 +74,7 @@ from .persistence import PostgresAcquisitionStore, ProviderMappingWrite, write_p
 from .research import ResearchDatasetBuilder, ResearchStatus
 
 BOOTSTRAP_POLICY_VERSION = "hosted-bootstrap-v1.3.0-free-only"
-IDENTITY_MAPPING_VERSION = "hosted-bootstrap-identity-v1.2.0"
+IDENTITY_MAPPING_VERSION = "hosted-bootstrap-identity-v1.3.0"
 NEON_STORAGE_BUDGET_BYTES = 500_000_000
 HISTORY_SAMPLE_THRESHOLD = 120
 HISTORY_RESULT_TARGET = 140
@@ -535,11 +535,14 @@ def _ensure_team(connection: psycopg.Connection[Any], team: dict[str, Any], coun
         }:
             raise ValueError("team provider identity is unresolved or conflicted")
         return existing[0]
-    row = connection.execute(
+    rows = connection.execute(
         "SELECT id FROM teams WHERE canonical_name = %s AND country_code = %s "
-        "AND team_class = 'SENIOR_MEN' ORDER BY created_at LIMIT 1",
+        "AND team_class = 'SENIOR_MEN' ORDER BY created_at LIMIT 2",
         (name, country),
-    ).fetchone()
+    ).fetchall()
+    if len(rows) > 1:
+        raise ValueError("exact team alias is ambiguous")
+    row = rows[0] if rows else None
     team_id = (
         row[0]
         if row
@@ -583,6 +586,29 @@ def persist_highlightly_fixture_for_target(
 ) -> UUID | None:
     """Persist an exact governed league result without expanding product coverage."""
 
+    with connection.transaction():
+        connection.execute(
+            "SELECT pg_advisory_xact_lock(hashtext(%s))",
+            ("highlightly-fixture:" + _provider_id(match),),
+        )
+        return _persist_highlightly_fixture_for_target(
+            connection,
+            match,
+            target,
+            coverage_status=coverage_status,
+            competition_type=competition_type,
+        )
+
+
+def _persist_highlightly_fixture_for_target(
+    connection: psycopg.Connection[Any],
+    match: dict[str, Any],
+    target: CompetitionTarget,
+    *,
+    coverage_status: str,
+    competition_type: str,
+) -> UUID | None:
+
     league = match.get("league")
     if (
         not isinstance(league, dict)
@@ -601,6 +627,48 @@ def persist_highlightly_fixture_for_target(
             return None
         kickoff = _aware_datetime(match.get("date"))
         status = _fixture_status(match)
+        identity = connection.execute(
+            """SELECT f.kickoff_at,f.fixture_status,f.home_team_id,f.away_team_id,
+                      s.competition_id,s.season_label,f.round_label
+               FROM fixtures f JOIN competition_seasons s ON s.id=f.competition_season_id
+               WHERE f.id=%s LIMIT 1 FOR UPDATE OF f""",
+            (existing[0],),
+        ).fetchone()
+        home = _mapping_target(
+            connection, "highlightly", "TEAM", _provider_id(match.get("homeTeam"))
+        )
+        away = _mapping_target(
+            connection, "highlightly", "TEAM", _provider_id(match.get("awayTeam"))
+        )
+        competition = _mapping_target(
+            connection, "highlightly", "COMPETITION", _provider_id(league)
+        )
+        safe = {"VERIFIED", "AUTO_HIGH_CONFIDENCE", "AUTO_PROVISIONAL"}
+        if not identity or any(m is None or m[1] not in safe for m in (home, away, competition)):
+            raise ValueError("existing fixture identity is unresolved")
+        if (home[0], away[0], competition[0], str(league.get("season"))) != tuple(identity[2:6]):
+            raise ValueError("provider fixture ID reused with conflicting immutable identity")
+        if identity[0] != kickoff:
+            if identity[1] == "COMPLETED":
+                raise ValueError("completed fixture schedule correction requires reconciliation")
+            connection.execute(
+                """INSERT INTO fixture_schedule_observations
+                   (fixture_id,provider,provider_fixture_id,previous_kickoff_at,kickoff_at,evidence)
+                   VALUES (%s,'highlightly',%s,%s,%s,%s::jsonb)""",
+                (
+                    existing[0],
+                    provider_fixture_id,
+                    identity[0],
+                    kickoff,
+                    json.dumps(
+                        {"policy": IDENTITY_MAPPING_VERSION, "match": match}, sort_keys=True
+                    ),
+                ),
+            )
+        elif identity[1] == "COMPLETED" or (
+            identity[1] == status and match.get("round") in (None, identity[6])
+        ):
+            return existing[0]  # An unchanged replay must not manufacture a fresh observation.
         connection.execute(
             """UPDATE fixtures SET
                    original_kickoff_at = CASE

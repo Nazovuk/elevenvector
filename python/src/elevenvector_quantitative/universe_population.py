@@ -32,7 +32,7 @@ from .competition_universe import (
 from .config import load_local_environment
 from .db_safety import DatabaseEnvironment, require_safe_migration
 
-POPULATION_POLICY_VERSION = "universe-population-v1.0.0"
+POPULATION_POLICY_VERSION = "universe-population-v1.1.0"
 COMPLETED_REGISTRY_VERSION = "canonical-football-universe-v1.2.0"
 CATALOGUE_PAGE_LIMIT = 100
 FIXTURE_PAGE_LIMIT = 100
@@ -398,80 +398,71 @@ def adopt_retained_catalogue_pages(connection: psycopg.Connection[Any]) -> int:
 def adopt_retained_fixture_checkpoints(
     connection: psycopg.Connection[Any], *, as_of: datetime
 ) -> int:
-    """Promote complete retained date-page sets into durable discovery checkpoints."""
-
+    """Resume at the first page without a committed current-registry ingestion receipt."""
     horizon = london_horizon(as_of)
     registry_version = current_registry_version(connection)
     rows = connection.execute(
-        """SELECT DISTINCT ON (cache.request_fingerprint)
-                  cache.request_fingerprint,cache.response_hash,cache.payload,
-                  cache.observed_at,request.request_metadata
-             FROM provider_response_cache cache
-             JOIN provider_requests request
-               ON request.request_fingerprint=cache.request_fingerprint
-            WHERE cache.provider=%s AND cache.operation='matches'
-              AND request.request_metadata->>'path'='/matches'
-              AND request.request_metadata->'query' ? 'date'
-              AND cache.payload IS NOT NULL
-            ORDER BY cache.request_fingerprint,request.requested_at DESC""",
-        (PROVIDER,),
+        """SELECT c.request_fingerprint,c.response_hash,c.observed_at,
+                  q.request_metadata->'query',c.payload->'pagination',
+                  EXISTS(SELECT 1 FROM fixture_discovery_page_ingestions i
+                    WHERE i.request_fingerprint=c.request_fingerprint
+                      AND i.response_hash=c.response_hash AND i.registry_version=%s)
+           FROM provider_response_cache c
+           JOIN LATERAL(SELECT request_metadata FROM provider_requests q
+               WHERE q.request_fingerprint=c.request_fingerprint
+               ORDER BY requested_at DESC LIMIT 1) q ON true
+           WHERE c.provider=%s AND c.operation='matches'
+             AND c.status IN ('SUCCESS_DATA','SUCCESS_EMPTY')
+             AND q.request_metadata->>'path'='/matches'
+             AND q.request_metadata->'query'->>'date'=ANY(%s::text[])
+           ORDER BY c.request_fingerprint LIMIT 81""",
+        (registry_version, PROVIDER, [str(day) for day in horizon]),
     ).fetchall()
-    by_date: dict[date, list[tuple[int, int, int, datetime, str, str]]] = {}
-    for fingerprint, response_hash, payload, observed_at, metadata in rows:
-        query = metadata.get("query", {}) if isinstance(metadata, dict) else {}
-        try:
-            day = date.fromisoformat(str(query["date"]))
-            page_limit = int(query.get("limit", FIXTURE_PAGE_LIMIT))
-            page_offset = int(query.get("offset", 0))
-        except (KeyError, TypeError, ValueError):
+    if len(rows) >= 81:
+        raise RuntimeError("retained discovery metadata bound exceeded")
+    by_date: dict[date, list[tuple[int, int, bool, datetime, str, str]]] = {}
+    for fingerprint, digest, observed, query, pagination, ingested in rows:
+        if query.get("limit") != FIXTURE_PAGE_LIMIT:
             continue
-        if day not in horizon or page_limit != FIXTURE_PAGE_LIMIT:
-            continue
-        page_rows = _rows(payload)
-        pagination = payload.get("pagination", {}) if isinstance(payload, dict) else {}
-        total_count = int(pagination.get("totalCount", page_offset + len(page_rows)))
+        total = pagination.get("totalCount")
+        if not isinstance(total, int) or total < 0:
+            raise ValueError("retained discovery total is not qualified")
+        day = date.fromisoformat(query["date"])
         by_date.setdefault(day, []).append(
-            (
-                page_offset,
-                len(page_rows),
-                total_count,
-                observed_at,
-                str(fingerprint),
-                str(response_hash),
-            )
+            (int(query.get("offset", 0)), total, ingested, observed, fingerprint, digest)
         )
-    adopted = 0
     for day, pages in by_date.items():
-        total_count = max(item[2] for item in pages)
-        required = set(range(0, total_count, FIXTURE_PAGE_LIMIT))
-        acquired = {item[0] for item in pages}
-        missing = sorted(required - acquired)
-        latest = max(pages, key=lambda item: item[3])
-        state = "COMPLETE" if not missing else "PARTIAL_RESUMABLE"
-        next_offset = total_count if not missing else missing[0]
-        day_offset = horizon.index(day)
+        total = max(p[1] for p in pages)
+        ingested_offsets = {p[0] for p in pages if p[2]}
+        required = set(range(0, max(1, total), FIXTURE_PAGE_LIMIT))
+        missing = sorted(required - ingested_offsets)
+        latest = max(pages, key=lambda p: p[3])
         connection.execute(
             """INSERT INTO fixture_discovery_checkpoints
                (provider,registry_version,discovery_date,operation_mode,next_offset,
                 total_count,state,last_successful_at,refresh_after,
                 last_cache_fingerprint,last_response_hash)
                VALUES (%s,%s,%s,'BOOTSTRAP',%s,%s,%s,%s,%s,%s,%s)
-               ON CONFLICT (provider,registry_version,discovery_date) DO NOTHING""",
+               ON CONFLICT (provider,registry_version,discovery_date) DO UPDATE SET
+                 next_offset=EXCLUDED.next_offset,state=EXCLUDED.state,
+                 total_count=EXCLUDED.total_count,refresh_after=EXCLUDED.refresh_after
+               WHERE fixture_discovery_checkpoints.next_offset>EXCLUDED.next_offset
+                  OR (fixture_discovery_checkpoints.state='COMPLETE'
+                      AND EXCLUDED.state='PARTIAL_RESUMABLE')""",
             (
                 PROVIDER,
                 registry_version,
                 day,
-                next_offset,
-                total_count,
-                state,
-                latest[3],
-                latest[3] + schedule_refresh_ttl(day_offset),
+                missing[0] if missing else total,
+                total,
+                "PARTIAL_RESUMABLE" if missing else "COMPLETE",
+                latest[3] if not missing else None,
+                latest[3] + schedule_refresh_ttl(horizon.index(day)) if not missing else None,
                 latest[4],
                 latest[5],
             ),
         )
-        adopted += 1
-    return adopted
+    return len(by_date)
 
 
 def _catalogue_plan_from_database(

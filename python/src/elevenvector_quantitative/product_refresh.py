@@ -39,6 +39,7 @@ from .bootstrap import (
     THE_ODDS_API_SPORT_KEYS,
     BootstrapExecutor,
     _active_verified_odds_api_io_fixture_mappings,
+    _aware_datetime,
     _exact_odds_api_io_alias,
     _fixture_status,
     _league_name_from_event,
@@ -52,6 +53,7 @@ from .config import load_local_environment
 from .context import ContextEngine
 from .db_safety import DatabaseEnvironment, require_safe_migration
 from .decision import assess_baq
+from .discovery_pages import record_page_ingestion, retained_uningested_page
 from .features import FeatureEngine, PredictionStage
 from .ingestion import HistoricalIngestionService
 from .market import (
@@ -77,7 +79,7 @@ from .universe_population import (
     schedule_refresh_ttl,
 )
 
-PRODUCT_REFRESH_POLICY_VERSION = "product-refresh-v1.7.0"
+PRODUCT_REFRESH_POLICY_VERSION = "product-refresh-v1.8.0"
 PRODUCT_HORIZON_DAYS = 7
 SCHEDULE_REFRESH_TTL = timedelta(hours=6)
 MAX_FIXTURE_PAGES_PER_DATE = 10
@@ -1114,6 +1116,7 @@ def _checkpoint_fixture_page(
     refresh_after: datetime | None,
     fingerprint: str | None,
 ) -> None:
+    registry_version = current_registry_version(connection)
     response_hash = None
     if fingerprint:
         row = connection.execute(
@@ -1121,6 +1124,15 @@ def _checkpoint_fixture_page(
             (fingerprint,),
         ).fetchone()
         response_hash = str(row[0]) if row else None
+    if state in {"COMPLETE", "PARTIAL_RESUMABLE"}:
+        receipt = connection.execute(
+            """SELECT 1 FROM fixture_discovery_page_ingestions
+               WHERE request_fingerprint=%s AND response_hash=%s AND registry_version=%s
+                 AND query_date=%s LIMIT 1""",
+            (fingerprint, response_hash, registry_version, day),
+        ).fetchone()
+        if receipt is None:
+            raise ValueError("discovery checkpoint requires committed page ingestion")
     connection.execute(
         """INSERT INTO fixture_discovery_checkpoints
            (provider,registry_version,discovery_date,operation_mode,next_offset,
@@ -1139,7 +1151,7 @@ def _checkpoint_fixture_page(
                                           fixture_discovery_checkpoints.last_response_hash),
              updated_at=CURRENT_TIMESTAMP""",
         (
-            current_registry_version(connection),
+            registry_version,
             day,
             mode,
             next_offset,
@@ -1208,10 +1220,18 @@ def _refresh_fixture_horizon(
         )
 
     history = HistoricalIngestionService(connection)
-    london = ZoneInfo("Europe/London")
-    horizon_start_at = datetime.combine(
-        plan.horizon_start, datetime.min.time(), tzinfo=london
-    ).astimezone(UTC)
+    registry_version = current_registry_version(connection)
+    active_leagues = {
+        row[0]
+        for row in connection.execute(
+            "SELECT provider_competition_id FROM canonical_competition_registry "
+            "WHERE registry_version=%s AND provider='highlightly' AND product_enabled "
+            "AND fixture_discovery_enabled AND registry_status='ACTIVE' LIMIT 501",
+            (registry_version,),
+        ).fetchall()
+    }
+    if len(active_leagues) >= 501:
+        raise RuntimeError("discovery registry bound exceeded")
     population = dict(plan.diagnostics.get("fixture_population", {}))
     work = list(population.get("work", []))
     for entry in work:
@@ -1225,12 +1245,14 @@ def _refresh_fixture_horizon(
         pages_for_date = 0
         total = 0
         while pages_for_date < page_bound:
-            result = executor.highlightly.matches(
-                limit=PAGE_LIMIT,
-                offset=offset,
-                date=day.isoformat(),
-                mode=AcquisitionMode.FREE_ONLY,
-            )
+            result = retained_uningested_page(connection, day, offset, registry_version)
+            if result is None:
+                result = executor.highlightly.matches(
+                    limit=PAGE_LIMIT,
+                    offset=offset,
+                    date=day.isoformat(),
+                    mode=AcquisitionMode.FREE_ONLY,
+                )
             page_count += 1
             pages_for_date += 1
             cache_hits += int(result.cache_state is CacheState.HIT)
@@ -1254,44 +1276,44 @@ def _refresh_fixture_horizon(
                 )
                 break
             page_rows = _rows(result.payload)
+            if len(page_rows) > PAGE_LIMIT:
+                raise ValueError("discovery page bound exceeded")
             total = _pagination_total(result.payload, len(page_rows), offset)
-            for match in page_rows:
-                try:
+            with connection.transaction():
+                for match in page_rows:
                     league = match.get("league")
                     if not isinstance(league, dict):
                         continue
                     matched_target = TARGET_BY_LEAGUE.get(_provider_id(league))
+                    if _provider_id(league) not in active_leagues:
+                        continue
                     if matched_target is None:
-                        continue
+                        raise ValueError("active registry fixture has no canonical target")
                     if str(league.get("name")) != matched_target.expected_provider_name:
-                        continue
+                        raise ValueError("active registry provider name conflict")
                     provider_fixture_id = _provider_id(match)
-                    kickoff = datetime.fromisoformat(
-                        str(match.get("date")).replace("Z", "+00:00")
-                    ).astimezone(UTC)
+                    kickoff = _aware_datetime(match.get("date"))
                     source_status = _fixture_status(match)
                     source_counts[matched_target.canonical_name] += 1
-                    if kickoff < horizon_start_at or kickoff >= plan.horizon_end:
-                        items[provider_fixture_id] = RefreshItem(
-                            provider_fixture_id,
-                            matched_target.canonical_name,
-                            _competition_id(connection, matched_target.canonical_name),
-                            None,
-                            kickoff,
-                            source_status,
-                            "SOURCE_STATUS_EXCLUDED",
-                            "HORIZON_POLICY_EXCLUSION",
-                            {"league_id": matched_target.highlightly_league_id},
-                        )
-                        continue
+                    if kickoff.date() != day:
+                        raise ValueError("provider fixture outside requested UTC date")
+                    if source_status == "COMPLETED" and kickoff > datetime.now(UTC):
+                        raise ValueError("completed provider fixture has future kickoff")
                     if source_status not in {"SCHEDULED", "POSTPONED"}:
                         fixture_id = persist_highlightly_fixture(connection, match)
-                        if fixture_id is not None and source_status == "COMPLETED":
+                        if fixture_id is None:
+                            raise ValueError("governed terminal fixture insertion failed")
+                        final_exists = connection.execute(
+                            "SELECT 1 FROM fixture_current_results "
+                            "WHERE fixture_id=%s AND result_finality='FINAL' LIMIT 1",
+                            (fixture_id,),
+                        ).fetchone()
+                        if source_status == "COMPLETED" and not final_exists:
                             history.ingest_completed_result(
                                 fixture_id=fixture_id,
                                 provider="highlightly",
                                 match=match,
-                                observed_at=result.observed_at,
+                                observed_at=datetime.now(UTC),
                             )
                         items[provider_fixture_id] = RefreshItem(
                             provider_fixture_id,
@@ -1307,46 +1329,40 @@ def _refresh_fixture_horizon(
                         continue
                     fixture_id = persist_highlightly_fixture(connection, match)
                     if fixture_id is None:
-                        items[provider_fixture_id] = RefreshItem(
-                            provider_fixture_id,
-                            matched_target.canonical_name,
-                            _competition_id(connection, matched_target.canonical_name),
-                            None,
-                            kickoff,
-                            source_status,
-                            "UNRESOLVED",
-                            "CANONICAL_FIXTURE_IDENTITY_UNRESOLVED",
-                            {"league_id": matched_target.highlightly_league_id},
-                        )
-                    else:
-                        items[provider_fixture_id] = RefreshItem(
-                            provider_fixture_id,
-                            matched_target.canonical_name,
-                            _competition_id(connection, matched_target.canonical_name),
-                            fixture_id,
-                            kickoff,
-                            source_status,
-                            "PERSISTED",
-                            "EXACT_PROVIDER_LEAGUE_TEAM_ORIENTATION_KICKOFF",
-                            {"league_id": matched_target.highlightly_league_id},
-                        )
-                except (KeyError, TypeError, ValueError, psycopg.Error) as error:
-                    warnings.append(f"FIXTURE_IDENTITY_{day.isoformat()}:{type(error).__name__}")
-            complete = not page_rows or offset + len(page_rows) >= total
-            next_offset = offset + PAGE_LIMIT
-            _checkpoint_fixture_page(
-                connection,
-                day=day,
-                mode=mode,
-                next_offset=next_offset,
-                total_count=total,
-                state="COMPLETE" if complete else "PARTIAL_RESUMABLE",
-                observed_at=result.observed_at,
-                refresh_after=(
-                    result.observed_at + schedule_refresh_ttl(day_offset) if complete else None
-                ),
-                fingerprint=result.fingerprint,
-            )
+                        raise ValueError("governed fixture insertion failed")
+                    items[provider_fixture_id] = RefreshItem(
+                        provider_fixture_id,
+                        matched_target.canonical_name,
+                        _competition_id(connection, matched_target.canonical_name),
+                        fixture_id,
+                        kickoff,
+                        source_status,
+                        "PERSISTED",
+                        "EXACT_PROVIDER_LEAGUE_TEAM_ORIENTATION_KICKOFF",
+                        {"league_id": matched_target.highlightly_league_id},
+                    )
+                complete = not page_rows or offset + len(page_rows) >= total
+                next_offset = offset + PAGE_LIMIT
+                record_page_ingestion(
+                    connection,
+                    result,
+                    day=day,
+                    offset=offset,
+                    registry_version=registry_version,
+                )
+                _checkpoint_fixture_page(
+                    connection,
+                    day=day,
+                    mode=mode,
+                    next_offset=next_offset,
+                    total_count=total,
+                    state="COMPLETE" if complete else "PARTIAL_RESUMABLE",
+                    observed_at=result.observed_at,
+                    refresh_after=(
+                        result.observed_at + schedule_refresh_ttl(day_offset) if complete else None
+                    ),
+                    fingerprint=result.fingerprint,
+                )
             if complete:
                 break
             offset = next_offset

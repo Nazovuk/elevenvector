@@ -507,7 +507,7 @@ def test_feq_decomposition_uses_existing_product_dimensions_and_m9_floor() -> No
         M9_MINIMUM_FEQ
         == DecisionPolicy().thresholds[next(iter(DecisionPolicy().thresholds))].minimum_feq
     )
-    assert PRODUCT_REFRESH_POLICY_VERSION == "product-refresh-v1.7.0"
+    assert PRODUCT_REFRESH_POLICY_VERSION == "product-refresh-v1.8.0"
 
 
 def test_stats_enrichment_is_narrow_and_comparison_decision_funnel_remains_existing_path() -> None:
