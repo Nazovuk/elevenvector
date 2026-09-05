@@ -105,7 +105,9 @@ class PostgresAcquisitionStore:
     def get_cache(self, fingerprint: str) -> CacheEntry | None:
         with self.connection.cursor(row_factory=dict_row) as cursor:
             cursor.execute(
-                "SELECT * FROM provider_response_cache WHERE request_fingerprint = %s",
+                "SELECT request_fingerprint, provider, operation, payload, response_hash, observed_at, "
+                "provider_updated_at, expires_at, status, schema_version, fingerprint_version, "
+                "retention_state FROM provider_response_cache WHERE request_fingerprint = %s LIMIT 1",
                 (fingerprint,),
             )
             row = cursor.fetchone()
