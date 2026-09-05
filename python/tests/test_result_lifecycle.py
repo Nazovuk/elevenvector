@@ -56,13 +56,18 @@ def test_resumable_page_and_retry_cooldown_do_not_rescan_first_page():
 
 def test_metadata_overflow_and_naive_time_fail_closed():
     class Connection:
-        def execute(self, sql, params):
+        def execute(self, sql, params=None):
+            if "canonical_country_registry" in sql:
+                return self
             assert "LIMIT 367" in sql
             assert "prospective_observations" not in sql
             assert "fixture_discovery_checkpoints" not in sql
             assert "r.result_finality='FINAL'" in sql
             self.rows = [(date(2026, 8, 22), 1, None, None, None, None, None)] * 367
             return self
+
+        def fetchone(self):
+            return ("test-registry-authority",)
 
         def fetchall(self):
             return self.rows

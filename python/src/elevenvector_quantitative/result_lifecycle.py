@@ -20,8 +20,9 @@ from .adapters import HighlightlyAdapter
 from .bootstrap import _fixture_status, _provider_id, _rows, persist_highlightly_fixture
 from .ingestion import HistoricalIngestionService
 from .persistence import PostgresAcquisitionStore
+from .universe_population import current_registry_version
 
-RESULT_LIFECYCLE_POLICY_VERSION = "completed-result-lifecycle-v1.0.0"
+RESULT_LIFECYCLE_POLICY_VERSION = "completed-result-lifecycle-v1.0.1"
 PAGE_LIMIT = 100
 MAX_PAGES_PER_DATE = 10
 MAX_REQUESTS_PER_RUN = 2
@@ -53,11 +54,12 @@ def pending_dates(connection: psycopg.Connection[Any], as_of: datetime) -> list[
              AND NOT EXISTS (SELECT 1 FROM fixture_current_results r
                              WHERE r.fixture_id=f.id AND r.result_finality='FINAL')
              AND EXISTS (SELECT 1 FROM canonical_competition_registry g
-                         WHERE g.competition_id=s.competition_id AND g.product_enabled
+                         WHERE g.competition_id=s.competition_id AND g.registry_version=%s
+                           AND g.product_enabled
                            AND g.fixture_discovery_enabled AND g.registry_status='ACTIVE')
            GROUP BY 1,cp.next_offset,cp.total_count,cp.state,cp.observed_at,cp.refresh_after
            ORDER BY cp.observed_at NULLS FIRST,1 LIMIT 367""",
-        (as_of - RESULT_DELAY,),
+        (as_of - RESULT_DELAY, current_registry_version(connection)),
     ).fetchall()
     if len(rows) > MAX_PENDING_DATES:
         raise RuntimeError("RESULT_LIFECYCLE_DATE_BOUND_EXCEEDED")
@@ -86,6 +88,8 @@ def ingest_result_page(
     """Reconcile only already-persisted identities; retain actual observation time."""
     counts = {"new_results": 0, "terminal_without_result": 0, "nonterminal": 0, "unresolved": 0}
     history = HistoricalIngestionService(connection)
+    # Use the same published authority as discovery and web reads, once per replay page.
+    registry_version = current_registry_version(connection)
     for match in _rows(payload):
         try:
             kickoff = datetime.fromisoformat(str(match.get("date")).replace("Z", "+00:00"))
@@ -110,6 +114,7 @@ def ingest_result_page(
                JOIN canonical_competition_registry g ON g.competition_id=s.competition_id
                  AND g.product_enabled AND g.fixture_discovery_enabled
                  AND g.registry_status='ACTIVE' AND g.provider='highlightly'
+                 AND g.registry_version=%s
                JOIN provider_entity_mappings hm ON hm.team_id=f.home_team_id
                  AND hm.provider='highlightly' AND hm.entity_type='TEAM' AND hm.valid_to IS NULL
                JOIN provider_entity_mappings am ON am.team_id=f.away_team_id
@@ -120,7 +125,7 @@ def ingest_result_page(
                  AND hm.mapping_state IN ('VERIFIED','AUTO_HIGH_CONFIDENCE','AUTO_PROVISIONAL')
                  AND am.mapping_state IN ('VERIFIED','AUTO_HIGH_CONFIDENCE','AUTO_PROVISIONAL')
                LIMIT 2""",
-            (provider_id,),
+            (registry_version, provider_id),
         ).fetchall()
         if not row:
             continue  # No discovery/history expansion from a result refresh.
