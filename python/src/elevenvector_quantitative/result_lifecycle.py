@@ -18,11 +18,18 @@ from .acquisition import (
 )
 from .adapters import HighlightlyAdapter
 from .bootstrap import _fixture_status, _provider_id, _rows, persist_highlightly_fixture
+from .fixture_provenance import (
+    NORMAL_EXACT_DAILY_CAP,
+    STALE_AGE,
+    exact_lookup,
+    retry_delay,
+    stale_candidates,
+)
 from .ingestion import HistoricalIngestionService
 from .persistence import PostgresAcquisitionStore
 from .universe_population import current_registry_version
 
-RESULT_LIFECYCLE_POLICY_VERSION = "completed-result-lifecycle-v1.0.1"
+RESULT_LIFECYCLE_POLICY_VERSION = "completed-result-lifecycle-v1.1.0"
 PAGE_LIMIT = 100
 MAX_PAGES_PER_DATE = 10
 MAX_REQUESTS_PER_RUN = 2
@@ -50,6 +57,10 @@ def pending_dates(connection: psycopg.Connection[Any], as_of: datetime) -> list[
            LEFT JOIN fixture_result_refresh_checkpoints cp
              ON cp.query_date=(f.kickoff_at AT TIME ZONE 'UTC')::date
            WHERE f.kickoff_at<=%s
+             AND f.kickoff_at>=%s
+             AND NOT EXISTS(SELECT 1 FROM fixture_current_lifecycle p
+                            WHERE p.fixture_id=f.id
+                              AND p.lifecycle_state='STALE_PROVENANCE_REQUIRED')
              AND f.fixture_status NOT IN ('CANCELLED','ABANDONED')
              AND NOT EXISTS (SELECT 1 FROM fixture_current_results r
                              WHERE r.fixture_id=f.id AND r.result_finality='FINAL')
@@ -59,7 +70,7 @@ def pending_dates(connection: psycopg.Connection[Any], as_of: datetime) -> list[
                            AND g.fixture_discovery_enabled AND g.registry_status='ACTIVE')
            GROUP BY 1,cp.next_offset,cp.total_count,cp.state,cp.observed_at,cp.refresh_after
            ORDER BY cp.observed_at NULLS FIRST,1 LIMIT 367""",
-        (as_of - RESULT_DELAY, current_registry_version(connection)),
+        (as_of - RESULT_DELAY, as_of - STALE_AGE, current_registry_version(connection)),
     ).fetchall()
     if len(rows) > MAX_PENDING_DATES:
         raise RuntimeError("RESULT_LIFECYCLE_DATE_BOUND_EXCEEDED")
@@ -203,6 +214,24 @@ def _refresh_results(
     )
     adapter = HighlightlyAdapter(service, environment.get("HIGHLIGHTLY_API_KEY"))
     pages = []
+    stale_outcomes = []
+    exact_used = int(
+        connection.execute(
+            """SELECT count(*) FROM provider_requests WHERE provider='highlightly'
+           AND request_metadata->>'reason'='stale_fixture_provenance'
+           AND requested_at>=date_trunc('day',%s::timestamptz) LIMIT 1""",
+            (as_of,),
+        ).fetchone()[0]
+    )
+    # A date-specific command cannot quietly expand into unrelated fixture lookups.
+    if query_date is None and capacity and exact_used < NORMAL_EXACT_DAILY_CAP:
+        candidate = next((r for r in stale_candidates(connection, as_of) if r["due"]), None)
+        if candidate is not None:
+            outcome = exact_lookup(connection, adapter, candidate, retain=retain)
+            stale_outcomes.append(outcome)
+            capacity -= 1
+            if not outcome["contract_valid"]:
+                capacity = 0  # Stop-loss: no subsequent request after an unexpected response.
     # Each date gets one page before the next run; oldest observed date wins fairly.
     for entry in work[:capacity]:
         result = adapter.matches(
@@ -253,7 +282,8 @@ def _refresh_results(
         state = "COMPLETE" if not still_pending else "RETRY" if page_end else "PARTIAL"
         if next_offset >= PAGE_LIMIT * MAX_PAGES_PER_DATE and still_pending and not page_end:
             state = "BLOCKED"
-        due = as_of + RETRY_TTL if state != "PARTIAL" else as_of
+        kickoff_bound = datetime.combine(entry["date"], datetime.min.time(), tzinfo=UTC)
+        due = as_of + retry_delay(kickoff_bound, as_of) if state != "PARTIAL" else as_of
         connection.execute(
             """INSERT INTO fixture_result_refresh_checkpoints
                (query_date,next_offset,total_count,state,observed_at,refresh_after,
@@ -291,10 +321,13 @@ def _refresh_results(
         "pending_dates": len(work),
         "request_cap": max_requests,
         "pages": pages,
-        "new_results": sum(p.get("new_results", 0) for p in pages),
-        "provider_units": sum(p.get("units", 0) for p in pages),
+        "stale_lookups": stale_outcomes,
+        "new_results": sum(p.get("new_results", 0) for p in pages + stale_outcomes),
+        "provider_units": sum(p.get("units", 0) for p in pages + stale_outcomes),
         "status": (
-            "BLOCKED_PAGE_BOUND"
+            "BLOCKED_EXACT_PROVENANCE"
+            if any(not p.get("contract_valid") for p in stale_outcomes)
+            else "BLOCKED_PAGE_BOUND"
             if any(r["state"] == "BLOCKED" for r in pending)
             or any(p.get("state") == "BLOCKED" for p in pages)
             else "BLOCKED_PROVIDER"
@@ -311,7 +344,8 @@ def refresh_results(
 ) -> dict[str, Any]:
     """Fail closed before acquisition when deployment precedes its schema or a run overlaps."""
     ready = connection.execute(
-        "SELECT to_regclass('fixture_result_refresh_checkpoints') IS NOT NULL LIMIT 1"
+        "SELECT to_regclass('fixture_result_refresh_checkpoints') IS NOT NULL "
+        "AND to_regclass('fixture_current_lifecycle') IS NOT NULL LIMIT 1"
     ).fetchone()[0]
     if not ready:
         return {"status": "BLOCKED_SCHEMA_NOT_INSTALLED", "provider_units": 0, "new_results": 0}

@@ -591,13 +591,18 @@ def persist_highlightly_fixture_for_target(
             "SELECT pg_advisory_xact_lock(hashtext(%s))",
             ("highlightly-fixture:" + _provider_id(match),),
         )
-        return _persist_highlightly_fixture_for_target(
+        fixture_id = _persist_highlightly_fixture_for_target(
             connection,
             match,
             target,
             coverage_status=coverage_status,
             competition_type=competition_type,
         )
+        if fixture_id is not None:
+            from .fixture_provenance import record_discovery_identity
+
+            record_discovery_identity(connection, fixture_id, match)
+        return fixture_id
 
 
 def _persist_highlightly_fixture_for_target(

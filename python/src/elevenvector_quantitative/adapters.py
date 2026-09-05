@@ -177,6 +177,29 @@ class HighlightlyAdapter:
             "match_detail", f"/matches/{_non_empty(match_id, 'match_id')}", {}, mode
         )
 
+    def fixture_status(
+        self, match_id: str, *, mode: AcquisitionMode = AcquisitionMode.OFFLINE
+    ) -> AcquisitionResult:
+        """Exact-ID provenance lookup; same documented route, separate quota audit reason."""
+        match_id = _non_empty(match_id, "match_id")
+        if not match_id.isascii() or not match_id.isdecimal():
+            raise ValueError("exact fixture ID must be a positive decimal provider ID")
+        if int(match_id) <= 0:
+            raise ValueError("exact fixture ID must be positive")
+        return self.acquisition.acquire(
+            AcquisitionRequest(
+                provider="highlightly",
+                operation="match_detail",
+                base_url=self.base_url,
+                path=f"/matches/{match_id}",
+                query={},
+                reason="stale_fixture_provenance",
+                mode=mode,
+                cache_policy=CachePolicy(timedelta(days=7), retain_payload=True),
+                secret_headers={"x-rapidapi-key": _non_empty(self.api_key, "HIGHLIGHTLY_API_KEY")},
+            )
+        )
+
     def lineups(
         self, match_id: str, *, mode: AcquisitionMode = AcquisitionMode.OFFLINE
     ) -> AcquisitionResult:
