@@ -83,3 +83,9 @@ persistence. Acquisition and append-only result ingestion are a separate,
 explicitly authorized persistence boundary. Production champion assignments stay
 unchanged. Record coverage ceilings honestly, including successful pages yielding
 zero completed results and zero forecast gain.
+
+A finite matched report can serve as the sole M6 authority for certification.
+The certification command binds its artifact schema fields from the validated
+research snapshot before fitting. Explicit schema contradictions fail closed.
+This separate schema contract neither changes the immutable M6 report nor creates
+a second report or selection run.

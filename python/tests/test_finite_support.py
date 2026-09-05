@@ -255,3 +255,21 @@ def test_finite_research_selection_is_holdout_blind(monkeypatch):
     assert first["b3_ranking"] == second["b3_ranking"]
     assert first["fold_support_audits"] == second["fold_support_audits"]
     assert first["holdout"]["metrics"] != second["holdout"]["metrics"]
+
+
+def test_single_finite_report_uses_validated_snapshot_schema_contract():
+    from elevenvector_quantitative.finite_artifact import certification_report_contract
+    from elevenvector_quantitative.research_snapshot import build_research_snapshot
+
+    snapshot = build_research_snapshot((sample(0),))
+    report = {"dataset_fingerprint": dataset_fingerprint(snapshot.samples), "report_id": "original"}
+    contract = certification_report_contract(snapshot, report)
+    assert contract["model_specification_version"] == snapshot.model_specification_version
+    assert contract["feature_schema_version"] == snapshot.feature_schema_version
+    assert contract["data_contract_version"] == snapshot.data_contract_version
+    assert contract["report_id"] == "original"
+    assert "model_specification_version" not in report
+    with pytest.raises(ValueError, match="schema contract mismatch"):
+        certification_report_contract(snapshot, {**report, "feature_schema_version": "different"})
+    with pytest.raises(ValueError, match="authority mismatch"):
+        certification_report_contract(snapshot, {**report, "dataset_fingerprint": "different"})

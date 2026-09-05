@@ -314,3 +314,21 @@ def create_certified_artifact(
         status=ArtifactStatus.SHADOW_ELIGIBLE,
     )
     return artifact, certificate
+
+
+def certification_report_contract(snapshot, report):
+    """Bind artifact schema fields to the validated snapshot, not a second M6 run.
+
+    Finite matched reports carry research/scope versions; their snapshot owns
+    the feature/data/model schema versions. Return a separate contract without
+    mutating or rehashing the immutable report being referenced.
+    """
+    if report["dataset_fingerprint"] != dataset_fingerprint(snapshot.samples):
+        raise ValueError("snapshot/research authority mismatch")
+    contract = {key: report[key] for key in ("report_id", "dataset_fingerprint")}
+    for field in ("model_specification_version", "feature_schema_version", "data_contract_version"):
+        value = getattr(snapshot, field)
+        if field in report and report[field] != value:
+            raise ValueError("snapshot/report schema contract mismatch")
+        contract[field] = value
+    return contract

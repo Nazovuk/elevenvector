@@ -12,6 +12,7 @@ from pathlib import Path
 from uuid import UUID
 
 from elevenvector_quantitative.finite_artifact import (
+    certification_report_contract,
     create_certified_artifact,
     fit_until_objective_certificate,
     numerical_audit,
@@ -75,6 +76,7 @@ def main():
         {k: v for k, v in selection.items() if k != "report_id"}
     ):
         parser.error("finite selection report content hash mismatch")
+    canonical = certification_report_contract(snapshot, canonical)
     scope = finite_support_scope(
         snapshot.samples,
         available_by=max(s.target_observed_at for s in snapshot.samples),
