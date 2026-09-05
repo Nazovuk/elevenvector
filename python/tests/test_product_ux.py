@@ -162,14 +162,12 @@ def test_rendering_has_no_provider_acquisition_or_client_secret() -> None:
     assert 'fetch("https://' not in source
 
 
-def test_performance_waits_for_real_outcomes_and_keeps_small_samples_honest() -> None:
+def test_performance_does_not_reconstruct_history_or_infer_missing_report() -> None:
     performance = read("app/performance/page.tsx")
     database = read("lib/db.ts")
-    assert "Prospective forecasts are live. Waiting for completed matches." in performance
+    assert "Performance report unavailable" in performance
     assert "same fixture · stage · cutoff · data class" in performance
     assert "pre-match descriptive only" in performance
     assert "not a profitability claim" in performance
-    assert '"NO_EVALUATED_MATCHES"' in database
-    assert '"INSUFFICIENT_MATCHED_EVIDENCE"' in database
-    assert '"EARLY_SIGNAL_ONLY"' in database
-    assert "SUFFICIENT_FOR_PROSPECTIVE_COMPARISON" not in database
+    assert "getProspectivePerformance" not in database
+    assert "FROM prospective_evaluations" not in database

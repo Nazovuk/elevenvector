@@ -28,9 +28,9 @@ export default async function TodayPage({ searchParams }: { searchParams: Search
   const selectedDate = requestedDate ?? nextDate?.data ?? isoDateInLondon();
   const view = boardView(one(params.view));
   const [fixtures, champion, opportunities] = await Promise.all([
-    getDailyFixtures(selectedDate, mode),
+    getDailyFixtures(selectedDate, mode, one(params.horizon) === "1"),
     getChampionStatus(),
-    getTopSelections(mode, selectedDate),
+    getTopSelections(mode, selectedDate, one(params.horizon) === "1"),
   ]);
   const filters = {
     competition: one(params.competition),
@@ -55,6 +55,7 @@ export default async function TodayPage({ searchParams }: { searchParams: Search
   return <div className="decision-board">
     <TodayControls selectedDate={selectedDate} mode={mode} view={view} competitions={competitions} query={query} filters={filters} />
     {mode === "SHADOW" ? <div className="shadow-notice"><strong>Shadow intelligence</strong><span>Unvalidated</span></div> : champion.data.availability === "NO_CHAMPION" ? <div className="production-notice"><strong>No production model is approved yet.</strong><span>William Hill prices remain available.</span></div> : null}
+    <a href={`/?date=${selectedDate}&mode=${mode}&horizon=1`}>All governed fixtures · 8-day horizon</a>
     <div className="board-summary" aria-label="Today summary">
       <span>{fixtures.data.length} matches</span><i>·</i><span>{forecastCount} analysed</span><i>·</i><span>{whCount} market-priced</span><i>·</i><span>{opportunities.data.length} {mode.toLowerCase()} opportunities</span><i>·</i><span>£0.00</span>
     </div>

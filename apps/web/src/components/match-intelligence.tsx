@@ -53,7 +53,7 @@ export async function MatchIntelligence({ fixtureId, searchParams, embedded = fa
   const mode = parsedMode === "SHADOW" ? "SHADOW" : "PRODUCTION";
   const date = one(searchParams.date);
   const detailPromise = getFixtureDetail(fixtureId, mode);
-  const boardPromise = date ? Promise.all([getDailyFixtures(date, mode), getTopSelections(mode, date)]) : null;
+  const boardPromise = date ? Promise.all([getDailyFixtures(date, mode, one(searchParams.horizon) === "1"), getTopSelections(mode, date, one(searchParams.horizon) === "1")]) : null;
   const [detail, board] = await Promise.all([detailPromise, boardPromise]);
   if (!detail.data) notFound();
   const data = detail.data;

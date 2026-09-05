@@ -570,6 +570,10 @@ class FeatureEngine:
                         snapshot.content_hash,
                     ),
                 ).fetchone()
+            # Persist readiness in the same transaction as immutable feature evidence.
+            from .forecast_readiness import persist_readiness
+
+            persist_readiness(self.connection, content, snapshot.content_hash)
         return replace(snapshot, created_at=row[1])
 
     def _fixture_features(

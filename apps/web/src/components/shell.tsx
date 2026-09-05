@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 import { ShellNavigation } from "@/components/shell-navigation";
 import type { SystemStatus } from "@/lib/types";
 
-export function ProductShell({ children, system }: { children: ReactNode; system: SystemStatus }) {
+export function ProductShell({ children, system }: { children: ReactNode; system: Pick<SystemStatus, "databaseState"> }) {
   const degraded = system.databaseState !== "CONNECTED";
   return <div className="product-shell">
     <header className="topbar">

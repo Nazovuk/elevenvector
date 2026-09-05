@@ -54,7 +54,7 @@ export function FixtureIntelligenceCard({ fixture, mode, query, ranked, alternat
   const fair = fixture.marketFairProbabilities ?? {};
   const productionEmpty = mode === "PRODUCTION" && !fixture.probabilities;
 
-  return <article className={`fixture-card fixture-card-${mode.toLowerCase()}`} id={`fixture-${fixture.id}`}>
+  return <article className={`fixture-card fixture-card-${mode.toLowerCase()}`} id={`fixture-${fixture.id}`} data-forecast={fixture.probabilities ? "available" : "unavailable"} data-unavailable-reason={forecastReason ?? undefined}>
     <Link href={matchHref(fixture.id, query) as Route} className="fixture-card-link" aria-label={title} prefetch={false} scroll={false}>
       <div className="fixture-match-zone">
         <div className="fixture-card-meta">

@@ -1510,6 +1510,10 @@ def _materialize_forecasts(
                 {"fixture_id": str(fixture_id), "state": "UNAVAILABLE", "reason": reason}
             )
             continue
+        # Materialize evidence even when no artifact can forecast this fixture.
+        from .forecast_readiness import persist_readiness
+
+        persist_readiness(connection, feature.content(), feature.content_hash)
         selected = None
         result = None
         compatibility_reasons = []

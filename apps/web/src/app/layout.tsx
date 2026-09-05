@@ -2,7 +2,7 @@ import type { Metadata } from "next";
 import type { ReactNode } from "react";
 
 import { ProductShell } from "@/components/shell";
-import { getSystemStatus } from "@/lib/db";
+import { getProductShellStatus } from "@/lib/db";
 
 import "./globals.css";
 import "./fonts.css";
@@ -14,7 +14,7 @@ export const metadata: Metadata = {
 };
 
 export default async function RootLayout({ children, match }: { children: ReactNode; match?: ReactNode }) {
-  const system = await getSystemStatus();
+  const system = await getProductShellStatus();
   return (
     <html lang="en">
       <body>

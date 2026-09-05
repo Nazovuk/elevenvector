@@ -61,7 +61,7 @@ export function neighbourFixtures(fixtures: DailyFixture[], fixtureId: string) {
   };
 }
 
-const ALLOWED_KEYS = ["date", "mode", "view", "competition", "wh", "decision", "prediction", "market"] as const;
+const ALLOWED_KEYS = ["horizon", "date", "mode", "view", "competition", "wh", "decision", "prediction", "market"] as const;
 
 export function boardQuery(params: Record<string, string | string[] | undefined>): URLSearchParams {
   const query = new URLSearchParams();
