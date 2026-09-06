@@ -790,6 +790,7 @@ class HistoricalIngestionService:
             ingested_at=observed_at,
             source_observed_at=result.provider_observed_at,
             correction=predecessor is not None,
+            recorded_at=datetime.now(UTC),
         )
 
     def _persist_historical_availability(
@@ -801,6 +802,7 @@ class HistoricalIngestionService:
         ingested_at: datetime,
         source_observed_at: datetime | None,
         correction: bool,
+        recorded_at: datetime | None = None,
     ) -> None:
         kickoff = self.connection.execute(
             "SELECT kickoff_at FROM fixtures WHERE id = %s", (fixture_id,)
@@ -840,7 +842,7 @@ class HistoricalIngestionService:
                 source_domain,
                 source_record_id,
                 fixture_id,
-                ingested_at,
+                recorded_at or ingested_at,
                 source_observed_at,
                 effective_at,
                 model_available_at,

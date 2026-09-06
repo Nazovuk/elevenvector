@@ -293,7 +293,9 @@ def reconcile_exact_response(
                             "Finished",
                         }:
                             raise ValueError("unqualified provider lifecycle status")
-                        counts = ingest_result_page(connection, {"data": [match]}, now)
+                        counts = ingest_result_page(
+                            connection, {"data": [match]}, result.observed_at
+                        )
                         if counts["unresolved"]:
                             raise ValueError("immutable identity or result conflict")
                         current = connection.execute(

@@ -343,7 +343,10 @@ class CanonicalHistoryIngestor:
                 if before and before[0][1] > source_observed_at:
                     raise ValueError("retained evidence predates a different canonical result")
                 HistoricalIngestionService(c).ingest_completed_result(
-                    fixture_id=fixture_id, provider="highlightly", match=row, observed_at=now
+                    fixture_id=fixture_id,
+                    provider="highlightly",
+                    match=row,
+                    observed_at=source_observed_at,
                 )
             result = c.execute(
                 "SELECT r.id,f.home_team_id,f.away_team_id,r.created_at "

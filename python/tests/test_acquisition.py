@@ -126,6 +126,29 @@ def test_cache_hit_is_network_and_quota_free() -> None:
     assert store.usage[-1].units == 0
 
 
+@pytest.mark.parametrize("mode", list(AcquisitionMode))
+def test_cache_replay_preserves_evidence_time_and_records_access_separately(mode) -> None:
+    """A new client/repeated access must not make retained evidence look newer."""
+    transport = FakeTransport([success_response({"data": [1]})])
+    store = MemoryAcquisitionStore()
+    first = service(transport, store=store).acquire(request())
+    entry = store.get_cache(first.fingerprint)
+    assert entry is not None
+    for minutes in (1, 5, 9):
+        access = NOW + timedelta(minutes=minutes)
+        replay = AcquisitionService(transport, store=store, now=lambda: access).acquire(
+            request(mode=mode)
+        )
+        assert replay.status is AcquisitionStatus.CACHE_HIT
+        assert replay.observed_at == first.observed_at == entry.observed_at == NOW
+        assert replay.response_hash == first.response_hash
+        assert replay.payload == first.payload
+        assert replay.request_units == 0
+        assert store.usage[-1].occurred_at == access
+        assert store.get_cache(first.fingerprint) == entry
+    assert len(transport.calls) == len(store.provider_requests) == 1
+
+
 def test_cache_only_and_offline_misses_do_not_use_transport() -> None:
     transport = FakeTransport()
     client = service(transport)

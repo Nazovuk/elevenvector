@@ -8,9 +8,16 @@ from uuid import uuid4
 import psycopg
 import pytest
 
-from elevenvector_quantitative.acquisition import TransportResponse
+from elevenvector_quantitative.acquisition import (
+    AcquisitionRequest,
+    AcquisitionStatus,
+    CacheEntry,
+    TransportResponse,
+    response_hash,
+)
 from elevenvector_quantitative.bootstrap import persist_highlightly_fixture
 from elevenvector_quantitative.competition_universe import sync_registry
+from elevenvector_quantitative.persistence import PostgresAcquisitionStore
 from elevenvector_quantitative.result_lifecycle import (
     ingest_result_page,
     pending_dates,
@@ -105,6 +112,79 @@ def test_global_result_ingestion_idempotency_and_terminal_suppression(connection
         == []
     )
     assert transport.calls == 1
+
+
+def test_persisted_cache_replay_keeps_source_time_without_network(connection):
+    m, fid = match(connection)
+    now = datetime.now(UTC)
+    observed = now - timedelta(minutes=5)
+    day = datetime.fromisoformat(m["date"]).date()
+    m["state"] = {"description": "Finished", "score": {"current": "2 - 1"}}
+    payload = {"data": [m], "pagination": {"totalCount": 1}}
+    request = AcquisitionRequest(
+        "highlightly",
+        "matches",
+        "https://soccer.highlightly.net",
+        "/matches",
+        query={"date": str(day), "limit": 100, "offset": 0},
+    )
+    store = PostgresAcquisitionStore(connection)
+    entry = CacheEntry(
+        request.fingerprint(),
+        "highlightly",
+        "matches",
+        payload,
+        response_hash(payload),
+        observed,
+        None,
+        now + timedelta(minutes=20),
+        AcquisitionStatus.SUCCESS_DATA,
+        schema_version="acquisition-envelope-v1.0.0",
+        retention_state="PERMITTED",
+    )
+    store.put_cache(entry)
+
+    class NoNetwork:
+        def send(self, request):
+            raise AssertionError("cache replay must not use a provider")
+
+    result = refresh_results(
+        connection,
+        {"HIGHLIGHTLY_API_KEY": "test"},
+        as_of=now,
+        query_date=day,
+        max_requests=1,
+        transport=NoNetwork(),
+    )
+    assert result["pages"][0]["status"] == "CACHE_HIT" and result["new_results"] == 1
+    row = connection.execute(
+        "SELECT id,observed_at,created_at FROM fixture_results WHERE fixture_id=%s LIMIT 1", (fid,)
+    ).fetchone()
+    assert row[1] == observed
+    ingested = connection.execute(
+        "SELECT ingested_at,model_available_at FROM historical_evidence_availability "
+        "WHERE source_record_id=%s LIMIT 1",
+        (row[0],),
+    ).fetchone()
+    assert ingested[0] >= now  # Operational ingestion does not replace evidence time.
+    assert ingested[1] == datetime.fromisoformat(m["date"]) + timedelta(hours=8)
+    assert connection.execute(
+        "SELECT observed_at FROM fixture_result_refresh_checkpoints WHERE query_date=%s LIMIT 1",
+        (day,),
+    ).fetchone() == (observed,)
+    usage = connection.execute(
+        "SELECT occurred_at,actual_units FROM usage_ledger ORDER BY occurred_at DESC LIMIT 1"
+    ).fetchone()
+    assert usage[0] >= now and usage[1] == 0
+    assert store.get_cache(request.fingerprint()) == entry
+    assert ingest_result_page(connection, payload, observed)["new_results"] == 0
+    assert (
+        connection.execute(
+            "SELECT id,observed_at,created_at FROM fixture_results WHERE fixture_id=%s LIMIT 1",
+            (fid,),
+        ).fetchone()
+        == row
+    )
 
 
 def test_date_page_resumes_and_terminal_dates_never_enter_queue(connection):

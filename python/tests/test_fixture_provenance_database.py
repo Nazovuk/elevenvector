@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -85,6 +86,29 @@ def reconcile(c, row, fid, payload):
     return reconcile_exact_response(
         c, fixture_id=fid, provider_fixture_id=row["id"], result=response(payload)
     )
+
+
+def test_exact_cache_response_keeps_original_observation_time(connection):
+    row, fid = seeded(connection)
+    row["state"] = {"description": "Finished", "score": {"current": "2 - 1"}}
+    observed = datetime.now(UTC) - timedelta(minutes=5)
+    result = replace(
+        response([row]),
+        status=AcquisitionStatus.CACHE_HIT,
+        observed_at=observed,
+        cache_state=CacheState.HIT,
+        request_units=0,
+    )
+    outcome = reconcile_exact_response(
+        connection, fixture_id=fid, provider_fixture_id=row["id"], result=result
+    )
+    assert outcome["new_results"] == 1
+    assert connection.execute(
+        "SELECT observed_at FROM fixture_results WHERE fixture_id=%s LIMIT 1", (fid,)
+    ).fetchone() == (observed,)
+    assert reconcile_exact_response(
+        connection, fixture_id=fid, provider_fixture_id=row["id"], result=result
+    )["duplicate"]
 
 
 def test_absence_is_visible_unresolved_and_not_cancelled(connection):

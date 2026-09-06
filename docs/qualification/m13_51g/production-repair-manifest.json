@@ -1,0 +1,502 @@
+{
+  "captured_at": "2026-09-06 15:59:27.983505+00:00",
+  "entries": [
+    {
+      "availability": {
+        "availability_basis": "DERIVED_COMPLETED_FIXTURE_SETTLEMENT",
+        "created_at": "2026-09-06 15:32:55.803671+00:00",
+        "derivation_detail": {
+          "derivation": "completed_fixture_settlement_plus_8h",
+          "exact": false,
+          "source_fixture_id": "9e5ff6e6-6487-4f6a-a18d-ad298489c4aa"
+        },
+        "event_effective_at": "2026-09-06 01:30:00+00:00",
+        "fixture_id": "9e5ff6e6-6487-4f6a-a18d-ad298489c4aa",
+        "id": "44817ba7-38d7-407d-948e-a63d367d628f",
+        "ingested_at": "2026-09-06 15:32:30.915893+00:00",
+        "model_available_at": "2026-09-06 01:30:00+00:00",
+        "source_domain": "RESULT",
+        "source_observed_at": null,
+        "source_record_id": "009f3b4c-db1c-4881-a862-6c0c1b86a6b4",
+        "temporal_policy_version": "historical-availability-v1.0.0"
+      },
+      "fixture": {
+        "away_team_id": "681bc1db-5de1-4941-84b8-6bdab840c735",
+        "competition_season_id": "c721e5fb-f3e1-4521-9bd5-ea6569b0a3ad",
+        "fixture_status": "COMPLETED",
+        "home_team_id": "884da0f4-99bb-4f37-952f-61ab2866eb73",
+        "id": "9e5ff6e6-6487-4f6a-a18d-ad298489c4aa",
+        "kickoff_at": "2026-09-05 17:30:00+00:00",
+        "provider_away_id": "385436",
+        "provider_fixture_id": "1270639096",
+        "provider_home_id": "370118"
+      },
+      "match": {
+        "awayTeam": {
+          "id": 385436,
+          "logo": "https://highlightly.net/soccer/images/teams/385436.png",
+          "name": "Tigre"
+        },
+        "country": {
+          "code": "AR",
+          "logo": "https://highlightly.net/soccer/images/countries/AR.svg",
+          "name": "Argentina"
+        },
+        "date": "2026-09-05T17:30:00.000Z",
+        "homeTeam": {
+          "id": 370118,
+          "logo": "https://highlightly.net/soccer/images/teams/370118.png",
+          "name": "Gimnasia La Plata"
+        },
+        "id": 1270639096,
+        "league": {
+          "id": 109712,
+          "logo": "https://highlightly.net/soccer/images/leagues/109712.png",
+          "name": "Liga Profesional Argentina",
+          "season": 2026
+        },
+        "round": "Clausura - 8",
+        "state": {
+          "clock": 90,
+          "description": "Finished",
+          "score": {
+            "current": "2 - 1",
+            "penalties": null
+          }
+        }
+      },
+      "result": {
+        "away_score": 1,
+        "content_hash": "c2405d7523ca3405dcfb4d13bf80ce49149a147103e665b7623253a77cd0c896",
+        "created_at": "2026-09-06 15:32:55.803671+00:00",
+        "fixture_id": "9e5ff6e6-6487-4f6a-a18d-ad298489c4aa",
+        "home_score": 2,
+        "id": "009f3b4c-db1c-4881-a862-6c0c1b86a6b4",
+        "normalizer_version": "highlightly-normalizer-v1.1.0",
+        "observed_at": "2026-09-06 15:32:30.915893+00:00",
+        "provider": "highlightly",
+        "provider_fixture_id": "1270639096",
+        "provider_observed_at": null,
+        "result_finality": "FINAL",
+        "supersedes_result_id": null
+      }
+    },
+    {
+      "availability": {
+        "availability_basis": "DERIVED_COMPLETED_FIXTURE_SETTLEMENT",
+        "created_at": "2026-09-06 15:32:52.170900+00:00",
+        "derivation_detail": {
+          "derivation": "completed_fixture_settlement_plus_8h",
+          "exact": false,
+          "source_fixture_id": "636238f9-4e8b-4d01-a0b0-2b867a366bec"
+        },
+        "event_effective_at": "2026-09-06 01:30:00+00:00",
+        "fixture_id": "636238f9-4e8b-4d01-a0b0-2b867a366bec",
+        "id": "774c28bb-9b37-4f29-8456-ddf9e519ab68",
+        "ingested_at": "2026-09-06 15:32:30.915893+00:00",
+        "model_available_at": "2026-09-06 01:30:00+00:00",
+        "source_domain": "RESULT",
+        "source_observed_at": null,
+        "source_record_id": "0af9797f-5b94-494d-8168-e3e96e3e6d33",
+        "temporal_policy_version": "historical-availability-v1.0.0"
+      },
+      "fixture": {
+        "away_team_id": "f2dd684b-8bbf-413d-85bc-cd3991b6052b",
+        "competition_season_id": "f393bcea-9de1-4662-bd3c-83746fc6ea93",
+        "fixture_status": "COMPLETED",
+        "home_team_id": "2678d442-8569-45b4-8051-d3c466133122",
+        "id": "636238f9-4e8b-4d01-a0b0-2b867a366bec",
+        "kickoff_at": "2026-09-05 17:30:00+00:00",
+        "provider_away_id": "435645",
+        "provider_fixture_id": "1362889198",
+        "provider_home_id": "1346215"
+      },
+      "match": {
+        "awayTeam": {
+          "id": 435645,
+          "logo": "https://highlightly.net/soccer/images/teams/435645.png",
+          "name": "Empoli"
+        },
+        "country": {
+          "code": "IT",
+          "logo": "https://highlightly.net/soccer/images/countries/IT.svg",
+          "name": "Italy"
+        },
+        "date": "2026-09-05T17:30:00.000Z",
+        "homeTeam": {
+          "id": 1346215,
+          "logo": "https://highlightly.net/soccer/images/teams/1346215.png",
+          "name": "Carrarese"
+        },
+        "id": 1362889198,
+        "league": {
+          "id": 116520,
+          "logo": "https://highlightly.net/soccer/images/leagues/116520.png",
+          "name": "Serie B",
+          "season": 2026
+        },
+        "round": "Regular Season - 3",
+        "state": {
+          "clock": 90,
+          "description": "Finished",
+          "score": {
+            "current": "0 - 1",
+            "penalties": null
+          }
+        }
+      },
+      "result": {
+        "away_score": 1,
+        "content_hash": "7cce42d2e5eecbbc63d22442f39cff800716f29275bd89af82058446873eb4c7",
+        "created_at": "2026-09-06 15:32:52.170900+00:00",
+        "fixture_id": "636238f9-4e8b-4d01-a0b0-2b867a366bec",
+        "home_score": 0,
+        "id": "0af9797f-5b94-494d-8168-e3e96e3e6d33",
+        "normalizer_version": "highlightly-normalizer-v1.1.0",
+        "observed_at": "2026-09-06 15:32:30.915893+00:00",
+        "provider": "highlightly",
+        "provider_fixture_id": "1362889198",
+        "provider_observed_at": null,
+        "result_finality": "FINAL",
+        "supersedes_result_id": null
+      }
+    },
+    {
+      "availability": {
+        "availability_basis": "DERIVED_COMPLETED_FIXTURE_SETTLEMENT",
+        "created_at": "2026-09-06 15:32:42.772224+00:00",
+        "derivation_detail": {
+          "derivation": "completed_fixture_settlement_plus_8h",
+          "exact": false,
+          "source_fixture_id": "0fa96644-b57b-44f6-980d-11d149effc38"
+        },
+        "event_effective_at": "2026-09-06 02:00:00+00:00",
+        "fixture_id": "0fa96644-b57b-44f6-980d-11d149effc38",
+        "id": "89e6fd39-c5c8-4e50-ae07-a25991889cfe",
+        "ingested_at": "2026-09-06 15:32:30.915893+00:00",
+        "model_available_at": "2026-09-06 02:00:00+00:00",
+        "source_domain": "RESULT",
+        "source_observed_at": null,
+        "source_record_id": "59954791-f744-4147-bbcf-e82cc26f2437",
+        "temporal_policy_version": "historical-availability-v1.0.0"
+      },
+      "fixture": {
+        "away_team_id": "bfa54731-e503-43f5-b6cd-fd701ad612a2",
+        "competition_season_id": "bc45b28f-6dbb-4b2f-b95c-1edc9b322ce8",
+        "fixture_status": "COMPLETED",
+        "home_team_id": "b2e56653-ba7f-4c99-9838-8ce73873ad9a",
+        "id": "0fa96644-b57b-44f6-980d-11d149effc38",
+        "kickoff_at": "2026-09-05 18:00:00+00:00",
+        "provider_away_id": "5967996",
+        "provider_fixture_id": "1273046575",
+        "provider_home_id": "275657"
+      },
+      "match": {
+        "awayTeam": {
+          "id": 5967996,
+          "logo": "https://highlightly.net/soccer/images/teams/5967996.png",
+          "name": "Moss"
+        },
+        "country": {
+          "code": "NO",
+          "logo": "https://highlightly.net/soccer/images/countries/NO.svg",
+          "name": "Norway"
+        },
+        "date": "2026-09-05T18:00:00.000Z",
+        "homeTeam": {
+          "id": 275657,
+          "logo": "https://highlightly.net/soccer/images/teams/275657.png",
+          "name": "Stab\u00e6k"
+        },
+        "id": 1273046575,
+        "league": {
+          "id": 89288,
+          "logo": "https://highlightly.net/soccer/images/leagues/89288.png",
+          "name": "First Division",
+          "season": 2026
+        },
+        "round": "Regular Season - 21",
+        "state": {
+          "clock": 90,
+          "description": "Finished",
+          "score": {
+            "current": "2 - 3",
+            "penalties": null
+          }
+        }
+      },
+      "result": {
+        "away_score": 3,
+        "content_hash": "05d3223d157d8b5cb60637eb3e18bc01c6eb6bf2786c7d31fffe4746162c9e40",
+        "created_at": "2026-09-06 15:32:42.772224+00:00",
+        "fixture_id": "0fa96644-b57b-44f6-980d-11d149effc38",
+        "home_score": 2,
+        "id": "59954791-f744-4147-bbcf-e82cc26f2437",
+        "normalizer_version": "highlightly-normalizer-v1.1.0",
+        "observed_at": "2026-09-06 15:32:30.915893+00:00",
+        "provider": "highlightly",
+        "provider_fixture_id": "1273046575",
+        "provider_observed_at": null,
+        "result_finality": "FINAL",
+        "supersedes_result_id": null
+      }
+    },
+    {
+      "availability": {
+        "availability_basis": "DERIVED_COMPLETED_FIXTURE_SETTLEMENT",
+        "created_at": "2026-09-06 15:32:37.021014+00:00",
+        "derivation_detail": {
+          "derivation": "completed_fixture_settlement_plus_8h",
+          "exact": false,
+          "source_fixture_id": "e1572fc6-b862-4f03-b9cd-4903dc0f27f7"
+        },
+        "event_effective_at": "2026-09-06 02:00:00+00:00",
+        "fixture_id": "e1572fc6-b862-4f03-b9cd-4903dc0f27f7",
+        "id": "eb482449-bb69-455e-8bfe-a8458bc16627",
+        "ingested_at": "2026-09-06 15:32:30.915893+00:00",
+        "model_available_at": "2026-09-06 02:00:00+00:00",
+        "source_domain": "RESULT",
+        "source_observed_at": null,
+        "source_record_id": "602d237f-7c16-44b8-96b8-b78374524d84",
+        "temporal_policy_version": "historical-availability-v1.0.0"
+      },
+      "fixture": {
+        "away_team_id": "e19fe6e8-4d76-4975-8413-b07413d7bd56",
+        "competition_season_id": "0ef166a4-8677-4259-8406-456f00daac03",
+        "fixture_status": "COMPLETED",
+        "home_team_id": "5b308f7e-a844-4bfc-9750-c7cc38864d88",
+        "id": "e1572fc6-b862-4f03-b9cd-4903dc0f27f7",
+        "kickoff_at": "2026-09-05 18:00:00+00:00",
+        "provider_away_id": "5048065",
+        "provider_fixture_id": "1326839136",
+        "provider_home_id": "16208079"
+      },
+      "match": {
+        "awayTeam": {
+          "id": 5048065,
+          "logo": "https://highlightly.net/soccer/images/teams/5048065.png",
+          "name": "Sporting Hasselt"
+        },
+        "country": {
+          "code": "BE",
+          "logo": "https://highlightly.net/soccer/images/countries/BE.svg",
+          "name": "Belgium"
+        },
+        "date": "2026-09-05T18:00:00.000Z",
+        "homeTeam": {
+          "id": 16208079,
+          "logo": "https://highlightly.net/soccer/images/teams/16208079.png",
+          "name": "KRC Genk II"
+        },
+        "id": 1326839136,
+        "league": {
+          "id": 124179,
+          "logo": "https://highlightly.net/soccer/images/leagues/124179.png",
+          "name": "Challenger Pro League",
+          "season": 2026
+        },
+        "round": "Regular Season - 4",
+        "state": {
+          "clock": 90,
+          "description": "Finished",
+          "score": {
+            "current": "3 - 0",
+            "penalties": null
+          }
+        }
+      },
+      "result": {
+        "away_score": 0,
+        "content_hash": "a0c8de1d1a3244b74bbd16326f7a24ab1dd0f988fb571501a62aefeb1e618076",
+        "created_at": "2026-09-06 15:32:37.021014+00:00",
+        "fixture_id": "e1572fc6-b862-4f03-b9cd-4903dc0f27f7",
+        "home_score": 3,
+        "id": "602d237f-7c16-44b8-96b8-b78374524d84",
+        "normalizer_version": "highlightly-normalizer-v1.1.0",
+        "observed_at": "2026-09-06 15:32:30.915893+00:00",
+        "provider": "highlightly",
+        "provider_fixture_id": "1326839136",
+        "provider_observed_at": null,
+        "result_finality": "FINAL",
+        "supersedes_result_id": null
+      }
+    },
+    {
+      "availability": {
+        "availability_basis": "DERIVED_COMPLETED_FIXTURE_SETTLEMENT",
+        "created_at": "2026-09-06 15:32:59.138416+00:00",
+        "derivation_detail": {
+          "derivation": "completed_fixture_settlement_plus_8h",
+          "exact": false,
+          "source_fixture_id": "89a6ca72-e63d-4ec7-bd0d-11fc41579e00"
+        },
+        "event_effective_at": "2026-09-06 01:00:00+00:00",
+        "fixture_id": "89a6ca72-e63d-4ec7-bd0d-11fc41579e00",
+        "id": "47ad805f-8675-4cc2-895c-5d59b51c010f",
+        "ingested_at": "2026-09-06 15:32:30.915893+00:00",
+        "model_available_at": "2026-09-06 01:00:00+00:00",
+        "source_domain": "RESULT",
+        "source_observed_at": null,
+        "source_record_id": "7c36f6ba-1cc3-4e66-9b14-dfa4b94054e2",
+        "temporal_policy_version": "historical-availability-v1.0.0"
+      },
+      "fixture": {
+        "away_team_id": "f93c00b1-1334-41dd-9620-46b24b0a40e0",
+        "competition_season_id": "a6c7c5b1-5243-4bd3-8f34-08caeff679ab",
+        "fixture_status": "COMPLETED",
+        "home_team_id": "9d5ee6b1-17be-4d27-8a79-1b279970044c",
+        "id": "89a6ca72-e63d-4ec7-bd0d-11fc41579e00",
+        "kickoff_at": "2026-09-05 17:00:00+00:00",
+        "provider_away_id": "467983",
+        "provider_fixture_id": "1348322631",
+        "provider_home_id": "520745"
+      },
+      "match": {
+        "awayTeam": {
+          "id": 467983,
+          "logo": "https://highlightly.net/soccer/images/teams/467983.png",
+          "name": "Besiktas"
+        },
+        "country": {
+          "code": "TR",
+          "logo": "https://highlightly.net/soccer/images/countries/TR.svg",
+          "name": "Turkey"
+        },
+        "date": "2026-09-05T17:00:00.000Z",
+        "homeTeam": {
+          "id": 520745,
+          "logo": "https://highlightly.net/soccer/images/teams/520745.png",
+          "name": "Fenerbahce"
+        },
+        "id": 1348322631,
+        "league": {
+          "id": 173537,
+          "logo": "https://highlightly.net/soccer/images/leagues/173537.png",
+          "name": "S\u00fcper Lig",
+          "season": 2026
+        },
+        "round": "Regular Season - 4",
+        "state": {
+          "clock": 90,
+          "description": "Finished",
+          "score": {
+            "current": "1 - 2",
+            "penalties": null
+          }
+        }
+      },
+      "result": {
+        "away_score": 2,
+        "content_hash": "f900116105de428a074f57d10177eaf2f553bad43365cdeb87f0688e02b51b16",
+        "created_at": "2026-09-06 15:32:59.138416+00:00",
+        "fixture_id": "89a6ca72-e63d-4ec7-bd0d-11fc41579e00",
+        "home_score": 1,
+        "id": "7c36f6ba-1cc3-4e66-9b14-dfa4b94054e2",
+        "normalizer_version": "highlightly-normalizer-v1.1.0",
+        "observed_at": "2026-09-06 15:32:30.915893+00:00",
+        "provider": "highlightly",
+        "provider_fixture_id": "1348322631",
+        "provider_observed_at": null,
+        "result_finality": "FINAL",
+        "supersedes_result_id": null
+      }
+    },
+    {
+      "availability": {
+        "availability_basis": "DERIVED_COMPLETED_FIXTURE_SETTLEMENT",
+        "created_at": "2026-09-06 15:32:47.474320+00:00",
+        "derivation_detail": {
+          "derivation": "completed_fixture_settlement_plus_8h",
+          "exact": false,
+          "source_fixture_id": "187a04e3-f621-4f1a-ab31-344de95b5507"
+        },
+        "event_effective_at": "2026-09-06 02:00:00+00:00",
+        "fixture_id": "187a04e3-f621-4f1a-ab31-344de95b5507",
+        "id": "94c9f07b-e9af-4803-a6af-62873e697e98",
+        "ingested_at": "2026-09-06 15:32:30.915893+00:00",
+        "model_available_at": "2026-09-06 02:00:00+00:00",
+        "source_domain": "RESULT",
+        "source_observed_at": null,
+        "source_record_id": "edf0eca2-d53c-4500-88d8-c1b61952f8f5",
+        "temporal_policy_version": "historical-availability-v1.0.0"
+      },
+      "fixture": {
+        "away_team_id": "b7cc883d-c65c-486b-b239-067f8f23cf04",
+        "competition_season_id": "012ffb00-25ef-4799-bb52-5f69d40f926e",
+        "fixture_status": "COMPLETED",
+        "home_team_id": "31852e93-4ada-478f-b52b-85f9fd12bc45",
+        "id": "187a04e3-f621-4f1a-ab31-344de95b5507",
+        "kickoff_at": "2026-09-05 18:00:00+00:00",
+        "provider_away_id": "70566",
+        "provider_fixture_id": "1321150201",
+        "provider_home_id": "905397"
+      },
+      "match": {
+        "awayTeam": {
+          "id": 70566,
+          "logo": "https://highlightly.net/soccer/images/teams/70566.png",
+          "name": "Montpellier HSC"
+        },
+        "country": {
+          "code": "FR",
+          "logo": "https://highlightly.net/soccer/images/countries/FR.svg",
+          "name": "France"
+        },
+        "date": "2026-09-05T18:00:00.000Z",
+        "homeTeam": {
+          "id": 905397,
+          "logo": "https://highlightly.net/soccer/images/teams/905397.png",
+          "name": "Saint-\u00c9tienne"
+        },
+        "id": 1321150201,
+        "league": {
+          "id": 53546,
+          "logo": "https://highlightly.net/soccer/images/leagues/53546.png",
+          "name": "Ligue 2",
+          "season": 2026
+        },
+        "round": "Regular Season - 5",
+        "state": {
+          "clock": 90,
+          "description": "Finished",
+          "score": {
+            "current": "3 - 1",
+            "penalties": null
+          }
+        }
+      },
+      "result": {
+        "away_score": 1,
+        "content_hash": "65e7273494144bcd6ac58a4ef54a622a7f70100a3d38ecf6d8bd5bd417f43f2c",
+        "created_at": "2026-09-06 15:32:47.474320+00:00",
+        "fixture_id": "187a04e3-f621-4f1a-ab31-344de95b5507",
+        "home_score": 3,
+        "id": "edf0eca2-d53c-4500-88d8-c1b61952f8f5",
+        "normalizer_version": "highlightly-normalizer-v1.1.0",
+        "observed_at": "2026-09-06 15:32:30.915893+00:00",
+        "provider": "highlightly",
+        "provider_fixture_id": "1321150201",
+        "provider_observed_at": null,
+        "result_finality": "FINAL",
+        "supersedes_result_id": null
+      }
+    }
+  ],
+  "incident_run_id": "3df4b7ce-98ec-42f0-8a62-c9ea82548bc8",
+  "mutations": {
+    "deletes": 0,
+    "fixture_results_append": 6,
+    "historical_evidence_availability_append": 6,
+    "provider_calls": 0,
+    "scheduler_runs": 0,
+    "updates": 0
+  },
+  "policy": "result-observation-time-correction-v1.0.0",
+  "production_source_sha": "bb80f3692da15dc714713d58ac4ee49995d7cb72",
+  "source": {
+    "observed_at": "2026-09-06 15:27:39.205143+00:00",
+    "provider_request_id": "7f06985d-0586-44ab-a23d-fb45643f4f3a",
+    "request_fingerprint": "edd2ea723729e14f02e4d1d7d67e584a028b555e609b6ca6f18734302a62ad40",
+    "response_hash": "3da26fc1af33ac86206edd9659f7c3f23be5aa27dccd2fda50a5cacb45e3b5ad"
+  }
+}

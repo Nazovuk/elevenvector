@@ -193,8 +193,9 @@ def test_same_cutoff_component_reuse_reduces_real_transfer_and_preserves_math(
         del c.football_budget
 
 
+@pytest.mark.parametrize("resume_phase", ["legacy", "m1351f"])
 def test_weekend_committed_continuation_resumes_without_duplicate_materialization(
-    database, monkeypatch
+    database, monkeypatch, resume_phase
 ):
     with psycopg.connect(database, autocommit=True) as c:
         now, targets, payloads = weekend(c, monkeypatch, unsupported_pair=True)
@@ -242,6 +243,12 @@ def test_weekend_committed_continuation_resumes_without_duplicate_materializatio
             "'FAILED','features','{}')",
             (uuid4(), "a" * 40),
         )
+        if resume_phase == "m1351f":
+            # Current F state resumes features, preserving completed lifecycle work.
+            c.execute(
+                "UPDATE football_scheduler_runs SET state='PARTIAL',detail="
+                '\'{"continuation":{"phases":["features","near","far"]}}\'::jsonb'
+            )
     from urllib.parse import parse_qs, urlsplit
 
     class WeekendTransport:
@@ -304,13 +311,19 @@ def test_weekend_committed_continuation_resumes_without_duplicate_materializatio
                 "WHERE fixture_id=ANY(%s) LIMIT 1",
                 (targets,),
             ).fetchone()
-            if counts == (len(targets), len(targets)) and result["state"] == "COMPLETE":
+            if (
+                counts == (len(targets), len(targets))
+                and result["state"] == "COMPLETE"
+                and {p for r in runs for p in r["phases"]}
+                == {"near", "far", "lifecycle", "features"}
+            ):
                 break
     assert counts == (len(targets), len(targets))
     assert any(r.get("result") == "PARTIAL_FORWARD_PROGRESS" for r in runs)
     assert any(r.get("resumed_from") for r in runs[1:])
     assert {p for r in runs for p in r["phases"]} == {"near", "far", "lifecycle", "features"}
-    assert transport.calls[0] == (stale["date"][:10], 0)
+    expected_first = (stale["date"][:10], 0) if resume_phase == "legacy" else (str(now.date()), 300)
+    assert transport.calls[0] == expected_first
     assert (str(now.date()), 300) in transport.calls
     assert not any(day == str(now.date()) and offset < 300 for day, offset in transport.calls)
     assert all(len(r["provider_calls"]) <= 4 for r in runs)
@@ -350,6 +363,7 @@ def test_weekend_committed_continuation_resumes_without_duplicate_materializatio
     print(
         json.dumps(
             {
+                "resume_phase": resume_phase,
                 "first_run_categories": runs[0]["transfer_by_category"],
                 "first_run_phases": runs[0]["transfer_by_phase"],
                 "first_run_finalization": runs[0]["finalization_bytes"],

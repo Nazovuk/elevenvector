@@ -167,6 +167,10 @@ def test_canonical_replay_temporal_identity_and_transaction_rollback():
         second = ingestion(match, captured)
         assert first["new_result_versions"] == 1 and second["new_result_versions"] == 0
         assert first["result_id"] == second["result_id"]
+        assert c.execute(
+            "SELECT observed_at FROM fixture_results WHERE id=%s LIMIT 1",
+            (first["result_id"],),
+        ).fetchone() == (captured,)
         availability = c.execute(
             "SELECT ingested_at,model_available_at,availability_basis "
             "FROM historical_evidence_availability WHERE source_record_id=%s LIMIT 1",

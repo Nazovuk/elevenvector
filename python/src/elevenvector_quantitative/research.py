@@ -620,25 +620,23 @@ class ResearchDatasetBuilder:
             clauses.append("fixture.kickoff_at < %s")
             parameters.append(to_date)
         if self.canonical_created_before is not None:
-            clauses.extend(
-                (
-                    "fixture.created_at <= %s",
-                    "result.created_at <= %s",
-                )
-            )
-            parameters.extend((self.canonical_created_before, self.canonical_created_before))
+            clauses.append("fixture.created_at <= %s")
+            parameters.append(self.canonical_created_before)
         where = " AND ".join(clauses)
         with self.connection.cursor(row_factory=dict_row) as cursor:
             cursor.execute(
                 f"""
                 WITH active_final AS (
-                    SELECT result.*
+                    SELECT result.id,result.fixture_id,result.home_score,result.away_score,
+                           result.observed_at,result.created_at
                     FROM fixture_results AS result
                     WHERE result.result_finality = 'FINAL'
                       AND result.home_score IS NOT NULL AND result.away_score IS NOT NULL
+                      AND (%s::timestamptz IS NULL OR result.created_at <= %s)
                       AND NOT EXISTS (
                           SELECT 1 FROM fixture_results AS replacement
                           WHERE replacement.supersedes_result_id = result.id
+                            AND (%s::timestamptz IS NULL OR replacement.created_at <= %s)
                       )
                 ), unambiguous AS (
                     SELECT fixture_id FROM active_final GROUP BY fixture_id HAVING count(*) = 1
@@ -657,7 +655,7 @@ class ResearchDatasetBuilder:
                 WHERE {where}
                 ORDER BY fixture.kickoff_at, fixture.id
                 """,
-                parameters,
+                [self.canonical_created_before] * 4 + parameters,
             )
             return list(cursor.fetchall())
 

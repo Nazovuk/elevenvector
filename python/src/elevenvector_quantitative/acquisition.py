@@ -21,7 +21,7 @@ from typing import Any, Protocol
 from urllib.parse import urlencode, urlsplit
 
 FINGERPRINT_VERSION = "acquisition-fingerprint-v1.0.0"
-ENVELOPE_SCHEMA_VERSION = "acquisition-envelope-v1.0.0"
+ENVELOPE_SCHEMA_VERSION = "acquisition-envelope-v1.1.0"
 DEFAULT_USER_AGENT = "ElevenVector/0.1 acquisition"
 
 
@@ -289,7 +289,7 @@ class AcquisitionResult:
     operation: str
     status: AcquisitionStatus
     payload: Any | None
-    observed_at: datetime
+    observed_at: datetime  # Original acquisition time; cache access belongs to UsageRecord.
     cache_state: CacheState
     fingerprint: str
     http_status: int | None
@@ -654,7 +654,7 @@ class AcquisitionService:
             request.operation,
             AcquisitionStatus.CACHE_HIT,
             entry.payload,
-            now,
+            entry.observed_at,
             cache_state,
             entry.fingerprint,
             None,
