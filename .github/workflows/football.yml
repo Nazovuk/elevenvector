@@ -1,0 +1,42 @@
+name: Football scheduler
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: football-production
+  cancel-in-progress: false
+jobs:
+  tick:
+    # Activation is separate from code deployment: verify the included Actions
+    # allowance and zero-paid-usage policy before setting this variable.
+    if: vars.FOOTBALL_FREE_SCHEDULER_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Invoke the canonical production route once
+        env:
+          CRON_SECRET: ${{ secrets.FOOTBALL_CRON_SECRET }}
+          TRIGGER: ${{ github.event_name }}
+          RUN_ID: ${{ github.run_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$CRON_SECRET"
+          export FOOTBALL_SOURCE=manual
+          if [ "$TRIGGER" = schedule ]; then export FOOTBALL_SOURCE=github-schedule; fi
+          python3 - <<'PY'
+          import json, os, urllib.request
+          request = urllib.request.Request(
+              'https://elevenvector.vercel.app/api/cron/football',
+              headers={'Authorization': 'Bearer '+os.environ['CRON_SECRET'],
+                       'X-Football-Trigger': os.environ['FOOTBALL_SOURCE'],
+                       'X-Football-Run-Id': os.environ['RUN_ID']})
+          with urllib.request.urlopen(request, timeout=55) as response:
+              result = json.load(response)
+          print(json.dumps(result, sort_keys=True))
+          if result['state'] not in ('COMPLETE','PARTIAL','SKIPPED_RUN_IN_PROGRESS'):
+              raise SystemExit(1)
+          PY

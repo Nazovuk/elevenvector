@@ -1251,7 +1251,15 @@ class RegistryService:
 
     def get_model_artifact(self, artifact_id: UUID) -> ModelArtifact:
         with self.connection.cursor(row_factory=dict_row) as cursor:
-            cursor.execute("SELECT * FROM model_artifacts WHERE id = %s", (artifact_id,))
+            cursor.execute(
+                "SELECT id,artifact_schema_version,model_specification_version,model_variant,"
+                "training_cutoff,training_data_fingerprint,feature_schema_version,"
+                "data_contract_version,data_class,prediction_stage,fitting_configuration,"
+                "hyperparameters,fitted_parameters,source_evaluation_report_id,"
+                "source_evaluation_report_hash,code_commit,artifact_hash,status,"
+                "created_at FROM model_artifacts WHERE id = %s LIMIT 1",
+                (artifact_id,),
+            )
             row = cursor.fetchone()
         if row is None:
             raise RegistryError(f"unknown model artifact {artifact_id}")
@@ -1699,7 +1707,16 @@ class RegistryService:
 
     def get_prediction_snapshot(self, snapshot_id: UUID) -> PredictionSnapshot:
         with self.connection.cursor(row_factory=dict_row) as cursor:
-            cursor.execute("SELECT * FROM prediction_snapshots WHERE id = %s", (snapshot_id,))
+            cursor.execute(
+                "SELECT id,prediction_snapshot_schema_version,fixture_id,feature_snapshot_id,"
+                "prediction_timestamp,prediction_stage,registry_role,model_artifact_id,"
+                "model_specification_version,raw_probabilities,raw_lambdas,model_diagnostics,"
+                "one_x_two_calibration_artifact_id,btts_calibration_artifact_id,"
+                "over_2_5_calibration_artifact_id,calibration_state,calibrated_probabilities,"
+                "data_class,feq_snapshot,content_hash,code_commit,"
+                "created_at FROM prediction_snapshots WHERE id = %s LIMIT 1",
+                (snapshot_id,),
+            )
             row = cursor.fetchone()
         if row is None:
             raise RegistryError(f"unknown prediction snapshot {snapshot_id}")

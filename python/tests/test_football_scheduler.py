@@ -1,0 +1,121 @@
+from datetime import date
+from types import SimpleNamespace
+
+import pytest
+
+from elevenvector_quantitative import football_scheduler as scheduler
+from elevenvector_quantitative.acquisition import TransportResponse
+
+
+def work(day, offset=0, missing=False):
+    return {
+        "date": str(day),
+        "next_offset": offset,
+        "reason": "DATE_MISSING_FROM_CANONICAL_HORIZON" if missing else "RESUME_DURABLE_CHECKPOINT",
+    }
+
+
+def test_incomplete_near_day_resumes_and_far_hole_cannot_starve():
+    today = date(2026, 9, 6)
+    rows = [
+        work(date(2026, 9, 13), missing=True),
+        work(today, 200),
+        work(date(2026, 9, 7), missing=True),
+    ]
+    assert scheduler.discovery_work(rows, today)[0]["next_offset"] == 200
+    assert scheduler.discovery_work(rows, today, far=True)[0]["date"] == "2026-09-07"
+
+
+def test_future_dates_eventually_get_a_slot_even_with_busy_today():
+    today = date(2026, 9, 6)
+    rows = [work(today, 200)] + [work(date(2026, 9, d), missing=True) for d in range(7, 14)]
+    seen = []
+    while any(r["reason"].startswith("DATE_MISSING") for r in rows):
+        chosen = scheduler.discovery_work(rows, today, far=True)[0]
+        seen.append(chosen["date"])
+        rows.remove(chosen)
+    assert seen == [f"2026-09-{d:02}" for d in range(7, 14)]
+
+
+def test_fresh_work_is_not_restarted():
+    assert scheduler.discovery_work([], date(2026, 9, 6)) == []
+
+
+class Transport:
+    def __init__(self, status=200):
+        self.status = status
+        self.calls = 0
+
+    def send(self, request):
+        self.calls += 1
+        return TransportResponse(self.status, {}, b"{}")
+
+
+@pytest.mark.parametrize("used,allowed", [(0, True), (79, True), (80, False), (100, False)])
+def test_network_reserve_before_each_request(monkeypatch, used, allowed):
+    monkeypatch.setattr(scheduler, "usage", lambda *a: used)
+    fake = Transport()
+    guard = scheduler.GovernedTransport(fake, None, float("inf"))
+    request = SimpleNamespace(
+        url="https://soccer.highlightly.net/matches?limit=100&offset=0&date=2026-09-06"
+    )
+    if allowed:
+        guard.send(request)
+    else:
+        with pytest.raises(RuntimeError, match="RESERVE"):
+            guard.send(request)
+    assert fake.calls == int(allowed)
+
+
+def test_global_cap_and_no_market_endpoint(monkeypatch):
+    monkeypatch.setattr(scheduler, "usage", lambda *a: 0)
+    transport = Transport()
+    guard = scheduler.GovernedTransport(transport, None, float("inf"))
+    for _ in range(4):
+        guard.send(SimpleNamespace(url="https://soccer.highlightly.net/matches"))
+    with pytest.raises(RuntimeError):
+        guard.send(SimpleNamespace(url="https://soccer.highlightly.net/matches"))
+    with pytest.raises(RuntimeError, match="ENDPOINT"):
+        guard.send(SimpleNamespace(url="https://soccer.highlightly.net/odds"))
+    assert transport.calls == 4
+
+
+def test_provider_error_stops_later_phases(monkeypatch):
+    monkeypatch.setattr(scheduler, "usage", lambda *a: 0)
+    transport = Transport(429)
+    guard = scheduler.GovernedTransport(transport, None, float("inf"))
+    guard.send(SimpleNamespace(url="https://soccer.highlightly.net/matches"))
+    with pytest.raises(RuntimeError):
+        guard.send(SimpleNamespace(url="https://soccer.highlightly.net/matches/1"))
+    assert transport.calls == 1
+
+
+def test_representative_weekend_capacity_requires_hourly_activation():
+    # 40 discovery pages + 10 recent-result pages + 120 due fixtures per day.
+    # The hourly opt-in is necessary; the daily fallbacks cannot sustain this load.
+    assert scheduler.DISCOVERY_CALLS * 24 >= 40
+    assert scheduler.LIFECYCLE_CALLS * 24 >= 10
+    assert scheduler.FEATURE_LIMIT * 24 >= 120
+    assert scheduler.DISCOVERY_CALLS * 3 < 40
+    assert 40 + 10 <= 100 - 20
+
+
+def test_authentication_rejects_before_database_access(monkeypatch):
+    from elevenvector_quantitative.football_http import handler
+
+    monkeypatch.setenv("CRON_SECRET", "test-only")
+    instance = object.__new__(handler)
+    instance.headers = {"Authorization": "Bearer wrong"}
+    result = []
+    instance.respond = lambda *args: result.append(args)
+    instance.do_GET()
+    assert result == [(401, {"state": "UNAUTHORIZED", "provider_calls": 0})]
+
+
+def test_transport_deadline_does_not_start_a_provider_call(monkeypatch):
+    monkeypatch.setattr(scheduler, "usage", lambda *a: 0)
+    transport = Transport()
+    guard = scheduler.GovernedTransport(transport, None, 0)
+    with pytest.raises(RuntimeError, match="BUDGET"):
+        guard.send(SimpleNamespace(url="https://soccer.highlightly.net/matches"))
+    assert not transport.calls
