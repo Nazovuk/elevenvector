@@ -16,7 +16,6 @@ from psycopg.types.json import Jsonb
 from .acquisition import AcquisitionService, QuotaPolicy, QuotaState, UrllibTransport
 from .adapters import HighlightlyAdapter
 from .features import PredictionStage
-from .forecast_readiness import persist_readiness
 from .operational_features import EvidenceBoundExceeded, operational_engine
 from .persistence import PostgresAcquisitionStore
 from .product_refresh import _refresh_fixture_horizon
@@ -30,11 +29,18 @@ from .registry import (
     infer_with_artifact,
 )
 from .result_lifecycle import refresh_results
-from .scheduler_budget import SchedulerBudgetExceeded
+from .scheduler_budget import (
+    FEATURE_ESTIMATE,
+    PHASE_ESTIMATES,
+    SchedulerYield,
+    preflight,
+    size,
+    start_budget,
+)
 from .shadow import ProspectiveValidity, StageSchedulePolicy, validate_prospective_prediction
 from .universe_population import build_fixture_population_plan
 
-POLICY_VERSION = "football-scheduler-v1.0.0"
+POLICY_VERSION = "football-scheduler-v1.1.0"
 B3_HASH = "6a30f3881b638257b79874dfbca6b575fce87ae4cde7d43d93250b36bf4abf10"
 DISCOVERY_CALLS = 2
 LIFECYCLE_CALLS = 2
@@ -76,6 +82,7 @@ class GovernedTransport:
         if usage(self.connection, datetime.now(UTC)) >= 80:
             self.stopped = True
             raise RuntimeError("FOOTBALL_RESERVE_STOP")
+        preflight(self.connection, 180_000)  # Retention/ingestion room before any live request.
         item = {"path": url.path, "query": url.query, "http_status": None}
         self.calls.append(item)
         try:
@@ -156,7 +163,7 @@ def due_fixtures(connection, now):
                    ORDER BY created_at DESC,registry_version DESC LIMIT 1))
              AND NOT EXISTS(SELECT 1 FROM football_materialization_attempts a
                WHERE a.fixture_id=f.id AND a.kickoff_at=f.kickoff_at AND a.artifact_hash=%s
-                 AND a.retry_after>%s)
+                 AND a.retry_after>%s AND a.state<>'EVIDENCE_READ_BUDGET_EXCEEDED')
            ORDER BY f.kickoff_at,f.id LIMIT 8""",
         (
             now + StageSchedulePolicy().safety_buffer,
@@ -184,14 +191,19 @@ def materialize(connection, now, commit, deadline):
     outcomes = []
     for fixture_id, kickoff, competition, home, away in rows:
         if time.monotonic() >= deadline:
+            connection.football_next_fixture = str(fixture_id)
             break
         cutoff = now
         if not StageSchedulePolicy().due(PredictionStage.EARLY, kickoff, cutoff):
             continue
         feature = None
         prediction = None
-        exhausted = False
         state = "FEATURE_READY"
+        try:
+            preflight(connection, FEATURE_ESTIMATE)
+        except SchedulerYield:
+            connection.football_next_fixture = str(fixture_id)
+            break
         # Each fixture is atomic; a failed fixture does not roll back preceding fixtures.
         try:
             with connection.transaction():
@@ -215,7 +227,6 @@ def materialize(connection, now, commit, deadline):
                         prediction_stage=PredictionStage.EARLY,
                     )
                     engine.persist(feature)  # Unavailable fixtures retain actual evidence too.
-                    persist_readiness(connection, feature.content(), feature.content_hash)
                     try:
                         result = infer_with_artifact(
                             artifact,
@@ -288,12 +299,11 @@ def materialize(connection, now, commit, deadline):
                         state = "B3_SHADOW_CAPTURED"
         except EvidenceBoundExceeded as error:
             state = str(error)
-        except SchedulerBudgetExceeded:
-            feature = None
-            prediction = None
-            state = "EVIDENCE_READ_BUDGET_EXCEEDED"
-            exhausted = True
-            connection.football_budget["audit"] = True
+        except SchedulerYield:
+            # Transaction rollback affects only this uncommitted fixture. Do not
+            # install a six-hour retry penalty for ordinary resource deferral.
+            connection.football_next_fixture = str(fixture_id)
+            break
         retry = kickoff if prediction else cutoff + timedelta(hours=6)
         connection.execute(
             """INSERT INTO football_materialization_attempts
@@ -320,9 +330,6 @@ def materialize(connection, now, commit, deadline):
                 "prediction_id": str(prediction) if prediction else None,
             }
         )
-        if exhausted:
-            connection.football_budget["audit"] = False
-            raise SchedulerBudgetExceeded("EVIDENCE_READ_BUDGET_EXCEEDED")
     return outcomes
 
 
@@ -337,6 +344,8 @@ def run_football_scheduler(
 ):
     if not connection.autocommit:
         raise ValueError("SCHEDULER_REQUIRES_AUTOCOMMIT")
+    deadline = clock() + RUN_SECONDS
+    start_budget(connection, deadline)
     ready = connection.execute(
         "SELECT to_regclass('football_scheduler_runs') IS NOT NULL "
         "AND to_regclass('football_materialization_attempts') IS NOT NULL LIMIT 1"
@@ -353,36 +362,50 @@ def run_football_scheduler(
     if not commit or len(commit) != 40 or any(c not in "0123456789abcdef" for c in commit):
         connection.execute("SELECT pg_advisory_unlock(hashtext(%s)) LIMIT 1", (LOCK,))
         raise ValueError("DEPLOYED_COMMIT_AUTHORITY_REQUIRED")
-    deadline = clock() + RUN_SECONDS
     network = GovernedTransport(
         transport or UrllibTransport(connect_timeout_seconds=3, read_timeout_seconds=7),
         connection,
         deadline - 5,
     )
     detail = {"provider_calls": network.calls, "phases": {}, "monetary_cost_gbp": "0.00"}
-    connection.football_budget = {"bytes": 0, "deadline": deadline, "audit": False}
+    phases = ["near", "features", "lifecycle", "far"]
     state = "PARTIAL"
     try:
         previous = connection.execute(
-            "SELECT phase FROM football_scheduler_runs ORDER BY started_at DESC LIMIT 1"
+            "SELECT phase,detail->'continuation',state FROM football_scheduler_runs "
+            "ORDER BY started_at DESC,id DESC LIMIT 1"
         ).fetchone()
         connection.execute(
             """INSERT INTO football_scheduler_runs(id,trigger_source,request_id,code_commit,
                policy_version,state,phase) VALUES (%s,%s,%s,%s,%s,'RUNNING','START')""",
             (run_id, trigger_source, (request_id or "")[:128], commit, POLICY_VERSION),
         )
-        # Alternate the first network phase if a prior run was interrupted before lifecycle.
-        phases = ["near", "features", "lifecycle", "far"]
-        if previous and previous[0] in ("near", "features"):
+        if previous and previous[1] and previous[2] != "FAILED":
+            queue = previous[1].get("phases")
+            if (
+                not isinstance(queue, list)
+                or not queue
+                or len(set(queue)) != len(queue)
+                or any(p not in phases for p in queue)
+            ):
+                raise ValueError("INVALID_SCHEDULER_CONTINUATION")
+            phases = queue
+            detail["resumed_from"] = previous[1]
+        elif previous and previous[0] in ("near", "features"):
+            # Retain the original legacy-failure fairness policy, including E's Run 1.
             phases = ["lifecycle", "features", "near", "far"]
-        for phase in phases:
-            if clock() >= deadline:
-                break
+        while phases:
+            phase = phases[0]
+            connection.football_budget["phase"] = phase
+            # Save intent before work so process interruption cannot restart the cycle.
+            detail["continuation"] = {"phases": list(phases)}
             connection.execute(
                 "UPDATE football_scheduler_runs SET phase=%s,detail=%s WHERE id=%s",
                 (phase, Jsonb(detail), run_id),
             )
+            preflight(connection, PHASE_ESTIMATES[phase])
             if phase == "features":
+                connection.football_next_fixture = None
                 result = materialize(connection, datetime.now(UTC), commit, deadline)
             elif network.stopped:
                 break
@@ -399,6 +422,11 @@ def run_football_scheduler(
                     connection, environment, datetime.now(UTC), network, far=phase == "far"
                 )
             detail["phases"][phase] = result
+            if phase == "features" and connection.football_next_fixture:
+                detail["continuation"]["feature_next"] = connection.football_next_fixture
+                raise SchedulerYield("APPLICATION_BUDGET_CONTINUATION")
+            phases = phases[1:]
+            detail["continuation"] = {"phases": list(phases)} if phases else None
             connection.execute(
                 "UPDATE football_scheduler_runs SET detail=%s WHERE id=%s", (Jsonb(detail), run_id)
             )
@@ -406,25 +434,58 @@ def run_football_scheduler(
             isinstance(v, dict) and str(v.get("status", "")).startswith("BLOCKED")
             for v in detail["phases"].values()
         )
-        state = (
-            "COMPLETE"
-            if len(detail["phases"]) == 4 and not network.stopped and not blocked
-            else "PARTIAL"
+        state = "COMPLETE" if not phases and not network.stopped and not blocked else "PARTIAL"
+    except SchedulerYield:
+        detail["result"] = (
+            "PARTIAL_FORWARD_PROGRESS" if detail["phases"] else "PARTIAL_BUDGET_DEFERRED"
         )
+        detail.setdefault("continuation", {"phases": list(phases)})
     except Exception as error:
         state = "FAILED"
-        # Persist types and phase only; exception messages may contain secrets.
         detail["error_type"] = type(error).__name__
         detail["error_code"] = getattr(error, "sqlstate", None)
         if isinstance(error, EvidenceBoundExceeded):
             detail["error_code"] = str(error)
     finally:
-        connection.football_budget["audit"] = True
-        detail["application_bytes"] = connection.football_budget["bytes"]
+        budget = connection.football_budget
+        budget["audit"] = True  # Spend the reserved bytes; never disable accounting.
+        budget["phase"] = "finalization"
+        detail["transfer_by_phase"] = {}
+        detail["transfer_by_category"] = {}
+        for key, value in budget["trace"].items():
+            bucket = detail["transfer_by_category"].setdefault(
+                value["category"], {"calls": 0, "rows": 0, "request_bytes": 0, "response_bytes": 0}
+            )
+            for metric in bucket:
+                bucket[metric] += value[metric]
+            phase = key.split(":", 1)[0]
+            total = detail["transfer_by_phase"].setdefault(phase, 0)
+            detail["transfer_by_phase"][phase] = (
+                total + value["request_bytes"] + value["response_bytes"]
+            )
+        detail["local_cache_hits"] = budget["local_cache_hits"]
         connection.execute(
             "UPDATE football_scheduler_runs SET state=%s,ended_at=CURRENT_TIMESTAMP,"
             "detail=%s WHERE id=%s",
             (state, Jsonb(detail), run_id),
         )
-        connection.execute("SELECT pg_advisory_unlock(hashtext(%s)) LIMIT 1", (LOCK,))
+        # Predict and include the compact final receipt write plus unlock. This
+        # avoids excluding audit traffic or a recursive full-detail rewrite.
+        update = "UPDATE football_scheduler_runs SET detail=detail || %s WHERE id=%s"
+        unlock = "SELECT pg_advisory_unlock(hashtext(%s)) LIMIT 1"
+        extra = {"application_bytes": 0, "finalization_bytes": 0}
+        before = budget["bytes"]
+        final_start = sum(detail["transfer_by_phase"].values())
+        for _ in range(8):
+            total = before + len(update.encode()) + size((Jsonb(extra), run_id))
+            total += len(unlock.encode()) + size((LOCK,)) + 12  # one boolean row
+            extra = {"application_bytes": total, "finalization_bytes": total - final_start}
+        connection.execute(update, (Jsonb(extra), run_id))
+        connection.execute(unlock, (LOCK,))
+        detail.update(extra)
+        detail["application_bytes"] = budget["bytes"]
+        # Outside invocation: inspection of this connection is not scheduler work.
+        budget["audit"] = False
+        connection.football_last_budget = budget
+        del connection.football_budget
     return {"run_id": str(run_id), "state": state, "policy": POLICY_VERSION, **detail}

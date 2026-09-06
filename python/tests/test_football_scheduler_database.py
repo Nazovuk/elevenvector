@@ -276,7 +276,9 @@ def test_two_canonical_runs_progress_discovery_features_and_lifecycle(connection
             offset = int(q["offset"][0])
             self.calls.append((day, offset))
             if day == str(today):
-                data = [future] + [{"league": {"id": "outside"}}] * 99
+                # Keep provider date identity valid even when +12h crosses UTC midnight.
+                data = [future] if future["date"][:10] == day else []
+                data += [{"league": {"id": "outside"}}] * (100 - len(data))
                 payload = {"data": data, "pagination": {"totalCount": 678}}
             elif day == stale["date"][:10]:
                 payload = {"data": [stale], "pagination": {"totalCount": 1}}
@@ -289,7 +291,11 @@ def test_two_canonical_runs_progress_discovery_features_and_lifecycle(connection
     first = scheduler.run_football_scheduler(connection, env, transport=transport)
     assert first["state"] == "COMPLETE", first
     assert first["phases"]["near"]["offset"] == 200
-    assert first["phases"]["far"]["date"] == str(today + timedelta(days=1))
+    tomorrow = today + timedelta(days=1)
+    expected_hole = (
+        tomorrow + timedelta(days=1) if future["date"][:10] == str(tomorrow) else tomorrow
+    )
+    assert first["phases"]["far"]["date"] == str(expected_hole)
     assert any(
         r["fixture_id"] == str(target) and r["prediction_id"] for r in first["phases"]["features"]
     )

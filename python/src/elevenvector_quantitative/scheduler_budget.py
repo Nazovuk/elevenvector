@@ -1,41 +1,195 @@
-"""Application-byte and wall-clock guard for the canonical scheduler connection."""
+"""Count DB application payload once, before fetch; reserve durable continuation writes.
+
+SQL and fully serialized parameters are conservative request estimates. PostgreSQL
+result column bytes and row framing are measured from libpq, including unread rows.
+TLS/protocol setup is not a billing meter. No credential or row value is logged.
+"""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import time
 
 import psycopg
+from psycopg.rows import tuple_row
 
 MAX_APPLICATION_BYTES = 750_000
+FINALIZATION_RESERVE = 32_000
+PHASE_ESTIMATES = {"near": 180_000, "features": 220_000, "lifecycle": 180_000, "far": 180_000}
+FEATURE_ESTIMATE = 160_000
 
 
 class SchedulerBudgetExceeded(RuntimeError):
-    pass
+    """An unexpected response violated its reservation; never label it success."""
+
+
+class SchedulerYield(RuntimeError):
+    """The next bounded operation was refused before sending its payload."""
+
+
+def serial(value):
+    if hasattr(value, "obj"):  # Jsonb.__str__ truncates! Count its complete content.
+        return value.obj
+    if isinstance(value, (bytes, memoryview)):
+        return bytes(value).hex()
+    return str(value)
 
 
 def size(value):
-    return len(json.dumps(value, default=str, separators=(",", ":")).encode())
+    return len(json.dumps(value, default=serial, separators=(",", ":")).encode())
+
+
+def start_budget(connection, deadline):
+    connection.football_budget = {
+        "bytes": 0,
+        "deadline": deadline,
+        "phase": "authority",
+        "audit": False,
+        "trace": {},
+        "local_cache_hits": 0,
+    }
+
+
+def remaining(connection):
+    budget = getattr(connection, "football_budget", None)
+    if budget is None:
+        return MAX_APPLICATION_BYTES
+    return (
+        MAX_APPLICATION_BYTES - budget["bytes"] - (0 if budget["audit"] else FINALIZATION_RESERVE)
+    )
+
+
+def preflight(connection, estimate):
+    budget = getattr(connection, "football_budget", None)
+    if budget is not None and (
+        estimate > remaining(connection)
+        or (not budget["audit"] and time.monotonic() >= budget["deadline"] - 2)
+    ):
+        raise SchedulerYield("APPLICATION_BUDGET_CONTINUATION")
+
+
+def record(connection, query, request_bytes, response_bytes, rows):
+    budget = getattr(connection, "football_budget", None)
+    if budget is None:
+        return
+    # Stable query hashes and counts only; values never enter the ledger.
+    key = budget["phase"] + ":" + hashlib.sha256(query.encode()).hexdigest()[:16]
+    entry = budget["trace"].setdefault(
+        key,
+        {
+            "calls": 0,
+            "rows": 0,
+            "request_bytes": 0,
+            "response_bytes": 0,
+        },
+    )
+    entry["category"] = category(query, budget["phase"])
+    entry["calls"] += 1
+    entry["rows"] += rows
+    entry["request_bytes"] += request_bytes
+    entry["response_bytes"] += response_bytes
+    budget["bytes"] += request_bytes + response_bytes
+    if budget["bytes"] > MAX_APPLICATION_BYTES:
+        raise SchedulerBudgetExceeded("SCHEDULER_APPLICATION_BUDGET_EXCEEDED")
+
+
+def category(query, phase):
+    q = query.lower()
+    write = q.lstrip().startswith(("insert", "update", "delete"))
+    if "football_scheduler_runs" in q or "checkpoint" in q:
+        return "scheduler_checkpoint_accounting"
+    if phase == "authority" or phase == "finalization":
+        return (
+            "scheduler_authority_preflight"
+            if phase == "authority"
+            else "scheduler_checkpoint_accounting"
+        )
+    if "provider_response_cache" in q:
+        return "retained_response_reads" if not write else "retained_response_writes"
+    if "model_artifacts" in q:
+        return "artifact_registry_reads"
+    if "prospective_observations" in q:
+        return "prospective_observation_writes"
+    if "prediction_snapshots" in q:
+        return "prediction_materialization"
+    if "feature_snapshots" in q or "fixture_feature_readiness" in q:
+        return "feature_snapshot_writes" if write else "feature_input_reads"
+    if phase == "features":
+        return (
+            "work_selection" if "football_materialization_attempts" in q else "feature_input_reads"
+        )
+    if phase == "lifecycle":
+        return "lifecycle_candidate_reads" if not write else "lifecycle_persistence"
+    if write:
+        return "fixture_persistence"
+    return "fixture_identity_registry_reads"
+
+
+def result_bytes(result):
+    if result is None:
+        return 0
+    # Include per-column length and per-row framing, even when callers never fetch.
+    return sum(
+        7 + sum(4 + len(result.get_value(r, c) or b"") for c in range(result.nfields))
+        for r in range(result.ntuples)
+    )
 
 
 class SchedulerCursor(psycopg.Cursor):
-    def charge(self, value):
-        budget = getattr(self.connection, "football_budget", None)
-        if budget is not None and not budget["audit"]:
-            budget["bytes"] += size(value)
-            if budget["bytes"] > MAX_APPLICATION_BYTES or time.monotonic() > budget["deadline"]:
-                raise SchedulerBudgetExceeded("SCHEDULER_APPLICATION_BUDGET_EXCEEDED")
-
     def execute(self, query, params=None, **kwargs):
-        self.charge((query, params))
-        return super().execute(query, params, **kwargs)
+        budget = getattr(self.connection, "football_budget", None)
+        release = isinstance(query, str) and query.lstrip().startswith("SELECT pg_advisory_unlock(")
+        if budget is not None and release:
+            audit = budget["audit"]
+            budget["audit"] = True  # Mutex release spends reserved bytes, still fully counted.
+            try:
+                return self._execute_budgeted(query, params, **kwargs)
+            finally:
+                budget["audit"] = audit
+        return self._execute_budgeted(query, params, **kwargs)
 
-    def fetchone(self):
-        row = super().fetchone()
-        self.charge(row)
-        return row
-
-    def fetchall(self):
-        rows = super().fetchall()
-        self.charge(rows)
-        return rows
+    def _execute_budgeted(self, query, params=None, **kwargs):
+        budget = getattr(self.connection, "football_budget", None)
+        if budget is None:
+            return super().execute(query, params, **kwargs)
+        sql = query if isinstance(query, str) else query.as_string(self.connection)
+        request_bytes = len(sql.encode()) + size(params)
+        preflight(self.connection, request_bytes + 1024)
+        read = sql.lstrip().upper().startswith(("SELECT", "WITH"))
+        # Do not execute volatile lock functions twice. The remaining selectors
+        # have bounded projections; size probes return two scalars, never payloads.
+        probe = read and not any(
+            name in sql.lower()
+            for name in (
+                "pg_try_advisory_lock(",
+                "pg_advisory_unlock(",
+                "to_regclass(",
+            )
+        )
+        if probe:
+            sizing = (
+                "SELECT coalesce(sum(octet_length(row_to_json(b)::text)),0),count(*) "
+                "FROM (" + sql.rstrip().rstrip(";") + ") b LIMIT 1"
+            )
+            probe_request = len(sizing.encode()) + size(params)
+            preflight(self.connection, probe_request + request_bytes + 1024)
+            with psycopg.Cursor(self.connection, row_factory=tuple_row) as c:
+                c.execute(sizing, params)
+                payload, rows = c.fetchone()
+                record(self.connection, sizing, probe_request, result_bytes(c.pgresult), 1)
+            # Includes conservative headroom for row framing/type representation.
+            preflight(self.connection, request_bytes + 2 * int(payload) + 128 * rows + 1024)
+        try:
+            result = super().execute(query, params, **kwargs)
+        except psycopg.Error:
+            record(self.connection, sql, request_bytes, 0, 0)
+            raise
+        record(
+            self.connection,
+            sql,
+            request_bytes,
+            result_bytes(self.pgresult),
+            self.rowcount if self.rowcount > 0 else 0,
+        )
+        return result

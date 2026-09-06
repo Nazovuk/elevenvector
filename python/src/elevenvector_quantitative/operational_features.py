@@ -28,6 +28,11 @@ class EvidenceBoundExceeded(ValueError):
 
 
 class OperationalEvidence(CutoffSafeEvidenceStore):
+    def __init__(self, connection):
+        super().__init__(connection)
+        self.components = {}
+        self.statistics = {}
+
     def fixture(self, fixture_id: UUID) -> dict[str, Any]:
         with self.connection.cursor(row_factory=dict_row) as cursor:
             cursor.execute(
@@ -45,6 +50,15 @@ class OperationalEvidence(CutoffSafeEvidenceStore):
 
     def completed_matches(self, cutoff: datetime) -> tuple[FixtureEvidence, ...]:
         teams = {self.target["home_team_id"], self.target["away_team_id"]}
+        key = (cutoff, self.target["competition_id"])
+        cached = self.components.get(key)
+        # Reuse only a fully closed component containing both target teams and
+        # the complete target competition, at the exact same evidence cutoff.
+        if cached is not None and teams <= cached[0]:
+            budget = getattr(self.connection, "football_budget", None)
+            if budget is not None:
+                budget["local_cache_hits"] += 1
+            return cached[1]
         frontier = set(teams)
         matches: dict[UUID, FixtureEvidence] = {}
         for depth in range(MAX_ROUNDS):
@@ -106,12 +120,17 @@ class OperationalEvidence(CutoffSafeEvidenceStore):
             frontier = found - teams
             teams |= found
             if not frontier:
-                return tuple(sorted(matches.values(), key=lambda r: (r.kickoff_at, r.fixture_id)))
+                result = tuple(sorted(matches.values(), key=lambda r: (r.kickoff_at, r.fixture_id)))
+                self.components[key] = (teams, result)
+                return result
         raise EvidenceBoundExceeded("EVIDENCE_COMPONENT_DEPTH_BOUND")
 
     def statistic_values(self, fixture_ids, cutoff):
         if not fixture_ids:
             return {}
+        cache_key = (cutoff, tuple(sorted(fixture_ids)))
+        if cache_key in self.statistics:
+            return self.statistics[cache_key]
         with self.connection.cursor(row_factory=dict_row) as cursor:
             cursor.execute(
                 """WITH eligible AS (
@@ -145,11 +164,14 @@ class OperationalEvidence(CutoffSafeEvidenceStore):
             grouped.setdefault(
                 (row["fixture_id"], row["team_id"], row["canonical_stat_key"]), []
             ).append(row)
-        return {
+        result = {
             key: (float(values[0]["numeric_value"]), values[0]["methodology_version"])
             for key, values in grouped.items()
             if len({v["methodology_version"] for v in values}) == 1
         }
+
+        self.statistics[cache_key] = result
+        return result
 
     def schedule(self, team_id, fixture_id, kickoff_at, cutoff):
         row = self.connection.execute(
