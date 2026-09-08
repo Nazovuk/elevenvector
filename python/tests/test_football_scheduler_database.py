@@ -14,6 +14,7 @@ from elevenvector_quantitative import football_scheduler as scheduler
 from elevenvector_quantitative.acquisition import TransportResponse
 from elevenvector_quantitative.bootstrap import persist_highlightly_fixture
 from elevenvector_quantitative.competition_universe import sync_registry
+from elevenvector_quantitative.discovery_pages import DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS
 from elevenvector_quantitative.features import FeatureEngine
 from elevenvector_quantitative.ingestion import HistoricalIngestionService
 from elevenvector_quantitative.operational_features import EvidenceBoundExceeded, operational_engine
@@ -308,9 +309,13 @@ def test_two_canonical_runs_progress_discovery_features_and_lifecycle(connection
     )
     second = scheduler.run_football_scheduler(connection, env, transport=transport)
     assert second["state"] == "PARTIAL", second
-    assert second["phases"]["debt"]["rows_processed"] == 100
-    assert second["phases"]["near"]["offset"] == 300
+    assert second["phases"]["debt"]["rows_processed"] == DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS
+    assert second["phases"]["debt"]["next_row_index"] == DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS
+    assert second["phases"]["near"]["date"] != str(today)
     subsequent = [scheduler.run_football_scheduler(connection, env, transport=transport)]
+    assert subsequent[0]["phases"]["debt"]["next_row_index"] == (
+        2 * DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS
+    )
     assert (
         connection.execute(
             "SELECT count(*) FROM prediction_snapshots WHERE fixture_id=%s", (target,)

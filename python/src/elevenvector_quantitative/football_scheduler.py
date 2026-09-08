@@ -41,7 +41,7 @@ from .scheduler_budget import (
 from .shadow import ProspectiveValidity, StageSchedulePolicy, validate_prospective_prediction
 from .universe_population import build_fixture_population_plan, current_registry_version
 
-POLICY_VERSION = "football-scheduler-v1.2.0"
+POLICY_VERSION = "football-scheduler-v1.3.0"
 B3_HASH = "6a30f3881b638257b79874dfbca6b575fce87ae4cde7d43d93250b36bf4abf10"
 DISCOVERY_CALLS = 2
 LIFECYCLE_CALLS = 2
@@ -381,7 +381,7 @@ def run_football_scheduler(
     if not connection.autocommit:
         raise ValueError("SCHEDULER_REQUIRES_AUTOCOMMIT")
     deadline = clock() + RUN_SECONDS
-    start_budget(connection, deadline)
+    start_budget(connection, deadline, clock=clock)
     ready = connection.execute(
         "SELECT to_regclass('football_scheduler_runs') IS NOT NULL "
         "AND to_regclass('football_materialization_attempts') IS NOT NULL "
@@ -468,9 +468,9 @@ def run_football_scheduler(
                     result = discover(
                         connection, environment, datetime.now(UTC), network, far=phase == "far"
                     )
-            except SchedulerYield:
+            except SchedulerYield as error:
                 deferred.append(phase)
-                detail.setdefault("deferred", {})[phase] = "APPLICATION_BUDGET_CONTINUATION"
+                detail.setdefault("deferred", {})[phase] = str(error)
                 continue
             detail["phases"][phase] = result
             if phase == "features":

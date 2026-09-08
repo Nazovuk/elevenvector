@@ -8,9 +8,20 @@ from elevenvector_quantitative.scheduler_budget import (
     SchedulerYield,
     preflight,
     result_bytes,
+    runtime_atomic_section,
+    runtime_preflight,
+    runtime_remaining,
     size,
     start_budget,
 )
+
+
+class FakeClock:
+    def __init__(self, value=0.0):
+        self.value = value
+
+    def __call__(self):
+        return self.value
 
 
 def test_complete_jsonb_payload_not_truncated_repr():
@@ -30,6 +41,33 @@ def test_chunk_preflight_reserves_finalization_and_does_not_charge_refused_work(
     with pytest.raises(SchedulerYield):
         preflight(c, 150_001)
     assert MAX_APPLICATION_BYTES == 750_000
+
+
+def test_runtime_gate_is_distinct_and_precedes_atomic_work():
+    clock = FakeClock()
+    c = SimpleNamespace()
+    start_budget(c, 45, clock=clock)
+    assert runtime_remaining(c) == 43
+    runtime_preflight(c, 10)
+    clock.value = 33.01
+    with pytest.raises(SchedulerYield, match="RUNTIME_BUDGET_CONTINUATION"):
+        runtime_preflight(c, 10)
+    with pytest.raises(SchedulerYield, match="APPLICATION_BUDGET_CONTINUATION"):
+        preflight(c, MAX_APPLICATION_BYTES)
+
+
+def test_atomic_section_defers_only_scheduler_time_yield():
+    clock = FakeClock()
+    c = SimpleNamespace()
+    start_budget(c, 45, clock=clock)
+    with runtime_atomic_section(c, 10):
+        clock.value = 44
+        preflight(c, 1_000)
+        with pytest.raises(SchedulerYield, match="APPLICATION_BUDGET_CONTINUATION"):
+            preflight(c, MAX_APPLICATION_BYTES)
+    with pytest.raises(SchedulerYield, match="RUNTIME_BUDGET_CONTINUATION"):
+        preflight(c, 1_000)
+    assert c.football_budget["atomic_depth"] == 0
 
 
 def test_libpq_payload_includes_unread_rows_and_row_framing():

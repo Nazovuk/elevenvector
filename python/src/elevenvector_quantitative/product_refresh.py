@@ -54,6 +54,7 @@ from .context import ContextEngine
 from .db_safety import DatabaseEnvironment, require_safe_migration
 from .decision import assess_baq
 from .discovery_pages import (
+    DISCOVERY_DEBT_ATOMIC_RUNTIME_SECONDS,
     load_debt_chunk,
     next_pending_debt,
     record_page_ingestion,
@@ -79,6 +80,7 @@ from .registry import (
     build_prediction_snapshot,
     infer_with_artifact,
 )
+from .scheduler_budget import runtime_atomic_section
 from .shadow import ShadowService, ShadowStatus, StageSchedulePolicy
 from .universe_population import (
     build_fixture_population_plan,
@@ -1191,10 +1193,16 @@ def ingest_next_discovery_debt(
     }
     if len(active_leagues) >= 501:
         raise RuntimeError("discovery registry bound exceeded")
+    # The retained payload is immutable. Read and bound it before deciding whether
+    # enough scheduler time remains to open the canonical write transaction.
+    chunk = load_debt_chunk(connection, debt)
     history = HistoricalIngestionService(connection)
     counts = Counter()
     items: list[dict[str, object]] = []
-    with connection.transaction():
+    with (
+        runtime_atomic_section(connection, DISCOVERY_DEBT_ATOMIC_RUNTIME_SECONDS),
+        connection.transaction(),
+    ):
         locked = connection.execute(
             """SELECT next_row_index,state FROM fixture_discovery_ingestion_debts
                WHERE request_fingerprint=%s AND response_hash=%s AND registry_version=%s
@@ -1203,7 +1211,6 @@ def ingest_next_discovery_debt(
         ).fetchone()
         if locked != (debt.next_row_index, "PENDING"):
             raise RuntimeError("discovery debt cursor changed during processing")
-        chunk = load_debt_chunk(connection, debt)
         for relative_index, match in enumerate(chunk):
             row_index = debt.next_row_index + relative_index
             provider_fixture_id = str(match.get("id", "")).strip() or None

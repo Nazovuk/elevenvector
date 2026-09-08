@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import time
+from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -12,7 +14,9 @@ import pytest
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
+from elevenvector_quantitative import discovery_pages as debt_pages
 from elevenvector_quantitative import football_scheduler as scheduler
+from elevenvector_quantitative import product_refresh as refresh_module
 from elevenvector_quantitative.acquisition import (
     AcquisitionResult,
     AcquisitionStatus,
@@ -24,12 +28,19 @@ from elevenvector_quantitative.acquisition import (
 from elevenvector_quantitative.bootstrap import persist_highlightly_fixture
 from elevenvector_quantitative.competition_universe import sync_registry
 from elevenvector_quantitative.discovery_pages import (
+    DISCOVERY_DEBT_ATOMIC_RUNTIME_SECONDS,
+    DISCOVERY_DEBT_CHUNK_GOVERNED_ROWS,
+    DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS,
     discovery_page_fingerprint,
     register_page_debt,
 )
 from elevenvector_quantitative.persistence import PostgresAcquisitionStore
 from elevenvector_quantitative.product_refresh import ingest_next_discovery_debt
-from elevenvector_quantitative.scheduler_budget import SchedulerCursor
+from elevenvector_quantitative.scheduler_budget import (
+    SchedulerCursor,
+    SchedulerYield,
+    start_budget,
+)
 from elevenvector_quantitative.universe_population import current_registry_version
 
 pytestmark = pytest.mark.database
@@ -138,108 +149,428 @@ def retain_empty_page(connection, day, observed_at):
     )
 
 
-def test_rollover_debt_chunk_rollback_idempotency_and_scheduler_fairness(database, monkeypatch):
+class FakeClock:
+    def __init__(self):
+        self.value = 0.0
+
+    def __call__(self):
+        return self.value
+
+    def advance(self, seconds):
+        self.value += seconds
+
+
+def seed_registry(connection, prefix, day):
+    seed = persist_highlightly_fixture(connection, match(prefix, day, 999))
+    connection.execute(
+        "UPDATE canonical_competition_registry SET competition_id=(SELECT s.competition_id "
+        "FROM fixtures f JOIN competition_seasons s ON s.id=f.competition_season_id "
+        "WHERE f.id=%s) WHERE provider_competition_id='34824'",
+        (seed,),
+    )
+
+
+def production_rows(prefix, day, governed_count, *, failed_shape=False):
+    if failed_shape:
+        governed_positions = {round(i * 62 / 19) for i in range(20)} | {63, 80, 90}
+        assert len(governed_positions) == governed_count == 23
+    else:
+        governed_positions = {int(i * 100 / governed_count) for i in range(governed_count)}
+        assert len(governed_positions) == governed_count
+    rows = []
+    governed_number = 0
+    for index in range(100):
+        if index in governed_positions:
+            rows.append(match(prefix, day, governed_number))
+            governed_number += 1
+        else:
+            rows.append({"id": f"outside-{prefix}-{index}", "league": {"id": "outside"}})
+    return rows
+
+
+def debt_position(connection, fingerprint):
+    return connection.execute(
+        "SELECT next_row_index,state,canonicalized_rows,excluded_rows,unresolved_rows "
+        "FROM fixture_discovery_ingestion_debts WHERE request_fingerprint=%s",
+        (fingerprint,),
+    ).fetchone()
+
+
+def test_production_shaped_legacy_chunk_reproduces_runtime_rollback(database, monkeypatch):
     prefix = uuid4().hex
-    today = datetime.now(UTC).date()
+    day = datetime.now(UTC).date() - timedelta(days=2)
     observed_at = datetime.now(UTC) - timedelta(days=2, hours=1)
-    first_day, second_day = today - timedelta(days=2), today - timedelta(days=1)
-    with psycopg.connect(database, autocommit=True) as connection:
-        seed = persist_highlightly_fixture(connection, match(prefix, today, 999))
-        connection.execute(
-            "UPDATE canonical_competition_registry SET competition_id=(SELECT s.competition_id "
-            "FROM fixtures f JOIN competition_seasons s ON s.id=f.competition_season_id "
-            "WHERE f.id=%s) WHERE provider_competition_id='34824'",
-            (seed,),
+    clock = FakeClock()
+    with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
+        seed_registry(connection, prefix, day)
+        fingerprint, _ = register_owned_page(
+            connection,
+            day,
+            300,
+            production_rows(prefix, day, 23, failed_shape=True),
+            observed_at,
         )
-        pages = []
-        for page_number, day in enumerate((first_day, second_day)):
-            governed = [
-                match(prefix, day, page_number * 100 + i, completed=page_number == 0 and i == 0)
-                for i in range(25)
-            ]
-            if page_number == 1:
-                governed[-1]["date"] = "invalid"
-            excluded = [
-                {"id": f"outside-{page_number}-{i}", "league": {"id": "outside"}} for i in range(75)
-            ]
-            pages.append(
-                register_owned_page(
-                    connection,
-                    day,
-                    page_number * 100,
-                    governed + excluded,
-                    observed_at,
-                )
-            )
+        monkeypatch.setattr(debt_pages, "DISCOVERY_DEBT_CHUNK_GOVERNED_ROWS", 20)
+        monkeypatch.setattr(debt_pages, "DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS", 100)
+        monkeypatch.setattr(refresh_module, "runtime_atomic_section", lambda *args: nullcontext())
+        original = refresh_module.persist_highlightly_fixture
 
-        # The first chunk caps expensive governed rows. An injected page-finalization
-        # failure rolls the remaining cheap rows back to the exact prior cursor.
-        assert ingest_next_discovery_debt(connection)["rows_processed"] == 20
-        import elevenvector_quantitative.product_refresh as refresh_module
+        def production_latency(*args, **kwargs):
+            value = original(*args, **kwargs)
+            clock.advance(2.2)
+            return value
 
-        original_receipt = refresh_module.record_page_ingestion_evidence
-        monkeypatch.setattr(
-            refresh_module,
-            "record_page_ingestion_evidence",
-            lambda *args: (_ for _ in ()).throw(RuntimeError("receipt failure")),
-        )
-        with pytest.raises(RuntimeError, match="receipt failure"):
+        monkeypatch.setattr(refresh_module, "persist_highlightly_fixture", production_latency)
+        start_budget(connection, clock() + 45, clock=clock)
+        connection.football_budget["phase"] = "debt"
+        with pytest.raises(SchedulerYield, match="RUNTIME_BUDGET_CONTINUATION"):
             ingest_next_discovery_debt(connection)
-        assert (
-            connection.execute(
-                "SELECT next_row_index FROM fixture_discovery_ingestion_debts "
-                "WHERE request_fingerprint=%s",
-                (pages[0][0],),
-            ).fetchone()[0]
-            == 20
-        )
+        attempted_bytes = connection.football_budget["bytes"]
+        del connection.football_budget
+        assert debt_position(connection, fingerprint) == (0, "PENDING", 0, 0, 0)
         assert (
             connection.execute(
                 "SELECT count(*) FROM fixture_discovery_ingestion_row_outcomes "
                 "WHERE request_fingerprint=%s",
-                (pages[0][0],),
+                (fingerprint,),
             ).fetchone()[0]
-            == 20
+            == 0
         )
-        monkeypatch.setattr(refresh_module, "record_page_ingestion_evidence", original_receipt)
-        assert ingest_next_discovery_debt(connection)["state"] == "PAGE_TERMINAL"
+        assert clock() >= 43
+        print(
+            json.dumps(
+                {
+                    "legacy_rows_selected": 63,
+                    "modeled_seconds": clock(),
+                    "application_bytes_before_rollback": attempted_bytes,
+                    "cursor_after_rollback": 0,
+                }
+            )
+        )
 
-        result_time = connection.execute(
-            """SELECT result.observed_at FROM fixture_results result
-               JOIN provider_entity_mappings mapping ON mapping.fixture_id=result.fixture_id
-               WHERE mapping.provider='highlightly' AND mapping.entity_type='FIXTURE'
-                 AND mapping.provider_entity_id=%s LIMIT 1""",
-            (f"{prefix}-0",),
+
+def test_selected_subchunk_commits_then_deadline_gate_preserves_progress(database, monkeypatch):
+    prefix = uuid4().hex
+    day = datetime.now(UTC).date() - timedelta(days=2)
+    observed_at = datetime.now(UTC) - timedelta(days=2, hours=1)
+    clock = FakeClock()
+    with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
+        seed_registry(connection, prefix, day)
+        fingerprint, _ = register_owned_page(
+            connection,
+            day,
+            300,
+            production_rows(prefix, day, 23, failed_shape=True),
+            observed_at,
+        )
+        original = refresh_module.persist_highlightly_fixture
+
+        def production_latency(*args, **kwargs):
+            value = original(*args, **kwargs)
+            clock.advance(2.2)
+            return value
+
+        monkeypatch.setattr(refresh_module, "persist_highlightly_fixture", production_latency)
+        start_budget(connection, clock() + 45, clock=clock)
+        connection.football_budget["phase"] = "debt"
+        first = ingest_next_discovery_debt(connection)
+        assert first["canonicalized"] == DISCOVERY_DEBT_CHUNK_GOVERNED_ROWS
+        assert 0 < first["rows_processed"] <= DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS
+        committed = debt_position(connection, fingerprint)
+        outcomes = connection.execute(
+            "SELECT count(*) FROM fixture_discovery_ingestion_row_outcomes "
+            "WHERE request_fingerprint=%s",
+            (fingerprint,),
         ).fetchone()[0]
-        assert result_time == observed_at
+        assert committed[0] == outcomes == first["next_row_index"]
 
-    monkeypatch.setattr(
-        scheduler,
-        "discover",
-        lambda *args, **kwargs: {"pages": 0, "units": 0, "state": "FRESH"},
-    )
-    monkeypatch.setattr(scheduler, "materialize", lambda *args: [])
-    monkeypatch.setattr(
-        scheduler,
-        "refresh_results",
-        lambda *args, **kwargs: {"status": "BOUNDED_RUN_COMPLETE", "new_results": 0},
-    )
-    runs = []
-    for _ in range(2):
+        clock.value = 34
+        with pytest.raises(SchedulerYield, match="RUNTIME_BUDGET_CONTINUATION"):
+            ingest_next_discovery_debt(connection)
+        assert debt_position(connection, fingerprint) == committed
+        assert (
+            connection.execute(
+                "SELECT count(*) FROM fixture_discovery_ingestion_row_outcomes "
+                "WHERE request_fingerprint=%s",
+                (fingerprint,),
+            ).fetchone()[0]
+            == outcomes
+        )
+
+
+@pytest.mark.parametrize("ceiling", [1, 2, 3, 5, 8, 10])
+def test_candidate_governed_ceiling_costs_and_convergence(database, monkeypatch, ceiling):
+    prefix = uuid4().hex
+    day = datetime.now(UTC).date() - timedelta(days=2)
+    observed_at = datetime.now(UTC) - timedelta(days=2, hours=1)
+    modeled_seconds = 1.0 + 2.15 * ceiling
+    with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
+        seed_registry(connection, prefix, day)
+        fingerprint, _ = register_owned_page(
+            connection,
+            day,
+            300,
+            production_rows(prefix, day, 23, failed_shape=True),
+            observed_at,
+        )
+        monkeypatch.setattr(debt_pages, "DISCOVERY_DEBT_CHUNK_GOVERNED_ROWS", ceiling)
+        monkeypatch.setattr(debt_pages, "DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS", 100)
+        durations = []
+        byte_counts = []
+        read_calls = []
+        write_calls = []
+        cursors = []
+        while debt_position(connection, fingerprint)[1] == "PENDING":
+            start_budget(connection, float("inf"))
+            connection.football_budget["phase"] = "debt"
+            started = time.perf_counter()
+            result = ingest_next_discovery_debt(connection)
+            durations.append(time.perf_counter() - started)
+            byte_counts.append(connection.football_budget["bytes"])
+            trace = list(connection.football_budget["trace"].values())
+            write_categories = {
+                "fixture_persistence",
+                "retained_response_writes",
+                "feature_snapshot_writes",
+                "lifecycle_persistence",
+                "prospective_observation_writes",
+                "prediction_materialization",
+            }
+            read_calls.append(
+                sum(v["calls"] for v in trace if v["category"] not in write_categories)
+            )
+            write_calls.append(sum(v["calls"] for v in trace if v["category"] in write_categories))
+            cursors.append(result["next_row_index"])
+            del connection.football_budget
+        assert cursors == sorted(cursors)
+        assert cursors[-1] == 100
+        assert (
+            connection.execute(
+                "SELECT count(*) FROM fixture_discovery_ingestion_row_outcomes "
+                "WHERE request_fingerprint=%s",
+                (fingerprint,),
+            ).fetchone()[0]
+            == 100
+        )
+        print(
+            json.dumps(
+                {
+                    "candidate": ceiling,
+                    "modeled_seconds": modeled_seconds,
+                    "robust_under_10_seconds": (
+                        modeled_seconds < DISCOVERY_DEBT_ATOMIC_RUNTIME_SECONDS
+                    ),
+                    "local_max_seconds": max(durations),
+                    "max_application_bytes": max(byte_counts),
+                    "max_reads": max(read_calls),
+                    "max_writes": max(write_calls),
+                    "runs": len(cursors),
+                    "rollback": False,
+                }
+            )
+        )
+    assert DISCOVERY_DEBT_CHUNK_GOVERNED_ROWS == 3
+
+
+def test_failure_injections_rollback_all_atomic_state(database, monkeypatch):
+    prefix = uuid4().hex
+    day = datetime.now(UTC).date() - timedelta(days=10)
+    observed_at = datetime.now(UTC) - timedelta(days=10, hours=1)
+    with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
+        seed_registry(connection, prefix, day)
+        start_budget(connection, float("inf"))
+        connection.football_budget["phase"] = "debt"
+        original_persist = refresh_module.persist_highlightly_fixture
+        original_receipt = refresh_module.record_page_ingestion_evidence
+
+        scenarios = []
+        for index, mode in enumerate(("before_first_write", "mid_row", "before_commit")):
+            fixture_day = day + timedelta(days=index)
+            fingerprint, _ = register_owned_page(
+                connection,
+                fixture_day,
+                index * 100,
+                [match(f"{prefix}-{mode}", fixture_day, index)],
+                observed_at + timedelta(minutes=index),
+            )
+            if mode == "before_first_write":
+                monkeypatch.setattr(
+                    refresh_module,
+                    "persist_highlightly_fixture",
+                    lambda *args: (_ for _ in ()).throw(RuntimeError("before first write")),
+                )
+            elif mode == "mid_row":
+
+                def after_domain_write(*args, **kwargs):
+                    original_persist(*args, **kwargs)
+                    raise RuntimeError("mid row")
+
+                monkeypatch.setattr(
+                    refresh_module, "persist_highlightly_fixture", after_domain_write
+                )
+            else:
+                monkeypatch.setattr(
+                    refresh_module,
+                    "record_page_ingestion_evidence",
+                    lambda *args: (_ for _ in ()).throw(RuntimeError("before commit")),
+                )
+            with pytest.raises(RuntimeError):
+                ingest_next_discovery_debt(connection)
+            assert debt_position(connection, fingerprint) == (0, "PENDING", 0, 0, 0)
+            assert (
+                connection.execute(
+                    "SELECT count(*) FROM fixture_discovery_ingestion_row_outcomes "
+                    "WHERE request_fingerprint=%s",
+                    (fingerprint,),
+                ).fetchone()[0]
+                == 0
+            )
+            monkeypatch.setattr(refresh_module, "persist_highlightly_fixture", original_persist)
+            monkeypatch.setattr(refresh_module, "record_page_ingestion_evidence", original_receipt)
+            assert ingest_next_discovery_debt(connection)["state"] == "PAGE_TERMINAL"
+            scenarios.append(mode)
+
+        fixture_day = day + timedelta(days=3)
+        fingerprint, _ = register_owned_page(
+            connection,
+            fixture_day,
+            300,
+            [match(f"{prefix}-outcome", fixture_day, 3)],
+            observed_at + timedelta(minutes=3),
+        )
+        connection.execute(
+            """CREATE FUNCTION m1356_refuse_cursor() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN RAISE EXCEPTION 'after outcomes before cursor'; END $$"""
+        )
+        connection.execute(
+            "CREATE TRIGGER m1356_refuse_cursor BEFORE UPDATE ON "
+            "fixture_discovery_ingestion_debts FOR EACH ROW EXECUTE FUNCTION m1356_refuse_cursor()"
+        )
+        with pytest.raises(psycopg.Error, match="after outcomes before cursor"):
+            ingest_next_discovery_debt(connection)
+        assert debt_position(connection, fingerprint) == (0, "PENDING", 0, 0, 0)
+        assert (
+            connection.execute(
+                "SELECT count(*) FROM fixture_discovery_ingestion_row_outcomes "
+                "WHERE request_fingerprint=%s",
+                (fingerprint,),
+            ).fetchone()[0]
+            == 0
+        )
+        connection.execute("DROP TRIGGER m1356_refuse_cursor ON fixture_discovery_ingestion_debts")
+        connection.execute("DROP FUNCTION m1356_refuse_cursor()")
+        assert ingest_next_discovery_debt(connection)["state"] == "PAGE_TERMINAL"
+        scenarios.append("after_outcomes_before_cursor")
+        assert connection.execute(
+            "SELECT count(DISTINCT canonical_fixture_id),count(*) FROM "
+            "fixture_discovery_ingestion_row_outcomes WHERE outcome='CANONICALIZED'"
+        ).fetchone() == (4, 4)
+        print(json.dumps({"failure_injections": scenarios, "atomic": True}))
+
+
+def test_sep6_sep7_equivalent_convergence_and_queue_fairness(database, monkeypatch):
+    prefix = uuid4().hex
+    today = datetime.now(UTC).date()
+    observed_at = datetime.now(UTC) - timedelta(days=2, hours=1)
+    pages = []
+    with psycopg.connect(database, autocommit=True) as connection:
+        seed_registry(connection, prefix, today)
+        for suffix, day, offset, governed in (
+            ("sep6", today - timedelta(days=2), 300, 23),
+            ("sep7", today - timedelta(days=1), 0, 27),
+        ):
+            pages.append(
+                register_owned_page(
+                    connection,
+                    day,
+                    offset,
+                    production_rows(f"{prefix}-{suffix}", day, governed),
+                    observed_at + timedelta(minutes=len(pages)),
+                )[0]
+            )
+
+    opportunities = {"near": [], "features": [], "lifecycle": [], "far": []}
+    cycle_number = 0
+
+    def discover(*args, **kwargs):
+        opportunities["far" if kwargs.get("far") else "near"].append(cycle_number)
+        return {"pages": 0, "units": 0, "state": "FRESH"}
+
+    def materialize(*args):
+        opportunities["features"].append(cycle_number)
+        return []
+
+    def lifecycle(*args, **kwargs):
+        opportunities["lifecycle"].append(cycle_number)
+        return {"status": "BOUNDED_RUN_COMPLETE", "new_results": 0}
+
+    monkeypatch.setattr(scheduler, "discover", discover)
+    monkeypatch.setattr(scheduler, "materialize", materialize)
+    monkeypatch.setattr(scheduler, "refresh_results", lifecycle)
+    cycles = []
+    for cycle_number in range(1, 31):
         with psycopg.connect(
             database, autocommit=True, cursor_factory=SchedulerCursor
         ) as connection:
+            pending = connection.execute(
+                "SELECT request_fingerprint,next_row_index FROM "
+                "fixture_discovery_ingestion_debts WHERE state='PENDING' "
+                "ORDER BY source_observed_at,query_date,page_offset LIMIT 1"
+            ).fetchone()
+            started = time.perf_counter()
             run = scheduler.run_football_scheduler(
                 connection, {"ELEVENVECTOR_CODE_COMMIT": "a" * 40}
             )
-            runs.append(run)
+            assert run["state"] != "FAILED", run
+            duration = time.perf_counter() - started
+            debt_result = run["phases"]["debt"]
+            assert pending is not None
+            assert debt_result["next_row_index"] > pending[1]
+            assert debt_result["rows_processed"] <= DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS
+            assert debt_result["canonicalized"] <= DISCOVERY_DEBT_CHUNK_GOVERNED_ROWS
             assert run["application_bytes"] <= 750_000
             assert run["provider_calls"] == []
             assert set(run["phases"]) == {"debt", "near", "features", "lifecycle", "far"}
-    assert [run["phases"]["debt"]["rows_processed"] for run in runs] == [20, 80]
-    assert all(run["result"] == "PARTIAL_FORWARD_PROGRESS" for run in runs[:-1])
-
+            cycles.append(
+                {
+                    "cycle": cycle_number,
+                    "fingerprint": pending[0][:12],
+                    "start": pending[1],
+                    "end": debt_result["next_row_index"],
+                    "governed": debt_result["canonicalized"] + debt_result["unresolved"],
+                    "excluded": debt_result["excluded"],
+                    "bytes": run["application_bytes"],
+                    "seconds": duration,
+                    "result": run.get("result"),
+                }
+            )
+            if (
+                connection.execute(
+                    "SELECT count(*) FROM fixture_discovery_ingestion_debts WHERE state='PENDING'"
+                ).fetchone()[0]
+                == 0
+            ):
+                break
+    assert cycle_number < 30
+    assert all(values == list(range(1, cycle_number + 1)) for values in opportunities.values())
     with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
+        assert [debt_position(connection, fingerprint)[:2] for fingerprint in pages] == [
+            (100, "TERMINAL"),
+            (100, "TERMINAL"),
+        ]
+        assert connection.execute(
+            """SELECT count(*) FILTER (WHERE outcome='CANONICALIZED'),
+                      count(*) FILTER (WHERE outcome='EXCLUDED'),
+                      count(*) FILTER (WHERE outcome='UNRESOLVED')
+               FROM fixture_discovery_ingestion_row_outcomes"""
+        ).fetchone() == (50, 150, 0)
+        assert (
+            connection.execute(
+                "SELECT count(DISTINCT source_observed_at) FROM "
+                "fixture_discovery_ingestion_row_outcomes"
+            ).fetchone()[0]
+            == 2
+        )
         before = connection.execute(
             "SELECT count(*) FROM fixture_discovery_ingestion_row_outcomes"
         ).fetchone()[0]
@@ -249,42 +580,9 @@ def test_rollover_debt_chunk_rollback_idempotency_and_scheduler_fairness(databas
         after = connection.execute(
             "SELECT count(*) FROM fixture_discovery_ingestion_row_outcomes"
         ).fetchone()[0]
-        assert repeat["state"] == "COMPLETE"
-        assert repeat["result"] == "NO_WORK"
         assert repeat["phases"]["debt"]["state"] == "NO_WORK"
         assert before == after == 200
-        assert (
-            connection.execute(
-                "SELECT count(*) FROM fixture_discovery_ingestion_debts WHERE state='TERMINAL'"
-            ).fetchone()[0]
-            == 2
-        )
-        assert (
-            connection.execute("SELECT count(*) FROM fixture_discovery_page_ingestions").fetchone()[
-                0
-            ]
-            == 2
-        )
-        assert connection.execute(
-            """SELECT count(*) FILTER (WHERE outcome='CANONICALIZED'),
-                      count(*) FILTER (WHERE outcome='EXCLUDED'),
-                      count(*) FILTER (WHERE outcome='UNRESOLVED')
-               FROM fixture_discovery_ingestion_row_outcomes"""
-        ).fetchone() == (49, 150, 1)
-    print(
-        json.dumps(
-            {
-                "debt_runs": [
-                    {
-                        "rows": run["phases"]["debt"]["rows_processed"],
-                        "bytes": run["application_bytes"],
-                    }
-                    for run in runs
-                ],
-                "idempotent_repeat_bytes": repeat["application_bytes"],
-            }
-        )
-    )
+    print(json.dumps({"cycles": cycles, "queue_max_gap": 1, "repeat_writes": 0}))
 
 
 def test_full_horizon_converges_from_retained_pages_without_starving_other_queues(

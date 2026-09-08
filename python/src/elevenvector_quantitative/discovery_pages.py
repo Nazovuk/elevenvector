@@ -17,7 +17,9 @@ from .acquisition import (
     response_hash,
 )
 
-DISCOVERY_DEBT_CHUNK_GOVERNED_ROWS = 20
+DISCOVERY_DEBT_CHUNK_GOVERNED_ROWS = 3
+DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS = 12
+DISCOVERY_DEBT_ATOMIC_RUNTIME_SECONDS = 10
 
 
 @dataclass(frozen=True)
@@ -177,22 +179,25 @@ def load_debt_chunk(
                     WITH ORDINALITY AS element(value,ordinality)
               WHERE cache.request_fingerprint=%s AND cache.response_hash=%s
                 AND element.ordinality>%s
+                AND element.ordinality<=%s
            )
            SELECT value FROM page_rows WHERE governed_seen<=%s
-           ORDER BY ordinality LIMIT 100""",
+           ORDER BY ordinality LIMIT %s""",
         (
             debt.registry_version,
             debt.fingerprint,
             debt.response_hash,
             debt.next_row_index,
+            debt.next_row_index + DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS,
             DISCOVERY_DEBT_CHUNK_GOVERNED_ROWS,
+            DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS,
         ),
     ).fetchall()
     values = [row[0] for row in rows]
     remaining = debt.provider_rows - debt.next_row_index
     if (
         (remaining and not values)
-        or len(values) > min(100, remaining)
+        or len(values) > min(DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS, remaining)
         or any(not isinstance(value, dict) for value in values)
     ):
         raise ValueError("retained discovery debt payload mismatch")

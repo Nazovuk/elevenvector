@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from contextlib import contextmanager
 
 import psycopg
 from psycopg.rows import tuple_row
@@ -24,6 +25,7 @@ PHASE_ESTIMATES = {
     "far": 180_000,
 }
 FEATURE_ESTIMATE = 160_000
+RUNTIME_SAFETY_SECONDS = 2
 
 
 class SchedulerBudgetExceeded(RuntimeError):
@@ -46,10 +48,12 @@ def size(value):
     return len(json.dumps(value, default=serial, separators=(",", ":")).encode())
 
 
-def start_budget(connection, deadline):
+def start_budget(connection, deadline, *, clock=time.monotonic):
     connection.football_budget = {
         "bytes": 0,
         "deadline": deadline,
+        "clock": clock,
+        "atomic_depth": 0,
         "phase": "authority",
         "audit": False,
         "trace": {},
@@ -68,11 +72,54 @@ def remaining(connection):
 
 def preflight(connection, estimate):
     budget = getattr(connection, "football_budget", None)
-    if budget is not None and (
-        estimate > remaining(connection)
-        or (not budget["audit"] and time.monotonic() >= budget["deadline"] - 2)
-    ):
+    if budget is not None and estimate > remaining(connection):
         raise SchedulerYield("APPLICATION_BUDGET_CONTINUATION")
+    if (
+        budget is not None
+        and not budget["audit"]
+        and not budget["atomic_depth"]
+        and runtime_remaining(connection) <= 0
+    ):
+        raise SchedulerYield("RUNTIME_BUDGET_CONTINUATION")
+
+
+def runtime_remaining(connection):
+    """Seconds available before the scheduler's internal safety boundary."""
+    budget = getattr(connection, "football_budget", None)
+    if budget is None:
+        return float("inf")
+    return budget["deadline"] - RUNTIME_SAFETY_SECONDS - budget["clock"]()
+
+
+def runtime_preflight(connection, required_seconds):
+    """Refuse a bounded atomic unit before its transaction starts."""
+    if required_seconds <= 0:
+        raise ValueError("required runtime must be positive")
+    budget = getattr(connection, "football_budget", None)
+    if (
+        budget is not None
+        and not budget["audit"]
+        and runtime_remaining(connection) < required_seconds
+    ):
+        raise SchedulerYield("RUNTIME_BUDGET_CONTINUATION")
+
+
+@contextmanager
+def runtime_atomic_section(connection, required_seconds):
+    """Own one prequalified transaction without mid-unit scheduler-time yields.
+
+    Byte accounting and database failures remain active. The caller must keep the
+    unit structurally bounded and commit before leaving this context.
+    """
+    runtime_preflight(connection, required_seconds)
+    budget = getattr(connection, "football_budget", None)
+    if budget is not None:
+        budget["atomic_depth"] += 1
+    try:
+        yield
+    finally:
+        if budget is not None:
+            budget["atomic_depth"] -= 1
 
 
 def record(connection, query, request_bytes, response_bytes, rows):
