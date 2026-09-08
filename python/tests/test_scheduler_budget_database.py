@@ -315,13 +315,19 @@ def test_weekend_committed_continuation_resumes_without_duplicate_materializatio
                 counts == (len(targets), len(targets))
                 and result["state"] == "COMPLETE"
                 and {p for r in runs for p in r["phases"]}
-                == {"near", "far", "lifecycle", "features"}
+                == {"debt", "near", "far", "lifecycle", "features"}
             ):
                 break
     assert counts == (len(targets), len(targets))
     assert any(r.get("result") == "PARTIAL_FORWARD_PROGRESS" for r in runs)
     assert any(r.get("resumed_from") for r in runs[1:])
-    assert {p for r in runs for p in r["phases"]} == {"near", "far", "lifecycle", "features"}
+    assert {p for r in runs for p in r["phases"]} == {
+        "debt",
+        "near",
+        "far",
+        "lifecycle",
+        "features",
+    }
     expected_first = (stale["date"][:10], 0) if resume_phase == "legacy" else (str(now.date()), 300)
     assert transport.calls[0] == expected_first
     assert (str(now.date()), 300) in transport.calls
@@ -439,5 +445,5 @@ def test_deferral_before_any_work_does_not_claim_forward_progress(database, monk
         result = scheduler.run_football_scheduler(c, {"ELEVENVECTOR_CODE_COMMIT": "a" * 40})
         assert result["state"] == "PARTIAL"
         assert result["result"] == "PARTIAL_BUDGET_DEFERRED"
-        assert result["continuation"]["phases"] == ["near", "features", "lifecycle", "far"]
+        assert result["continuation"]["phases"] == ["near", "far"]
         assert result["provider_calls"] == []

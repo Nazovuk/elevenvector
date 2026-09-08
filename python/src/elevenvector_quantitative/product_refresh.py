@@ -53,7 +53,14 @@ from .config import load_local_environment
 from .context import ContextEngine
 from .db_safety import DatabaseEnvironment, require_safe_migration
 from .decision import assess_baq
-from .discovery_pages import record_page_ingestion, retained_uningested_page
+from .discovery_pages import (
+    load_debt_chunk,
+    next_pending_debt,
+    record_page_ingestion,
+    record_page_ingestion_evidence,
+    register_page_debt,
+    retained_uningested_page,
+)
 from .features import FeatureEngine, PredictionStage
 from .ingestion import HistoricalIngestionService
 from .market import (
@@ -1115,8 +1122,9 @@ def _checkpoint_fixture_page(
     observed_at: datetime | None,
     refresh_after: datetime | None,
     fingerprint: str | None,
+    registry_version: str | None = None,
 ) -> None:
-    registry_version = current_registry_version(connection)
+    registry_version = registry_version or current_registry_version(connection)
     response_hash = None
     if fingerprint:
         row = connection.execute(
@@ -1165,6 +1173,178 @@ def _checkpoint_fixture_page(
     )
 
 
+def ingest_next_discovery_debt(
+    connection: psycopg.Connection[Any],
+) -> dict[str, object]:
+    """Commit one bounded retained-page chunk independent of the D0-D7 horizon."""
+    debt = next_pending_debt(connection)
+    if debt is None:
+        return {"state": "NO_WORK", "rows_processed": 0, "remaining_pages": 0}
+    active_leagues = {
+        str(row[0])
+        for row in connection.execute(
+            "SELECT provider_competition_id FROM canonical_competition_registry "
+            "WHERE registry_version=%s AND provider='highlightly' AND product_enabled "
+            "AND fixture_discovery_enabled AND registry_status='ACTIVE' LIMIT 501",
+            (debt.registry_version,),
+        ).fetchall()
+    }
+    if len(active_leagues) >= 501:
+        raise RuntimeError("discovery registry bound exceeded")
+    history = HistoricalIngestionService(connection)
+    counts = Counter()
+    items: list[dict[str, object]] = []
+    with connection.transaction():
+        locked = connection.execute(
+            """SELECT next_row_index,state FROM fixture_discovery_ingestion_debts
+               WHERE request_fingerprint=%s AND response_hash=%s AND registry_version=%s
+               FOR UPDATE""",
+            (debt.fingerprint, debt.response_hash, debt.registry_version),
+        ).fetchone()
+        if locked != (debt.next_row_index, "PENDING"):
+            raise RuntimeError("discovery debt cursor changed during processing")
+        chunk = load_debt_chunk(connection, debt)
+        for relative_index, match in enumerate(chunk):
+            row_index = debt.next_row_index + relative_index
+            provider_fixture_id = str(match.get("id", "")).strip() or None
+            outcome = "EXCLUDED"
+            reason = "MISSING_LEAGUE"
+            fixture_id = None
+            league = match.get("league")
+            league_id = _provider_id(league) if isinstance(league, dict) else ""
+            target = TARGET_BY_LEAGUE.get(league_id)
+            if league_id not in active_leagues:
+                reason = "OUTSIDE_ACTIVE_REGISTRY"
+            elif target is None:
+                outcome, reason = "UNRESOLVED", "ACTIVE_REGISTRY_TARGET_MISSING"
+            elif str(league.get("name")) != target.expected_provider_name:
+                outcome, reason = "UNRESOLVED", "ACTIVE_REGISTRY_NAME_CONFLICT"
+            else:
+                try:
+                    with connection.transaction():
+                        kickoff = _aware_datetime(match.get("date"))
+                        source_status = _fixture_status(match)
+                        if kickoff.date() != debt.query_date:
+                            raise ValueError("provider fixture outside requested UTC date")
+                        if source_status == "COMPLETED" and kickoff > datetime.now(UTC):
+                            raise ValueError("completed provider fixture has future kickoff")
+                        fixture_id = persist_highlightly_fixture(connection, match)
+                        if fixture_id is None:
+                            raise ValueError("governed fixture insertion failed")
+                        final_exists = connection.execute(
+                            "SELECT 1 FROM fixture_current_results "
+                            "WHERE fixture_id=%s AND result_finality='FINAL' LIMIT 1",
+                            (fixture_id,),
+                        ).fetchone()
+                        if source_status == "COMPLETED" and not final_exists:
+                            history.ingest_completed_result(
+                                fixture_id=fixture_id,
+                                provider="highlightly",
+                                match=match,
+                                observed_at=debt.observed_at,
+                            )
+                    outcome, reason = "CANONICALIZED", "EXACT_PROVIDER_IDENTITY"
+                    items.append(
+                        {
+                            "provider_fixture_id": provider_fixture_id,
+                            "fixture_id": str(fixture_id),
+                            "status": source_status,
+                        }
+                    )
+                except (KeyError, TypeError, ValueError, psycopg.Error) as error:
+                    outcome = "UNRESOLVED"
+                    reason = "CANONICALIZATION_" + type(error).__name__.upper()
+                    fixture_id = None
+            connection.execute(
+                """INSERT INTO fixture_discovery_ingestion_row_outcomes
+                   (request_fingerprint,response_hash,registry_version,row_index,
+                    provider_fixture_id,outcome,reason,canonical_fixture_id,source_observed_at)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
+                (
+                    debt.fingerprint,
+                    debt.response_hash,
+                    debt.registry_version,
+                    row_index,
+                    provider_fixture_id,
+                    outcome,
+                    reason,
+                    fixture_id,
+                    debt.observed_at,
+                ),
+            )
+            counts[outcome] += 1
+        next_index = debt.next_row_index + len(chunk)
+        terminal = next_index == debt.provider_rows
+        connection.execute(
+            """UPDATE fixture_discovery_ingestion_debts SET
+                 next_row_index=%s,
+                 canonicalized_rows=canonicalized_rows+%s,
+                 excluded_rows=excluded_rows+%s,
+                 unresolved_rows=unresolved_rows+%s,
+                 state=%s,completed_at=CASE WHEN %s THEN CURRENT_TIMESTAMP ELSE NULL END,
+                 updated_at=CURRENT_TIMESTAMP
+               WHERE request_fingerprint=%s AND response_hash=%s AND registry_version=%s""",
+            (
+                next_index,
+                counts["CANONICALIZED"],
+                counts["EXCLUDED"],
+                counts["UNRESOLVED"],
+                "TERMINAL" if terminal else "PENDING",
+                terminal,
+                debt.fingerprint,
+                debt.response_hash,
+                debt.registry_version,
+            ),
+        )
+        if terminal:
+            record_page_ingestion_evidence(connection, debt)
+            complete = (
+                debt.provider_rows == 0 or debt.page_offset + debt.provider_rows >= debt.total_count
+            )
+            existing = connection.execute(
+                """SELECT operation_mode FROM fixture_discovery_checkpoints
+                   WHERE provider='highlightly' AND registry_version=%s
+                     AND discovery_date=%s LIMIT 1""",
+                (debt.registry_version, debt.query_date),
+            ).fetchone()
+            mode = str(existing[0]) if existing else "BOOTSTRAP"
+            today = datetime.now(ZoneInfo("Europe/London")).date()
+            refresh_after = (
+                debt.observed_at + schedule_refresh_ttl(max(0, (debt.query_date - today).days))
+                if complete
+                else None
+            )
+            _checkpoint_fixture_page(
+                connection,
+                day=debt.query_date,
+                mode=mode,
+                next_offset=debt.page_offset + debt.page_limit,
+                total_count=debt.total_count,
+                state="COMPLETE" if complete else "PARTIAL_RESUMABLE",
+                observed_at=debt.observed_at,
+                refresh_after=refresh_after,
+                fingerprint=debt.fingerprint,
+                registry_version=debt.registry_version,
+            )
+    remaining = connection.execute(
+        """SELECT count(*) FROM fixture_discovery_ingestion_debts
+           WHERE state='PENDING' LIMIT 1""",
+    ).fetchone()[0]
+    return {
+        "state": "PAGE_TERMINAL" if terminal else "CHUNK_COMMITTED",
+        "date": str(debt.query_date),
+        "offset": debt.page_offset,
+        "rows_processed": len(chunk),
+        "next_row_index": next_index,
+        "provider_rows": debt.provider_rows,
+        "canonicalized": counts["CANONICALIZED"],
+        "excluded": counts["EXCLUDED"],
+        "unresolved": counts["UNRESOLVED"],
+        "remaining_pages": int(remaining),
+        "items": items,
+    }
+
+
 def _refresh_fixture_horizon(
     connection: psycopg.Connection[Any],
     executor: BootstrapExecutor,
@@ -1174,6 +1354,7 @@ def _refresh_fixture_horizon(
     warnings: list[str] = []
     source_counts = Counter()
     page_count = cache_hits = units = 0
+    debt_registered = False
     if plan.fixture_dates_due == 0:
         rows = connection.execute(
             """SELECT mapping.provider_entity_id, competition.canonical_name,
@@ -1273,6 +1454,15 @@ def _refresh_fixture_horizon(
                     observed_at=None,
                     refresh_after=None,
                     fingerprint=None,
+                )
+                break
+            if getattr(connection, "football_budget", None) is not None:
+                debt_registered = register_page_debt(
+                    connection,
+                    result,
+                    day=day,
+                    offset=offset,
+                    registry_version=registry_version,
                 )
                 break
             page_rows = _rows(result.payload)
@@ -1379,6 +1569,7 @@ def _refresh_fixture_horizon(
                 for target in TARGETS
             },
             "reuse": False,
+            "debt_registered": debt_registered,
         },
         warnings,
     )

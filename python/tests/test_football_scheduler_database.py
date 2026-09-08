@@ -208,6 +208,7 @@ def test_run_phases_do_not_starve_and_overlap_lock(connection, monkeypatch):
     result = scheduler.run_football_scheduler(connection, {"ELEVENVECTOR_CODE_COMMIT": "a" * 40})
     assert result["state"] == "COMPLETE"
     assert phases == ["near", "features", "lifecycle", "far"]
+    assert list(result["phases"])[0] == "debt"
     with psycopg.connect(os.environ["ELEVENVECTOR_DATABASE_URL"], autocommit=True) as other:
         other.execute("SELECT pg_advisory_lock(hashtext(%s))", (scheduler.LOCK,))
         try:
@@ -306,8 +307,10 @@ def test_two_canonical_runs_progress_discovery_features_and_lifecycle(connection
         == 1
     )
     second = scheduler.run_football_scheduler(connection, env, transport=transport)
-    assert second["state"] == "COMPLETE", second
+    assert second["state"] == "PARTIAL", second
+    assert second["phases"]["debt"]["rows_processed"] == 100
     assert second["phases"]["near"]["offset"] == 300
+    subsequent = [scheduler.run_football_scheduler(connection, env, transport=transport)]
     assert (
         connection.execute(
             "SELECT count(*) FROM prediction_snapshots WHERE fixture_id=%s", (target,)
@@ -315,7 +318,7 @@ def test_two_canonical_runs_progress_discovery_features_and_lifecycle(connection
         == 1
     )
     assert transport.calls.count((str(today), 200)) == 1
-    assert all(len(r["provider_calls"]) <= 4 for r in (first, second))
+    assert all(len(r["provider_calls"]) <= 4 for r in (first, second, *subsequent))
 
 
 def test_materialization_rollback_after_inference_failure(connection, monkeypatch):

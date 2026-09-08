@@ -1,0 +1,76 @@
+{
+  "milestone": "M13.54",
+  "manifest_version": "m13.54-production-reconciliation-v1",
+  "base_code_commit": "6e88cebb142d4fbe60833f985bf00c89444e848f",
+  "required_migration": "0023_m13_54_discovery_ingestion_debt.sql",
+  "registry_version": "canonical-football-universe-v1.2.0",
+  "checked_at": "2026-09-08T10:42:35.209656+00:00",
+  "items": [
+    {
+      "query_date": "2026-09-06",
+      "page_offset": 300,
+      "page_limit": 100,
+      "request_fingerprint": "4a6ed53a3139f23356e03398296b17d3393318039aa97e10c3f1cc8e37c1889c",
+      "response_hash": "505d4b281dd5e44f7fc1993acfc27d7ba5471b2855552982ee362cf852fe1d64",
+      "provider_rows": 100,
+      "total_count": 676,
+      "source_observed_at": "2026-09-06T21:24:51.677883+00:00",
+      "governed_rows": 23,
+      "excluded_rows_expected": 77,
+      "existing_canonical_mappings": 0,
+      "source_status_distribution": {"Finished": 23},
+      "checkpoint_precondition": {
+        "state": "PARTIAL_RESUMABLE",
+        "next_offset": 300,
+        "total_count": 678
+      },
+      "in_current_horizon": false,
+      "ingestion_receipt_precondition": false
+    },
+    {
+      "query_date": "2026-09-07",
+      "page_offset": 0,
+      "page_limit": 100,
+      "request_fingerprint": "77bf5460efb00a279e784c620d8d183ab796eb5d70063b6a1f1924e7671c6999",
+      "response_hash": "1951d9b153e85a96bc47e57c1b3159f97c1d082be6e49dab3b95941cb3998693",
+      "provider_rows": 100,
+      "total_count": 148,
+      "source_observed_at": "2026-09-06T23:58:59.067086+00:00",
+      "governed_rows": 27,
+      "excluded_rows_expected": 73,
+      "existing_canonical_mappings": 0,
+      "source_status_distribution": {"Not started": 27},
+      "checkpoint_precondition": null,
+      "in_current_horizon": false,
+      "ingestion_receipt_precondition": false
+    }
+  ],
+  "direct_reconciliation_writes": {
+    "fixture_discovery_ingestion_debts_insert": 2,
+    "update": 0,
+    "delete": 0
+  },
+  "automatic_scheduler_expected_effects": {
+    "governed_row_chunk_limit": 20,
+    "retained_page_provider_refetches": 0,
+    "minimum_debt_chunks": 4,
+    "fixture_discovery_ingestion_row_outcomes_insert": 200,
+    "fixture_discovery_page_ingestions_insert": 2,
+    "fixture_discovery_ingestion_debts_update": 4,
+    "fixture_discovery_checkpoints_insert": 1,
+    "fixture_discovery_checkpoints_update": 1,
+    "canonical_fixture_insert_expected": 50,
+    "canonical_result_insert_expected": 23,
+    "delete": 0,
+    "ambiguity_policy": "Any identity conflict becomes an immutable UNRESOLVED row outcome; the page still reaches terminal state."
+  },
+  "execution_preconditions": [
+    "The deployed code SHA equals the separately authorized M13.54 commit.",
+    "Migration 0023 is installed with valid checksum authority.",
+    "Each cache fingerprint, response hash, pagination value, observed_at and row count matches this manifest.",
+    "Neither exact page has a current-registry ingestion receipt or debt row.",
+    "The checkpoint preconditions match exactly; divergence stops execution.",
+    "No provider request is made to seed or consume these retained pages."
+  ],
+  "idempotency": "Repeating the seed plan after two debt inserts produces zero writes."
+}

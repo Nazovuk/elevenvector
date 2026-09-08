@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from urllib.parse import urlsplit
@@ -15,10 +15,11 @@ from psycopg.types.json import Jsonb
 
 from .acquisition import AcquisitionService, QuotaPolicy, QuotaState, UrllibTransport
 from .adapters import HighlightlyAdapter
+from .discovery_pages import pending_debt_for_page
 from .features import PredictionStage
 from .operational_features import EvidenceBoundExceeded, operational_engine
 from .persistence import PostgresAcquisitionStore
-from .product_refresh import _refresh_fixture_horizon
+from .product_refresh import _refresh_fixture_horizon, ingest_next_discovery_debt
 from .registry import (
     CalibrationBundle,
     CompatibilityError,
@@ -38,9 +39,9 @@ from .scheduler_budget import (
     start_budget,
 )
 from .shadow import ProspectiveValidity, StageSchedulePolicy, validate_prospective_prediction
-from .universe_population import build_fixture_population_plan
+from .universe_population import build_fixture_population_plan, current_registry_version
 
-POLICY_VERSION = "football-scheduler-v1.1.0"
+POLICY_VERSION = "football-scheduler-v1.2.0"
 B3_HASH = "6a30f3881b638257b79874dfbca6b575fce87ae4cde7d43d93250b36bf4abf10"
 DISCOVERY_CALLS = 2
 LIFECYCLE_CALLS = 2
@@ -111,9 +112,44 @@ def discover(connection, environment, now, transport, *, far=False):
         connection, as_of=now, used_today=usage(connection, now), catalogue_units=0
     )
     today = now.astimezone(ZoneInfo("Europe/London")).date()
-    work = discovery_work(population.serializable()["work"], today, far=far)
+    planned = population.serializable()["work"]
+    work = discovery_work(planned, today, far=far)
     if not work:
         return {"pages": 0, "units": 0, "state": "FRESH"}
+    registry_version = current_registry_version(connection)
+    ordered = sorted(planned, key=lambda row: (row["date"], row["next_offset"]))
+    if far:
+        candidates = [
+            row for row in ordered if row["reason"] == "DATE_MISSING_FROM_CANONICAL_HORIZON"
+        ] or ordered
+    else:
+        candidates = [row for row in ordered if row["date"] <= str(today + timedelta(days=1))]
+        candidates = candidates or ordered
+    selected = next(
+        (
+            row
+            for row in candidates
+            if not pending_debt_for_page(
+                connection,
+                date.fromisoformat(str(row["date"])),
+                int(row["next_offset"]),
+                registry_version,
+            )
+        ),
+        None,
+    )
+    if selected is None:
+        selected = work[0]
+        day = date.fromisoformat(str(selected["date"]))
+        offset = int(selected["next_offset"])
+        return {
+            "pages": 0,
+            "units": 0,
+            "state": "DEBT_PENDING",
+            "date": str(day),
+            "offset": offset,
+        }
+    work = [selected]
     # Only the selected page is planned. Never preflight the entire 8-day ceiling.
     work = [{**work[0], "requests_max": 1}]
     units = usage(connection, now)
@@ -348,7 +384,9 @@ def run_football_scheduler(
     start_budget(connection, deadline)
     ready = connection.execute(
         "SELECT to_regclass('football_scheduler_runs') IS NOT NULL "
-        "AND to_regclass('football_materialization_attempts') IS NOT NULL LIMIT 1"
+        "AND to_regclass('football_materialization_attempts') IS NOT NULL "
+        "AND to_regclass('fixture_discovery_ingestion_debts') IS NOT NULL "
+        "AND to_regclass('fixture_discovery_ingestion_row_outcomes') IS NOT NULL LIMIT 1"
     ).fetchone()[0]
     if not ready:
         return {"state": "BLOCKED_SCHEMA_NOT_INSTALLED", "provider_calls": 0}
@@ -368,7 +406,8 @@ def run_football_scheduler(
         deadline - 5,
     )
     detail = {"provider_calls": network.calls, "phases": {}, "monetary_cost_gbp": "0.00"}
-    phases = ["near", "features", "lifecycle", "far"]
+    all_phases = ["debt", "near", "features", "lifecycle", "far"]
+    phases = list(all_phases)
     state = "PARTIAL"
     try:
         previous = connection.execute(
@@ -386,55 +425,96 @@ def run_football_scheduler(
                 not isinstance(queue, list)
                 or not queue
                 or len(set(queue)) != len(queue)
-                or any(p not in phases for p in queue)
+                or any(p not in all_phases for p in queue)
             ):
                 raise ValueError("INVALID_SCHEDULER_CONTINUATION")
             phases = queue
             detail["resumed_from"] = previous[1]
         elif previous and previous[0] in ("near", "features"):
             # Retain the original legacy-failure fairness policy, including E's Run 1.
-            phases = ["lifecycle", "features", "near", "far"]
+            phases = ["debt", "lifecycle", "features", "near", "far"]
+        deferred: list[str] = []
+        debt_remaining = False
+        useful_progress = False
         while phases:
-            phase = phases[0]
+            phase = phases.pop(0)
             connection.football_budget["phase"] = phase
             # Save intent before work so process interruption cannot restart the cycle.
-            detail["continuation"] = {"phases": list(phases)}
+            detail["continuation"] = {"phases": deferred + [phase] + list(phases)}
             connection.execute(
                 "UPDATE football_scheduler_runs SET phase=%s,detail=%s WHERE id=%s",
                 (phase, Jsonb(detail), run_id),
             )
-            preflight(connection, PHASE_ESTIMATES[phase])
-            if phase == "features":
-                connection.football_next_fixture = None
-                result = materialize(connection, datetime.now(UTC), commit, deadline)
-            elif network.stopped:
-                break
-            elif phase == "lifecycle":
-                result = refresh_results(
-                    connection,
-                    environment,
-                    as_of=datetime.now(UTC),
-                    max_requests=LIFECYCLE_CALLS,
-                    transport=network,
-                )
-            else:
-                result = discover(
-                    connection, environment, datetime.now(UTC), network, far=phase == "far"
-                )
+            try:
+                preflight(connection, PHASE_ESTIMATES[phase])
+                if phase == "debt":
+                    result = ingest_next_discovery_debt(connection)
+                elif phase == "features":
+                    connection.football_next_fixture = None
+                    result = materialize(connection, datetime.now(UTC), commit, deadline)
+                elif network.stopped:
+                    deferred.append(phase)
+                    detail.setdefault("deferred", {})[phase] = "PROVIDER_STOP"
+                    continue
+                elif phase == "lifecycle":
+                    result = refresh_results(
+                        connection,
+                        environment,
+                        as_of=datetime.now(UTC),
+                        max_requests=LIFECYCLE_CALLS,
+                        transport=network,
+                    )
+                else:
+                    result = discover(
+                        connection, environment, datetime.now(UTC), network, far=phase == "far"
+                    )
+            except SchedulerYield:
+                deferred.append(phase)
+                detail.setdefault("deferred", {})[phase] = "APPLICATION_BUDGET_CONTINUATION"
+                continue
             detail["phases"][phase] = result
+            if phase == "features":
+                useful_progress = useful_progress or bool(result)
+            elif isinstance(result, dict):
+                useful_progress = useful_progress or bool(
+                    result.get("rows_processed")
+                    or result.get("debt_registered")
+                    or result.get("state") == "PAGE_TERMINAL"
+                    or result.get("new_results")
+                    or result.get("canonical_results")
+                    or result.get("status_updates")
+                    or result.get("fixtures")
+                    or result.get("pages")
+                    or result.get("stale_lookups")
+                )
             if phase == "features" and connection.football_next_fixture:
                 detail["continuation"]["feature_next"] = connection.football_next_fixture
-                raise SchedulerYield("APPLICATION_BUDGET_CONTINUATION")
-            phases = phases[1:]
-            detail["continuation"] = {"phases": list(phases)} if phases else None
+                deferred.append("features")
+            if phase == "debt" and result.get("remaining_pages", 0):
+                deferred.append("debt")
+                debt_remaining = True
+            deferred = list(dict.fromkeys(deferred))
+            detail["continuation"] = (
+                {"phases": deferred + list(phases)} if deferred or phases else None
+            )
             connection.execute(
                 "UPDATE football_scheduler_runs SET detail=%s WHERE id=%s", (Jsonb(detail), run_id)
             )
+        # A retained backlog is serviced first on every cycle, while the other
+        # queues retain one bounded opportunity per cycle.
+        phases = list(all_phases) if debt_remaining else deferred
+        detail["continuation"] = {"phases": phases} if phases else None
         blocked = any(
             isinstance(v, dict) and str(v.get("status", "")).startswith("BLOCKED")
             for v in detail["phases"].values()
         )
         state = "COMPLETE" if not phases and not network.stopped and not blocked else "PARTIAL"
+        if state == "PARTIAL":
+            detail["result"] = (
+                "PARTIAL_FORWARD_PROGRESS" if useful_progress else "PARTIAL_BUDGET_DEFERRED"
+            )
+        elif not useful_progress:
+            detail["result"] = "NO_WORK"
     except SchedulerYield:
         detail["result"] = (
             "PARTIAL_FORWARD_PROGRESS" if detail["phases"] else "PARTIAL_BUDGET_DEFERRED"
