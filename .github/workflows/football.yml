@@ -28,14 +28,34 @@ jobs:
           export FOOTBALL_SOURCE=manual
           if [ "$TRIGGER" = schedule ]; then export FOOTBALL_SOURCE=github-schedule; fi
           python3 - <<'PY'
-          import json, os, urllib.request
+          import json, os, urllib.error, urllib.request
+          safe_fields = (
+              'state', 'error_type', 'error_code', 'run_id', 'application_bytes'
+          )
+          def sanitized_error(status, body):
+              try:
+                  value = json.loads(body)
+              except (json.JSONDecodeError, UnicodeDecodeError):
+                  value = {}
+              if not isinstance(value, dict):
+                  value = {}
+              receipt = {'http_status': status}
+              receipt.update({key: value.get(key) for key in safe_fields})
+              calls = value.get('provider_calls')
+              receipt['provider_call_count'] = len(calls) if isinstance(calls, list) else None
+              return receipt
           request = urllib.request.Request(
               'https://elevenvector.vercel.app/api/cron/football',
               headers={'Authorization': 'Bearer '+os.environ['CRON_SECRET'],
                        'X-Football-Trigger': os.environ['FOOTBALL_SOURCE'],
                        'X-Football-Run-Id': os.environ['RUN_ID']})
-          with urllib.request.urlopen(request, timeout=55) as response:
-              result = json.load(response)
+          try:
+              with urllib.request.urlopen(request, timeout=55) as response:
+                  result = json.load(response)
+          except urllib.error.HTTPError as error:
+              body = error.read(65536)
+              print(json.dumps(sanitized_error(error.code, body), sort_keys=True))
+              raise SystemExit(1)
           print(json.dumps(result, sort_keys=True))
           if result['state'] not in ('COMPLETE','PARTIAL','SKIPPED_RUN_IN_PROGRESS'):
               raise SystemExit(1)

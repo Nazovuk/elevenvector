@@ -55,6 +55,8 @@ from .db_safety import DatabaseEnvironment, require_safe_migration
 from .decision import assess_baq
 from .discovery_pages import (
     DISCOVERY_DEBT_ATOMIC_RUNTIME_SECONDS,
+    ORPHANED_RETAINED_PAYLOAD,
+    RetainedDiscoveryEvidenceMissing,
     load_debt_chunk,
     next_pending_debt,
     record_page_ingestion,
@@ -1125,10 +1127,11 @@ def _checkpoint_fixture_page(
     refresh_after: datetime | None,
     fingerprint: str | None,
     registry_version: str | None = None,
+    evidence_response_hash: str | None = None,
 ) -> None:
     registry_version = registry_version or current_registry_version(connection)
-    response_hash = None
-    if fingerprint:
+    response_hash = evidence_response_hash
+    if fingerprint and response_hash is None:
         row = connection.execute(
             "SELECT response_hash FROM provider_response_cache WHERE request_fingerprint=%s",
             (fingerprint,),
@@ -1195,7 +1198,38 @@ def ingest_next_discovery_debt(
         raise RuntimeError("discovery registry bound exceeded")
     # The retained payload is immutable. Read and bound it before deciding whether
     # enough scheduler time remains to open the canonical write transaction.
-    chunk = load_debt_chunk(connection, debt)
+    try:
+        chunk = load_debt_chunk(connection, debt)
+    except RetainedDiscoveryEvidenceMissing:
+        changed = connection.execute(
+            """UPDATE fixture_discovery_ingestion_debts SET
+                 state=%s,quarantine_reason='EXACT_RESPONSE_VERSION_MISSING',
+                 quarantined_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP
+               WHERE request_fingerprint=%s AND response_hash=%s AND registry_version=%s
+                 AND state='PENDING' RETURNING 1""",
+            (
+                ORPHANED_RETAINED_PAYLOAD,
+                debt.fingerprint,
+                debt.response_hash,
+                debt.registry_version,
+            ),
+        ).fetchone()
+        if changed is None:
+            raise RuntimeError("discovery debt state changed during quarantine")
+        remaining = connection.execute(
+            "SELECT count(*) FROM fixture_discovery_ingestion_debts WHERE state='PENDING' LIMIT 1"
+        ).fetchone()[0]
+        return {
+            "state": ORPHANED_RETAINED_PAYLOAD,
+            "reason": "EXACT_RESPONSE_VERSION_MISSING",
+            "date": str(debt.query_date),
+            "offset": debt.page_offset,
+            "rows_processed": 0,
+            "next_row_index": debt.next_row_index,
+            "provider_rows": debt.provider_rows,
+            "remaining_pages": int(remaining),
+            "provider_calls": 0,
+        }
     history = HistoricalIngestionService(connection)
     counts = Counter()
     items: list[dict[str, object]] = []
@@ -1332,6 +1366,7 @@ def ingest_next_discovery_debt(
                 refresh_after=refresh_after,
                 fingerprint=debt.fingerprint,
                 registry_version=debt.registry_version,
+                evidence_response_hash=debt.response_hash,
             )
     remaining = connection.execute(
         """SELECT count(*) FROM fixture_discovery_ingestion_debts

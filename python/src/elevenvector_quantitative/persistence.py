@@ -11,7 +11,13 @@ from uuid import UUID
 import psycopg
 from psycopg.rows import dict_row
 
-from .acquisition import AcquisitionStatus, CacheEntry, ProviderRequestRecord, UsageRecord
+from .acquisition import (
+    AcquisitionStatus,
+    CacheEntry,
+    ProviderRequestRecord,
+    UsageRecord,
+    response_hash,
+)
 from .identity import IdentityResolutionState, ProviderEntityType
 
 
@@ -90,6 +96,9 @@ def _provider_request_state(status: str) -> str:
     return "FAILED"
 
 
+CACHE_RETENTION_POLICY_VERSION = "provider-cache-retention-v1.0.0"
+
+
 class PostgresAcquisitionStore:
     """Focused durable M2 cache/request/usage store for an existing connection.
 
@@ -128,8 +137,73 @@ class PostgresAcquisitionStore:
             retention_state=row["retention_state"],
         )
 
+    def get_cache_version(self, fingerprint: str, digest: str) -> CacheEntry | None:
+        """Return one immutable response version; exact lookup never falls back to latest."""
+        with self.connection.cursor(row_factory=dict_row) as cursor:
+            cursor.execute(
+                "SELECT request_fingerprint,provider,operation,payload,response_hash,observed_at,"
+                "provider_updated_at,expires_at,status,schema_version,fingerprint_version,"
+                "retention_state FROM provider_response_versions "
+                "WHERE request_fingerprint=%s AND response_hash=%s LIMIT 1",
+                (fingerprint, digest),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            return None
+        return CacheEntry(
+            fingerprint=row["request_fingerprint"],
+            provider=row["provider"],
+            operation=row["operation"],
+            payload=row["payload"],
+            response_hash=row["response_hash"],
+            observed_at=row["observed_at"],
+            provider_updated_at=row["provider_updated_at"],
+            expires_at=row["expires_at"],
+            status=AcquisitionStatus(row["status"]),
+            schema_version=row["schema_version"],
+            fingerprint_version=row["fingerprint_version"],
+            retention_state=row["retention_state"],
+        )
+
     def put_cache(self, entry: CacheEntry) -> None:
+        if response_hash(entry.payload) != entry.response_hash:
+            raise ValueError("provider response hash mismatch")
         with self.connection.cursor() as cursor:
+            cursor.execute(
+                """
+                INSERT INTO provider_response_versions (
+                    request_fingerprint,response_hash,provider,operation,payload,observed_at,
+                    provider_updated_at,expires_at,status,schema_version,fingerprint_version,
+                    retention_state
+                ) VALUES (%s,%s,%s,%s,%s::jsonb,%s,%s,%s,%s,%s,%s,%s)
+                ON CONFLICT (request_fingerprint,response_hash) DO NOTHING
+                RETURNING 1
+                """,
+                (
+                    entry.fingerprint,
+                    entry.response_hash,
+                    entry.provider,
+                    entry.operation,
+                    json.dumps(entry.payload, sort_keys=True),
+                    entry.observed_at,
+                    entry.provider_updated_at,
+                    entry.expires_at,
+                    entry.status.value,
+                    entry.schema_version,
+                    entry.fingerprint_version,
+                    entry.retention_state,
+                ),
+            )
+            inserted = cursor.fetchone() is not None
+            exact = cursor.execute(
+                "SELECT payload,provider,operation FROM provider_response_versions "
+                "WHERE request_fingerprint=%s AND response_hash=%s LIMIT 1",
+                (entry.fingerprint, entry.response_hash),
+            ).fetchone()
+            if exact != (entry.payload, entry.provider, entry.operation):
+                raise ValueError("immutable provider response version conflict")
+            if not inserted:
+                return
             cursor.execute(
                 """
                 INSERT INTO provider_response_cache (
@@ -142,6 +216,8 @@ class PostgresAcquisitionStore:
                     expires_at = EXCLUDED.expires_at, status = EXCLUDED.status,
                     schema_version = EXCLUDED.schema_version, fingerprint_version = EXCLUDED.fingerprint_version,
                     retention_state = EXCLUDED.retention_state, updated_at = CURRENT_TIMESTAMP
+                WHERE (EXCLUDED.observed_at,EXCLUDED.response_hash) >
+                      (provider_response_cache.observed_at,provider_response_cache.response_hash)
                 """,
                 (
                     entry.fingerprint,

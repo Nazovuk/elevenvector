@@ -97,6 +97,7 @@ def test_migrations_created_m1_tables(connection: DatabaseConnection) -> None:
         "fixtures",
         "provider_entity_mappings",
         "provider_requests",
+        "provider_response_versions",
         "usage_ledger",
         "players",
         "provider_player_mappings",

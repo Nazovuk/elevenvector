@@ -20,6 +20,11 @@ from .acquisition import (
 DISCOVERY_DEBT_CHUNK_GOVERNED_ROWS = 3
 DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS = 12
 DISCOVERY_DEBT_ATOMIC_RUNTIME_SECONDS = 10
+ORPHANED_RETAINED_PAYLOAD = "ORPHANED_RETAINED_PAYLOAD"
+
+
+class RetainedDiscoveryEvidenceMissing(RuntimeError):
+    """An exact governed response version is absent; latest evidence is never substituted."""
 
 
 @dataclass(frozen=True)
@@ -55,12 +60,12 @@ def retained_uningested_page(
     """Replay an owned, uncommitted page even after acquisition TTL; never refetch it."""
     fingerprint = discovery_page_fingerprint(day, offset)
     row = connection.execute(
-        """SELECT c.payload,c.response_hash,c.observed_at FROM provider_response_cache c
+        """SELECT c.payload,c.response_hash,c.observed_at FROM provider_response_versions c
            WHERE c.request_fingerprint=%s AND c.status IN ('SUCCESS_DATA','SUCCESS_EMPTY')
              AND NOT EXISTS (SELECT 1 FROM fixture_discovery_page_ingestions i
                  WHERE i.request_fingerprint=c.request_fingerprint
                    AND i.response_hash=c.response_hash AND i.registry_version=%s)
-           LIMIT 1""",
+           ORDER BY c.observed_at DESC,c.response_hash DESC LIMIT 1""",
         (fingerprint, registry_version),
     ).fetchone()
     if row is None:
@@ -164,6 +169,13 @@ def next_pending_debt(
 def load_debt_chunk(
     connection: psycopg.Connection[Any], debt: DiscoveryIngestionDebt
 ) -> list[dict[str, Any]]:
+    exact = connection.execute(
+        "SELECT 1 FROM provider_response_versions "
+        "WHERE request_fingerprint=%s AND response_hash=%s LIMIT 1",
+        (debt.fingerprint, debt.response_hash),
+    ).fetchone()
+    if exact is None:
+        raise RetainedDiscoveryEvidenceMissing(ORPHANED_RETAINED_PAYLOAD)
     rows = connection.execute(
         """WITH page_rows AS (
              SELECT element.value,element.ordinality,
@@ -174,7 +186,7 @@ def load_debt_chunk(
                          AND registry.product_enabled AND registry.fixture_discovery_enabled
                          AND registry.registry_status='ACTIVE'
                     ) THEN 1 ELSE 0 END) OVER (ORDER BY element.ordinality) AS governed_seen
-               FROM provider_response_cache cache
+               FROM provider_response_versions cache
                CROSS JOIN LATERAL jsonb_array_elements(cache.payload->'data')
                     WITH ORDINALITY AS element(value,ordinality)
               WHERE cache.request_fingerprint=%s AND cache.response_hash=%s

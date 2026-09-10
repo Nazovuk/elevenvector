@@ -13,9 +13,11 @@ import psycopg
 import pytest
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
+from psycopg.types.json import Jsonb
 
 from elevenvector_quantitative import discovery_pages as debt_pages
 from elevenvector_quantitative import football_scheduler as scheduler
+from elevenvector_quantitative import orphan_debt_repair
 from elevenvector_quantitative import product_refresh as refresh_module
 from elevenvector_quantitative.acquisition import (
     AcquisitionResult,
@@ -44,6 +46,77 @@ from elevenvector_quantitative.scheduler_budget import (
 from elevenvector_quantitative.universe_population import current_registry_version
 
 pytestmark = pytest.mark.database
+
+
+def test_m1359_migration_preserves_legacy_cache_row_and_rolls_back_cleanly():
+    url = os.environ.get("ELEVENVECTOR_DATABASE_URL")
+    if not url:
+        pytest.skip("disposable PostgreSQL required")
+    options = conninfo_to_dict(url)
+    assert options.get("host") in ("localhost", "127.0.0.1")
+    name = "m1359_legacy_" + uuid4().hex
+    root = Path(__file__).resolve().parents[2]
+    migration = root / "db/migrations/0024_m13_59_immutable_provider_response_versions.sql"
+    with psycopg.connect(url, autocommit=True) as admin:
+        admin.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        target = make_conninfo(url, dbname=name)
+        try:
+            with psycopg.connect(target, autocommit=True) as connection:
+                for path in sorted((root / "db/migrations").glob("*.sql")):
+                    if path.name == migration.name:
+                        break
+                    connection.execute(path.read_text())
+                payload = {"data": [{"id": "legacy"}], "pagination": {"totalCount": 1}}
+                digest = response_hash(payload)
+                connection.execute(
+                    """INSERT INTO provider_response_cache
+                       (request_fingerprint,provider,operation,payload,response_hash,observed_at,
+                        expires_at,status,schema_version,fingerprint_version,retention_state)
+                       VALUES ('legacy-fingerprint','highlightly','matches',%s,%s,
+                         '2026-09-06T12:00:00Z','2026-09-06T13:00:00Z','SUCCESS_DATA',
+                         'acquisition-envelope-v1.0.0','request-fingerprint-v1.0.0','PERMITTED')""",
+                    (Jsonb(payload), digest),
+                )
+                legacy = connection.execute(
+                    "SELECT payload,response_hash,observed_at,created_at,updated_at "
+                    "FROM provider_response_cache WHERE request_fingerprint='legacy-fingerprint'"
+                ).fetchone()
+
+                with connection.transaction(force_rollback=True):
+                    connection.execute(migration.read_text())
+                    assert connection.execute(
+                        "SELECT count(*) FROM provider_response_versions"
+                    ).fetchone() == (1,)
+                assert connection.execute(
+                    "SELECT to_regclass('provider_response_versions')"
+                ).fetchone() == (None,)
+                assert (
+                    connection.execute(
+                        "SELECT payload,response_hash,observed_at,created_at,updated_at "
+                        "FROM provider_response_cache "
+                        "WHERE request_fingerprint='legacy-fingerprint'"
+                    ).fetchone()
+                    == legacy
+                )
+
+                connection.execute(migration.read_text())
+                version = connection.execute(
+                    "SELECT payload,response_hash,observed_at,created_at "
+                    "FROM provider_response_versions "
+                    "WHERE request_fingerprint='legacy-fingerprint' AND response_hash=%s",
+                    (digest,),
+                ).fetchone()
+                assert version == legacy[:4]
+                assert (
+                    connection.execute(
+                        "SELECT payload,response_hash,observed_at,created_at,updated_at "
+                        "FROM provider_response_cache "
+                        "WHERE request_fingerprint='legacy-fingerprint'"
+                    ).fetchone()
+                    == legacy
+                )
+        finally:
+            admin.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
 
 
 @pytest.fixture()
@@ -147,6 +220,295 @@ def retain_empty_page(connection, day, observed_at):
             AcquisitionStatus.SUCCESS_EMPTY,
         )
     )
+
+
+def test_versioned_cache_preserves_exact_debt_response_and_latest_pointer(database):
+    day = datetime.now(UTC).date() + timedelta(days=1)
+    first_observed = datetime.now(UTC) - timedelta(hours=2)
+    second_observed = first_observed + timedelta(hours=1)
+    rows_a = [match("version-a", day, 1), {"id": "excluded-a", "league": {"id": "x"}}]
+    rows_b = [match("version-b", day, 1), {"id": "excluded-b", "league": {"id": "x"}}]
+    with psycopg.connect(database, autocommit=True) as connection:
+        seed_registry(connection, "version-seed", day)
+        fingerprint, hash_a = register_owned_page(connection, day, 0, rows_a, first_observed)
+        payload_b = {
+            "data": rows_b,
+            "pagination": {"limit": 100, "offset": 0, "totalCount": len(rows_b)},
+        }
+        hash_b = response_hash(payload_b)
+        store = PostgresAcquisitionStore(connection)
+        store.put_cache(
+            CacheEntry(
+                fingerprint,
+                "highlightly",
+                "matches",
+                payload_b,
+                hash_b,
+                second_observed,
+                None,
+                second_observed + timedelta(minutes=30),
+                AcquisitionStatus.SUCCESS_DATA,
+            )
+        )
+
+        assert store.get_cache(fingerprint).response_hash == hash_b
+        exact_a = store.get_cache_version(fingerprint, hash_a)
+        exact_b = store.get_cache_version(fingerprint, hash_b)
+        assert exact_a.payload == {
+            "data": rows_a,
+            "pagination": {"limit": 100, "offset": 0, "totalCount": len(rows_a)},
+        }
+        assert exact_a.observed_at == first_observed
+        assert exact_b.payload == payload_b
+        assert connection.execute(
+            "SELECT count(*) FROM provider_response_versions WHERE request_fingerprint=%s",
+            (fingerprint,),
+        ).fetchone() == (2,)
+
+        # Reacquiring identical content is idempotent and cannot move latest backwards.
+        store.put_cache(exact_a)
+        assert store.get_cache(fingerprint).response_hash == hash_b
+        repeated_b = CacheEntry(
+            fingerprint,
+            "highlightly",
+            "matches",
+            payload_b,
+            hash_b,
+            second_observed + timedelta(hours=1),
+            None,
+            second_observed + timedelta(hours=2),
+            AcquisitionStatus.SUCCESS_DATA,
+        )
+        store.put_cache(repeated_b)
+        assert store.get_cache(fingerprint).observed_at == second_observed
+        assert store.get_cache_version(fingerprint, hash_b).observed_at == second_observed
+        assert connection.execute(
+            "SELECT count(*) FROM provider_response_versions WHERE request_fingerprint=%s",
+            (fingerprint,),
+        ).fetchone() == (2,)
+
+        result = ingest_next_discovery_debt(connection)
+        assert result["state"] == "PAGE_TERMINAL"
+        assert result["next_row_index"] == 2
+        assert result["items"][0]["provider_fixture_id"] == "version-a-1"
+        assert connection.execute(
+            "SELECT response_hash FROM fixture_discovery_page_ingestions "
+            "WHERE request_fingerprint=%s LIMIT 1",
+            (fingerprint,),
+        ).fetchone() == (hash_a,)
+
+        with pytest.raises(psycopg.Error, match="provider response versions are immutable"):
+            connection.execute(
+                "UPDATE provider_response_versions SET observed_at=observed_at "
+                "WHERE request_fingerprint=%s AND response_hash=%s",
+                (fingerprint, hash_a),
+            )
+        with pytest.raises(psycopg.Error, match="provider response versions are immutable"):
+            connection.execute(
+                "DELETE FROM provider_response_versions "
+                "WHERE request_fingerprint=%s AND response_hash=%s",
+                (fingerprint, hash_a),
+            )
+
+
+def test_orphaned_debt_is_quarantined_and_other_scheduler_queues_continue(database, monkeypatch):
+    day = datetime.now(UTC).date() - timedelta(days=3)
+    observed = datetime.now(UTC) - timedelta(days=3)
+    fingerprint = discovery_page_fingerprint(day, 0)
+    current_payload = {
+        "data": [match("newer", day, 1)],
+        "pagination": {"limit": 100, "offset": 0, "totalCount": 1},
+    }
+    current_hash = response_hash(current_payload)
+    missing_hash = "a" * 64
+    phases = []
+    monkeypatch.setattr(
+        scheduler,
+        "discover",
+        lambda *a, **kw: (
+            phases.append("far" if kw.get("far") else "near") or {"state": "NO_WORK", "pages": 0}
+        ),
+    )
+    monkeypatch.setattr(scheduler, "materialize", lambda *a: phases.append("features") or [])
+    monkeypatch.setattr(
+        scheduler,
+        "refresh_results",
+        lambda *a, **kw: (
+            phases.append("lifecycle") or {"status": "BOUNDED_RUN_COMPLETE", "provider_units": 0}
+        ),
+    )
+    with psycopg.connect(database, autocommit=True) as connection:
+        PostgresAcquisitionStore(connection).put_cache(
+            CacheEntry(
+                fingerprint,
+                "highlightly",
+                "matches",
+                current_payload,
+                current_hash,
+                observed + timedelta(hours=1),
+                None,
+                observed + timedelta(hours=2),
+                AcquisitionStatus.SUCCESS_DATA,
+            )
+        )
+        registry = current_registry_version(connection)
+        connection.execute(
+            """INSERT INTO fixture_discovery_ingestion_debts
+               (request_fingerprint,response_hash,registry_version,query_date,page_offset,
+                page_limit,provider_rows,total_count,source_observed_at,next_row_index,
+                canonicalized_rows,excluded_rows,unresolved_rows)
+               VALUES (%s,%s,%s,%s,0,100,100,148,%s,12,2,10,0)""",
+            (fingerprint, missing_hash, registry, day, observed),
+        )
+
+        first = scheduler.run_football_scheduler(connection, {"ELEVENVECTOR_CODE_COMMIT": "a" * 40})
+        assert first["state"] == "COMPLETE"
+        assert first["phases"]["debt"] == {
+            "state": "ORPHANED_RETAINED_PAYLOAD",
+            "reason": "EXACT_RESPONSE_VERSION_MISSING",
+            "date": str(day),
+            "offset": 0,
+            "rows_processed": 0,
+            "next_row_index": 12,
+            "provider_rows": 100,
+            "remaining_pages": 0,
+            "provider_calls": 0,
+        }
+        assert phases == ["near", "features", "lifecycle", "far"]
+        row = connection.execute(
+            "SELECT state,next_row_index,canonicalized_rows,excluded_rows,unresolved_rows,"
+            "quarantine_reason,quarantined_at,updated_at "
+            "FROM fixture_discovery_ingestion_debts WHERE request_fingerprint=%s "
+            "AND response_hash=%s LIMIT 1",
+            (fingerprint, missing_hash),
+        ).fetchone()
+        assert row[:6] == (
+            "ORPHANED_RETAINED_PAYLOAD",
+            12,
+            2,
+            10,
+            0,
+            "EXACT_RESPONSE_VERSION_MISSING",
+        )
+        assert row[6] is not None
+        unchanged_at = row[7]
+        assert connection.execute(
+            "SELECT count(*) FROM fixture_discovery_ingestion_row_outcomes "
+            "WHERE request_fingerprint=%s AND response_hash=%s",
+            (fingerprint, missing_hash),
+        ).fetchone() == (0,)
+
+        phases.clear()
+        second = scheduler.run_football_scheduler(
+            connection, {"ELEVENVECTOR_CODE_COMMIT": "a" * 40}
+        )
+        assert second["state"] == "COMPLETE"
+        assert second["phases"]["debt"]["state"] == "NO_WORK"
+        assert phases == ["near", "features", "lifecycle", "far"]
+        assert connection.execute(
+            "SELECT updated_at FROM fixture_discovery_ingestion_debts "
+            "WHERE request_fingerprint=%s AND response_hash=%s",
+            (fingerprint, missing_hash),
+        ).fetchone() == (unchanged_at,)
+
+
+def test_exact_sep7_manifest_quarantine_rolls_back_and_is_idempotent(database):
+    root = Path(__file__).resolve().parents[2]
+    manifest_path = root / "docs/qualification/m13_59/production-repair-manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest_digest = orphan_debt_repair.digest(manifest)
+    assert (
+        root.joinpath("docs/qualification/m13_59/production-repair-manifest.sha256")
+        .read_text()
+        .strip()
+        == manifest_digest
+    )
+    entry = manifest["entries"][0]
+    observed = datetime.fromisoformat(entry["source_observed_at"])
+    expires = observed + timedelta(hours=1)
+    with psycopg.connect(database, autocommit=True) as connection:
+        cache_values = (
+            entry["request_fingerprint"],
+            entry["expected_latest_response_hash"],
+            observed,
+            expires,
+        )
+        connection.execute(
+            "INSERT INTO provider_response_cache(request_fingerprint,provider,operation,payload,"
+            "response_hash,observed_at,expires_at,status,schema_version,fingerprint_version,"
+            "retention_state) VALUES (%s,'highlightly','matches','{}'::jsonb,%s,%s,%s,"
+            "'SUCCESS_DATA','acquisition-envelope-v1.0.0','request-fingerprint-v1.0.0',"
+            "'PERMITTED')",
+            cache_values,
+        )
+        connection.execute(
+            "INSERT INTO provider_response_versions(request_fingerprint,response_hash,provider,"
+            "operation,payload,observed_at,expires_at,status,schema_version,fingerprint_version,"
+            "retention_state) VALUES (%s,%s,'highlightly','matches','{}'::jsonb,%s,%s,"
+            "'SUCCESS_DATA','acquisition-envelope-v1.0.0','request-fingerprint-v1.0.0',"
+            "'PERMITTED')",
+            cache_values,
+        )
+        connection.execute(
+            "INSERT INTO fixture_discovery_ingestion_debts(request_fingerprint,response_hash,"
+            "registry_version,query_date,page_offset,page_limit,provider_rows,total_count,"
+            "source_observed_at,next_row_index,canonicalized_rows,excluded_rows,unresolved_rows) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (
+                entry["request_fingerprint"],
+                entry["response_hash"],
+                entry["registry_version"],
+                entry["query_date"],
+                entry["page_offset"],
+                entry["page_limit"],
+                entry["provider_rows"],
+                entry["total_count"],
+                entry["source_observed_at"],
+                entry["expected_cursor"],
+                entry["expected_canonicalized_rows"],
+                entry["expected_excluded_rows"],
+                entry["expected_unresolved_rows"],
+            ),
+        )
+        with connection.transaction(force_rollback=True):
+            assert orphan_debt_repair.apply(connection, manifest, manifest_digest) == {
+                "state": "APPLIED",
+                "writes": 1,
+            }
+            assert connection.execute(
+                "SELECT state FROM fixture_discovery_ingestion_debts "
+                "WHERE request_fingerprint=%s AND response_hash=%s",
+                (entry["request_fingerprint"], entry["response_hash"]),
+            ).fetchone() == ("ORPHANED_RETAINED_PAYLOAD",)
+        assert orphan_debt_repair.plan(connection, manifest, manifest_digest) == {
+            "state": "PENDING",
+            "writes": 1,
+        }
+        assert orphan_debt_repair.apply(connection, manifest, manifest_digest) == {
+            "state": "APPLIED",
+            "writes": 1,
+        }
+        assert orphan_debt_repair.plan(connection, manifest, manifest_digest) == {
+            "state": "ALREADY_APPLIED",
+            "writes": 0,
+        }
+        assert orphan_debt_repair.apply(connection, manifest, manifest_digest) == {
+            "state": "ALREADY_APPLIED",
+            "writes": 0,
+        }
+        assert connection.execute(
+            "SELECT state,next_row_index,canonicalized_rows,excluded_rows,unresolved_rows,"
+            "quarantine_reason FROM fixture_discovery_ingestion_debts "
+            "WHERE request_fingerprint=%s AND response_hash=%s",
+            (entry["request_fingerprint"], entry["response_hash"]),
+        ).fetchone() == (
+            "ORPHANED_RETAINED_PAYLOAD",
+            12,
+            2,
+            10,
+            0,
+            "EXACT_RESPONSE_VERSION_MISSING",
+        )
 
 
 class FakeClock:

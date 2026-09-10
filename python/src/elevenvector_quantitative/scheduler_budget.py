@@ -158,7 +158,7 @@ def category(query, phase):
             if phase == "authority"
             else "scheduler_checkpoint_accounting"
         )
-    if "provider_response_cache" in q:
+    if "provider_response_cache" in q or "provider_response_versions" in q:
         return "retained_response_reads" if not write else "retained_response_writes"
     if "model_artifacts" in q:
         return "artifact_registry_reads"

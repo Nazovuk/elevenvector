@@ -113,17 +113,17 @@ def plan(connection, manifest: dict, expected_digest: str) -> list[dict]:
         raise ValueError("REPAIR_RECEIPT_MISMATCH")
     size = _one(
         connection,
-        "SELECT octet_length(payload::text) AS bytes FROM provider_response_cache "
-        "WHERE request_fingerprint=%s LIMIT 1",
-        (source["request_fingerprint"],),
+        "SELECT octet_length(payload::text) AS bytes FROM provider_response_versions "
+        "WHERE request_fingerprint=%s AND response_hash=%s LIMIT 1",
+        (source["request_fingerprint"], source["response_hash"]),
     )
     if not 0 < size["bytes"] <= 100_000:
         raise ValueError("REPAIR_RETAINED_RESPONSE_BOUND")
     cache = _one(
         connection,
-        "SELECT payload,response_hash,observed_at FROM provider_response_cache "
-        "WHERE request_fingerprint=%s LIMIT 1",
-        (source["request_fingerprint"],),
+        "SELECT payload,response_hash,observed_at FROM provider_response_versions "
+        "WHERE request_fingerprint=%s AND response_hash=%s LIMIT 1",
+        (source["request_fingerprint"], source["response_hash"]),
     )
     if (
         cache["response_hash"] != source["response_hash"]

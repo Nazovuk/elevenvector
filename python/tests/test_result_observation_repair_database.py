@@ -130,23 +130,21 @@ def seed(c, *, exact=False):
             "result_state": "SUCCEEDED",
         },
     )
-    insert(
-        c,
-        "provider_response_cache",
-        {
-            "request_fingerprint": source["request_fingerprint"],
-            "provider": "highlightly",
-            "operation": "matches",
-            "payload": payload,
-            "response_hash": source["response_hash"],
-            "observed_at": source["observed_at"],
-            "expires_at": "2026-09-06 15:57:39.205143+00:00",
-            "status": "SUCCESS_DATA",
-            "schema_version": "acquisition-envelope-v1.0.0",
-            "fingerprint_version": "acquisition-fingerprint-v1.0.0",
-            "retention_state": "PERMITTED",
-        },
-    )
+    cache_row = {
+        "request_fingerprint": source["request_fingerprint"],
+        "provider": "highlightly",
+        "operation": "matches",
+        "payload": payload,
+        "response_hash": source["response_hash"],
+        "observed_at": source["observed_at"],
+        "expires_at": "2026-09-06 15:57:39.205143+00:00",
+        "status": "SUCCESS_DATA",
+        "schema_version": "acquisition-envelope-v1.0.0",
+        "fingerprint_version": "acquisition-fingerprint-v1.0.0",
+        "retention_state": "PERMITTED",
+    }
+    insert(c, "provider_response_cache", cache_row)
+    insert(c, "provider_response_versions", cache_row)
     return manifest
 
 

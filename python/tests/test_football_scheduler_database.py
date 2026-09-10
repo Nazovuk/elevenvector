@@ -311,7 +311,13 @@ def test_two_canonical_runs_progress_discovery_features_and_lifecycle(connection
     assert second["state"] == "PARTIAL", second
     assert second["phases"]["debt"]["rows_processed"] == DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS
     assert second["phases"]["debt"]["next_row_index"] == DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS
-    assert second["phases"]["near"]["date"] != str(today)
+    assert second["phases"]["near"] == {
+        "pages": 0,
+        "units": 0,
+        "state": "DEBT_PENDING",
+        "date": str(today),
+        "offset": 200,
+    }
     subsequent = [scheduler.run_football_scheduler(connection, env, transport=transport)]
     assert subsequent[0]["phases"]["debt"]["next_row_index"] == (
         2 * DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS

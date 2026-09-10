@@ -1,0 +1,41 @@
+{
+  "milestone": "M13.59",
+  "policy": "provider-cache-retention-v1.0.0",
+  "repair_mode": "QUARANTINE_ORPHANED_RETAINED_PAYLOAD",
+  "base_code_commit": "52a05e4b4d2455159456f28a4f0349d0088bc4c3",
+  "required_migration": "0024_m13_59_immutable_provider_response_versions.sql",
+  "entries": [
+    {
+      "request_fingerprint": "77bf5460efb00a279e784c620d8d183ab796eb5d70063b6a1f1924e7671c6999",
+      "response_hash": "1951d9b153e85a96bc47e57c1b3159f97c1d082be6e49dab3b95941cb3998693",
+      "registry_version": "canonical-football-universe-v1.2.0",
+      "query_date": "2026-09-07",
+      "page_offset": 0,
+      "page_limit": 100,
+      "provider_rows": 100,
+      "total_count": 148,
+      "source_observed_at": "2026-09-06T23:58:59.067086+00:00",
+      "expected_cursor": 12,
+      "expected_canonicalized_rows": 2,
+      "expected_excluded_rows": 10,
+      "expected_unresolved_rows": 0,
+      "expected_state": "PENDING",
+      "expected_exact_version_count_after_migration": 0,
+      "expected_latest_response_hash": "d3f417e4c863023279d8708c48a5c453bb6bb255f20a01ca986762b00b436356",
+      "target_state": "ORPHANED_RETAINED_PAYLOAD",
+      "quarantine_reason": "EXACT_RESPONSE_VERSION_MISSING"
+    }
+  ],
+  "expected_writes": {
+    "insert": 0,
+    "update": 1,
+    "delete": 0
+  },
+  "invariants": [
+    "The missing original payload is not reconstructed or substituted.",
+    "The original debt fingerprint, response hash, cursor and row outcomes remain unchanged.",
+    "The newer cache response remains the latest reusable response.",
+    "A repeat quarantine plan performs zero writes.",
+    "No provider request is made."
+  ]
+}

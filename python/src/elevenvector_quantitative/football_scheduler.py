@@ -480,6 +480,7 @@ def run_football_scheduler(
                     result.get("rows_processed")
                     or result.get("debt_registered")
                     or result.get("state") == "PAGE_TERMINAL"
+                    or result.get("state") == "ORPHANED_RETAINED_PAYLOAD"
                     or result.get("new_results")
                     or result.get("canonical_results")
                     or result.get("status_updates")
