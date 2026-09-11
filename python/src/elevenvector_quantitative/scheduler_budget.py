@@ -150,7 +150,11 @@ def record(connection, query, request_bytes, response_bytes, rows):
 def category(query, phase):
     q = query.lower()
     write = q.lstrip().startswith(("insert", "update", "delete"))
-    if "football_scheduler_runs" in q or "checkpoint" in q:
+    if (
+        "football_scheduler_runs" in q
+        or "football_scheduler_phase_service_debts" in q
+        or "checkpoint" in q
+    ):
         return "scheduler_checkpoint_accounting"
     if phase == "authority" or phase == "finalization":
         return (

@@ -35,6 +35,7 @@ from .scheduler_budget import (
     PHASE_ESTIMATES,
     SchedulerYield,
     preflight,
+    runtime_preflight,
     size,
     start_budget,
 )
@@ -49,6 +50,84 @@ FEATURE_LIMIT = 8
 GLOBAL_CALLS = 4
 RUN_SECONDS = 45
 LOCK = "elevenvector-football-scheduler"
+SCHEDULER_KEY = "football-production"
+FAIRNESS_DEFER_REASONS = frozenset(
+    {"APPLICATION_BUDGET_CONTINUATION", "RUNTIME_BUDGET_CONTINUATION"}
+)
+FAIRNESS_RUNTIME_RESERVE_SECONDS = 10
+MAX_ELIGIBLE_PHASE_WAIT_CYCLES = 5
+CANONICAL_PHASES = ("debt", "near", "features", "lifecycle", "far")
+
+
+def fairness_debts(connection):
+    rows = connection.execute(
+        """SELECT phase,defer_reason,originating_run_id,deferred_at,wait_cycles
+           FROM football_scheduler_phase_service_debts
+           WHERE scheduler_key=%s
+           ORDER BY deferred_at,
+             array_position(ARRAY['debt','near','features','lifecycle','far']::text[],phase)
+           LIMIT 6""",
+        (SCHEDULER_KEY,),
+    ).fetchall()
+    if len(rows) > len(CANONICAL_PHASES):
+        raise RuntimeError("SCHEDULER_FAIRNESS_STATE_BOUND_EXCEEDED")
+    return [
+        {
+            "phase": row[0],
+            "reason": row[1],
+            "originating_run_id": str(row[2]),
+            "deferred_at": row[3].isoformat(),
+            "wait_cycles": row[4],
+        }
+        for row in rows
+    ]
+
+
+def prioritize_owed_phases(phases, debts):
+    owed = [row["phase"] for row in debts]
+    return list(dict.fromkeys(owed + list(phases)))
+
+
+def record_service_debt(connection, phase, reason, run_id):
+    if reason not in FAIRNESS_DEFER_REASONS:
+        return
+    budget = getattr(connection, "football_budget", None)
+    audit = budget["audit"] if budget is not None else False
+    if budget is not None:
+        budget["audit"] = True
+    try:
+        connection.execute(
+            """INSERT INTO football_scheduler_phase_service_debts
+               (scheduler_key,phase,defer_reason,originating_run_id)
+               VALUES (%s,%s,%s,%s)
+               ON CONFLICT(scheduler_key,phase) DO UPDATE SET
+                 defer_reason=EXCLUDED.defer_reason,
+                 wait_cycles=football_scheduler_phase_service_debts.wait_cycles+1,
+                 updated_at=CURRENT_TIMESTAMP""",
+            (SCHEDULER_KEY, phase, reason, run_id),
+        )
+    finally:
+        if budget is not None:
+            budget["audit"] = audit
+
+
+def satisfy_service_debt(connection, phase):
+    budget = getattr(connection, "football_budget", None)
+    audit = budget["audit"] if budget is not None else False
+    if budget is not None:
+        budget["audit"] = True
+    try:
+        return (
+            connection.execute(
+                """DELETE FROM football_scheduler_phase_service_debts
+                   WHERE scheduler_key=%s AND phase=%s RETURNING 1""",
+                (SCHEDULER_KEY, phase),
+            ).fetchone()
+            is not None
+        )
+    finally:
+        if budget is not None:
+            budget["audit"] = audit
 
 
 def usage(connection, now):
@@ -386,7 +465,8 @@ def run_football_scheduler(
         "SELECT to_regclass('football_scheduler_runs') IS NOT NULL "
         "AND to_regclass('football_materialization_attempts') IS NOT NULL "
         "AND to_regclass('fixture_discovery_ingestion_debts') IS NOT NULL "
-        "AND to_regclass('fixture_discovery_ingestion_row_outcomes') IS NOT NULL LIMIT 1"
+        "AND to_regclass('fixture_discovery_ingestion_row_outcomes') IS NOT NULL "
+        "AND to_regclass('football_scheduler_phase_service_debts') IS NOT NULL LIMIT 1"
     ).fetchone()[0]
     if not ready:
         return {"state": "BLOCKED_SCHEMA_NOT_INSTALLED", "provider_calls": 0}
@@ -406,7 +486,7 @@ def run_football_scheduler(
         deadline - 5,
     )
     detail = {"provider_calls": network.calls, "phases": {}, "monetary_cost_gbp": "0.00"}
-    all_phases = ["debt", "near", "features", "lifecycle", "far"]
+    all_phases = list(CANONICAL_PHASES)
     phases = list(all_phases)
     state = "PARTIAL"
     try:
@@ -419,6 +499,15 @@ def run_football_scheduler(
                policy_version,state,phase) VALUES (%s,%s,%s,%s,%s,'RUNNING','START')""",
             (run_id, trigger_source, (request_id or "")[:128], commit, POLICY_VERSION),
         )
+        owed_before = fairness_debts(connection)
+        detail["fairness"] = {
+            "policy": "persisted-phase-service-debt-v1",
+            "max_eligible_phase_wait_cycles": MAX_ELIGIBLE_PHASE_WAIT_CYCLES,
+            "owed_before": owed_before,
+            "admissions": [],
+            "deferred": [],
+            "service_satisfied": [],
+        }
         if previous and previous[1] and previous[2] != "FAILED":
             queue = previous[1].get("phases")
             if (
@@ -433,11 +522,15 @@ def run_football_scheduler(
         elif previous and previous[0] in ("near", "features"):
             # Retain the original legacy-failure fairness policy, including E's Run 1.
             phases = ["debt", "lifecycle", "features", "near", "far"]
+        phases = prioritize_owed_phases(phases, owed_before)
+        detail["fairness"]["starting_phase"] = phases[0] if phases else None
+        owed_phases = {row["phase"] for row in owed_before}
         deferred: list[str] = []
         debt_remaining = False
         useful_progress = False
         while phases:
             phase = phases.pop(0)
+            admitted = False
             connection.football_budget["phase"] = phase
             # Save intent before work so process interruption cannot restart the cycle.
             detail["continuation"] = {"phases": deferred + [phase] + list(phases)}
@@ -447,6 +540,17 @@ def run_football_scheduler(
             )
             try:
                 preflight(connection, PHASE_ESTIMATES[phase])
+                if phase in owed_phases:
+                    runtime_preflight(connection, FAIRNESS_RUNTIME_RESERVE_SECONDS)
+                    admitted = True
+                    detail["fairness"]["admissions"].append(
+                        {
+                            "phase": phase,
+                            "application_bytes": PHASE_ESTIMATES[phase],
+                            "runtime_seconds": FAIRNESS_RUNTIME_RESERVE_SECONDS,
+                            "status": "ADMITTED_FIRST_BY_SERVICE_DEBT",
+                        }
+                    )
                 if phase == "debt":
                     result = ingest_next_discovery_debt(connection)
                 elif phase == "features":
@@ -469,10 +573,28 @@ def run_football_scheduler(
                         connection, environment, datetime.now(UTC), network, far=phase == "far"
                     )
             except SchedulerYield as error:
+                reason = str(error)
+                if phase in owed_phases and admitted:
+                    if satisfy_service_debt(connection, phase):
+                        detail["fairness"]["service_satisfied"].append(
+                            {"phase": phase, "result": "BOUNDED_ATTEMPT"}
+                        )
+                    owed_phases.discard(phase)
+                record_service_debt(connection, phase, reason, run_id)
+                if reason in FAIRNESS_DEFER_REASONS:
+                    detail["fairness"]["deferred"].append({"phase": phase, "reason": reason})
                 deferred.append(phase)
-                detail.setdefault("deferred", {})[phase] = str(error)
+                detail.setdefault("deferred", {})[phase] = reason
                 continue
+            finally:
+                admitted = False
             detail["phases"][phase] = result
+            if phase in owed_phases:
+                if satisfy_service_debt(connection, phase):
+                    detail["fairness"]["service_satisfied"].append(
+                        {"phase": phase, "result": "BOUNDED_RESULT_OR_NOOP"}
+                    )
+                owed_phases.discard(phase)
             if phase == "features":
                 useful_progress = useful_progress or bool(result)
             elif isinstance(result, dict):
@@ -531,6 +653,7 @@ def run_football_scheduler(
         budget = connection.football_budget
         budget["audit"] = True  # Spend the reserved bytes; never disable accounting.
         budget["phase"] = "finalization"
+        detail.setdefault("fairness", {})["owed_after"] = fairness_debts(connection)
         detail["transfer_by_phase"] = {}
         detail["transfer_by_category"] = {}
         for key, value in budget["trace"].items():
