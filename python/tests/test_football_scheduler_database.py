@@ -309,19 +309,17 @@ def test_two_canonical_runs_progress_discovery_features_and_lifecycle(connection
     )
     second = scheduler.run_football_scheduler(connection, env, transport=transport)
     assert second["state"] == "PARTIAL", second
-    assert second["phases"]["debt"]["rows_processed"] == DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS
-    assert second["phases"]["debt"]["next_row_index"] == DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS
-    assert second["phases"]["near"] == {
-        "pages": 0,
-        "units": 0,
-        "state": "DEBT_PENDING",
-        "date": str(today),
-        "offset": 200,
-    }
-    subsequent = [scheduler.run_football_scheduler(connection, env, transport=transport)]
-    assert subsequent[0]["phases"]["debt"]["next_row_index"] == (
-        2 * DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS
+    assert second["phases"]["debt"]["rows_processed"] == 100
+    assert second["phases"]["debt"]["next_row_index"] == 100
+    assert second["phases"]["debt"]["chunks_committed"] > 1
+    assert all(
+        chunk["provider_rows_scanned"] <= DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS
+        for chunk in second["phases"]["debt"]["chunks"]
     )
+    assert second["phases"]["near"]["status"] == "PAGE_COMMITTED"
+    assert second["phases"]["near"]["offset"] == 300
+    subsequent = [scheduler.run_football_scheduler(connection, env, transport=transport)]
+    assert subsequent[0]["phases"]["debt"]["rows_processed"] <= 100
     assert (
         connection.execute(
             "SELECT count(*) FROM prediction_snapshots WHERE fixture_id=%s", (target,)

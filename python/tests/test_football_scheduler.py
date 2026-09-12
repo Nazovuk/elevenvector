@@ -119,3 +119,33 @@ def test_transport_deadline_does_not_start_a_provider_call(monkeypatch):
     with pytest.raises(RuntimeError, match="BUDGET"):
         guard.send(SimpleNamespace(url="https://soccer.highlightly.net/matches"))
     assert not transport.calls
+
+
+def test_debt_phase_chunk_cap_is_deterministic(monkeypatch):
+    connection = SimpleNamespace()
+    scheduler.start_budget(connection, float("inf"))
+    connection.football_budget["phase"] = "debt"
+    cursor = 0
+
+    def governed_chunk(_connection):
+        nonlocal cursor
+        cursor += 3
+        return {
+            "state": "CHUNK_COMMITTED",
+            "date": "2026-09-13",
+            "offset": 0,
+            "rows_processed": 3,
+            "next_row_index": cursor,
+            "provider_rows": 100,
+            "canonicalized": 3,
+            "excluded": 0,
+            "unresolved": 0,
+            "remaining_pages": 1,
+        }
+
+    monkeypatch.setattr(scheduler, "ingest_next_discovery_debt", governed_chunk)
+    result = scheduler.service_retained_debt(connection, [], set())
+    assert result["chunks_committed"] == scheduler.DEBT_PHASE_CHUNK_LIMIT == 12
+    assert result["rows_processed"] == 36
+    assert result["stop_reason"] == "PHASE_CHUNK_LIMIT"
+    assert result["provider_calls"] == 0

@@ -345,3 +345,83 @@ def test_continuous_near_arrival_and_expensive_lifecycle_cannot_starve_far(datab
     assert far_cycles
     assert max(b - a for a, b in zip(far_cycles, far_cycles[1:])) <= 2
     assert any(run_calls[0] == "far" for run_calls in calls_by_run[1:])
+
+
+def test_multichunk_service_stabilizes_continuous_bounded_arrival(database, monkeypatch):
+    pages = [0]
+    opportunities = {phase: [] for phase in ("near", "features", "lifecycle", "far")}
+    backlog = [100]
+    cycle = 0
+
+    def spend(connection, amount):
+        connection.football_budget["bytes"] += amount
+
+    def debt(connection):
+        if not pages:
+            return {"state": "NO_WORK", "rows_processed": 0, "remaining_pages": 0}
+        spend(connection, 65_000)
+        start = pages[0]
+        rows = min(12, 100 - start)
+        pages[0] += rows
+        terminal = pages[0] == 100
+        end = pages[0]
+        if terminal:
+            pages.pop(0)
+        return {
+            "state": "PAGE_TERMINAL" if terminal else "CHUNK_COMMITTED",
+            "date": "2026-09-13",
+            "offset": 0,
+            "rows_processed": rows,
+            "next_row_index": end,
+            "provider_rows": 100,
+            "canonicalized": min(3, rows),
+            "excluded": max(0, rows - 3),
+            "unresolved": 0,
+            "remaining_pages": len(pages),
+        }
+
+    def discover(connection, *args, **kwargs):
+        phase = "far" if kwargs.get("far") else "near"
+        opportunities[phase].append(cycle)
+        spend(connection, 100_000 if phase == "far" else 30_000)
+        if phase == "far":
+            pages.append(0)
+            return {"state": "PAGE_COMMITTED", "pages": 1, "debt_registered": True}
+        return {"state": "FRESH", "pages": 0}
+
+    def features(connection, *args):
+        opportunities["features"].append(cycle)
+        spend(connection, 100_000)
+        return [{"state": "B3_SHADOW_CAPTURED"}]
+
+    def lifecycle(connection, *args, **kwargs):
+        opportunities["lifecycle"].append(cycle)
+        spend(connection, 100_000)
+        return {"status": "BOUNDED_RUN_COMPLETE", "new_results": 1}
+
+    monkeypatch.setattr(scheduler, "ingest_next_discovery_debt", debt)
+    monkeypatch.setattr(scheduler, "discover", discover)
+    monkeypatch.setattr(scheduler, "materialize", features)
+    monkeypatch.setattr(scheduler, "refresh_results", lifecycle)
+
+    for cycle in range(1, 13):
+        with psycopg.connect(
+            database, autocommit=True, cursor_factory=SchedulerCursor
+        ) as connection:
+            result = run(connection)
+            assert result["state"] != "FAILED", result
+            assert result["application_bytes"] <= 750_000
+            assert result["provider_calls"] == []
+            backlog.append(sum(100 - cursor for cursor in pages))
+
+    assert max(backlog) <= 200
+    assert backlog[-1] <= backlog[0]
+    for values in opportunities.values():
+        assert values
+        assert max(b - a for a, b in zip(values, values[1:])) <= 5
+    with psycopg.connect(database, autocommit=True) as connection:
+        assert (
+            max((row["wait_cycles"] for row in scheduler.fairness_debts(connection)), default=0)
+            <= scheduler.MAX_ELIGIBLE_PHASE_WAIT_CYCLES
+        )
+    print({"backlog": backlog, "opportunities": opportunities})

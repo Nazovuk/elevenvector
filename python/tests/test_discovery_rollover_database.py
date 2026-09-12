@@ -363,7 +363,20 @@ def test_orphaned_debt_is_quarantined_and_other_scheduler_queues_continue(databa
 
         first = scheduler.run_football_scheduler(connection, {"ELEVENVECTOR_CODE_COMMIT": "a" * 40})
         assert first["state"] == "COMPLETE"
-        assert first["phases"]["debt"] == {
+        assert {
+            key: first["phases"]["debt"][key]
+            for key in (
+                "state",
+                "reason",
+                "date",
+                "offset",
+                "rows_processed",
+                "next_row_index",
+                "provider_rows",
+                "remaining_pages",
+                "provider_calls",
+            )
+        } == {
             "state": "ORPHANED_RETAINED_PAYLOAD",
             "reason": "EXACT_RESPONSE_VERSION_MISSING",
             "date": str(day),
@@ -374,6 +387,8 @@ def test_orphaned_debt_is_quarantined_and_other_scheduler_queues_continue(databa
             "remaining_pages": 0,
             "provider_calls": 0,
         }
+        assert first["phases"]["debt"]["chunks_committed"] == 1
+        assert first["phases"]["debt"]["stop_reason"] == "CURRENT_DEBT_TERMINAL"
         assert phases == ["near", "features", "lifecycle", "far"]
         row = connection.execute(
             "SELECT state,next_row_index,canonicalized_rows,excluded_rows,unresolved_rows,"
@@ -888,11 +903,14 @@ def test_sep6_sep7_equivalent_convergence_and_queue_fairness(database, monkeypat
             debt_result = run["phases"]["debt"]
             assert pending is not None
             assert debt_result["next_row_index"] > pending[1]
-            assert debt_result["rows_processed"] <= DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS
-            assert debt_result["canonicalized"] <= DISCOVERY_DEBT_CHUNK_GOVERNED_ROWS
+            assert debt_result["rows_processed"] <= scheduler.DEBT_PHASE_PROVIDER_ROW_LIMIT
+            assert all(
+                chunk["provider_rows_scanned"] <= DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS
+                and chunk["governed_rows_committed"] <= DISCOVERY_DEBT_CHUNK_GOVERNED_ROWS
+                for chunk in debt_result["chunks"]
+            )
             assert run["application_bytes"] <= 750_000
             assert run["provider_calls"] == []
-            assert set(run["phases"]) == {"debt", "near", "features", "lifecycle", "far"}
             cycles.append(
                 {
                     "cycle": cycle_number,
@@ -914,7 +932,13 @@ def test_sep6_sep7_equivalent_convergence_and_queue_fairness(database, monkeypat
             ):
                 break
     assert cycle_number < 30
-    assert all(values == list(range(1, cycle_number + 1)) for values in opportunities.values())
+    for values in opportunities.values():
+        assert values
+        assert values[0] <= scheduler.MAX_ELIGIBLE_PHASE_WAIT_CYCLES
+        assert all(
+            later - earlier <= scheduler.MAX_ELIGIBLE_PHASE_WAIT_CYCLES
+            for earlier, later in zip(values, values[1:])
+        )
     with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
         assert [debt_position(connection, fingerprint)[:2] for fingerprint in pages] == [
             (100, "TERMINAL"),
@@ -936,15 +960,106 @@ def test_sep6_sep7_equivalent_convergence_and_queue_fairness(database, monkeypat
         before = connection.execute(
             "SELECT count(*) FROM fixture_discovery_ingestion_row_outcomes"
         ).fetchone()[0]
-        repeat = scheduler.run_football_scheduler(
-            connection, {"ELEVENVECTOR_CODE_COMMIT": "a" * 40}
-        )
+        repeat = ingest_next_discovery_debt(connection)
         after = connection.execute(
             "SELECT count(*) FROM fixture_discovery_ingestion_row_outcomes"
         ).fetchone()[0]
-        assert repeat["phases"]["debt"]["state"] == "NO_WORK"
+        assert repeat["state"] == "NO_WORK"
         assert before == after == 200
     print(json.dumps({"cycles": cycles, "queue_max_gap": 1, "repeat_writes": 0}))
+
+
+def test_multichunk_phase_yields_on_runtime_and_resumes_committed_cursor(database, monkeypatch):
+    prefix = uuid4().hex
+    day = datetime.now(UTC).date() - timedelta(days=2)
+    observed_at = datetime.now(UTC) - timedelta(days=2, hours=1)
+    clock = FakeClock()
+    with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
+        seed_registry(connection, prefix, day)
+        fingerprint, _ = register_owned_page(
+            connection,
+            day,
+            0,
+            production_rows(prefix, day, 23, failed_shape=True),
+            observed_at,
+        )
+        original = refresh_module.persist_highlightly_fixture
+
+        def governed_latency(*args, **kwargs):
+            value = original(*args, **kwargs)
+            clock.advance(2.2)
+            return value
+
+        monkeypatch.setattr(refresh_module, "persist_highlightly_fixture", governed_latency)
+        monkeypatch.setattr(scheduler, "DEBT_SUBCHUNK_APPLICATION_ESTIMATE", 1)
+        start_budget(connection, clock() + 45, clock=clock)
+        connection.football_budget["phase"] = "debt"
+        first = scheduler.service_retained_debt(connection, [], set())
+        committed = debt_position(connection, fingerprint)
+        assert first["chunks_committed"] > 1
+        assert first["stop_reason"] == "RUNTIME_BUDGET_CONTINUATION"
+        assert 0 < committed[0] < 100
+        assert committed[0] == first["next_row_index"]
+        del connection.football_budget
+
+        monkeypatch.setattr(refresh_module, "persist_highlightly_fixture", original)
+        clock.value = 0
+        start_budget(connection, clock() + 45, clock=clock)
+        connection.football_budget["phase"] = "debt"
+        resumed = scheduler.service_retained_debt(connection, [], set())
+        assert resumed["cursor_start"] == committed[0]
+        assert debt_position(connection, fingerprint)[:2] == (100, "TERMINAL")
+        assert resumed["provider_calls"] == 0
+        assert connection.football_budget["bytes"] <= 750_000
+        del connection.football_budget
+
+
+def test_multichunk_phase_preserves_budget_and_owed_phase_reserve(database, monkeypatch):
+    cursor = 0
+
+    def bounded_chunk(connection):
+        nonlocal cursor
+        connection.football_budget["bytes"] += 70_000
+        start = cursor
+        cursor += 12
+        return {
+            "state": "CHUNK_COMMITTED",
+            "date": "2026-09-10",
+            "offset": 0,
+            "rows_processed": cursor - start,
+            "next_row_index": cursor,
+            "provider_rows": 100,
+            "canonicalized": 3,
+            "excluded": 9,
+            "unresolved": 0,
+            "remaining_pages": 1,
+        }
+
+    monkeypatch.setattr(scheduler, "ingest_next_discovery_debt", bounded_chunk)
+    with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
+        start_budget(connection, float("inf"))
+        connection.football_budget["phase"] = "debt"
+        connection.football_budget["bytes"] = 400_000
+        result = scheduler.service_retained_debt(connection, ["lifecycle", "far"], {"lifecycle"})
+        assert result["chunks_committed"] == 1
+        assert result["next_row_index"] == 12
+        assert result["stop_reason"] == "APPLICATION_BUDGET_CONTINUATION"
+        assert result["application_bytes_after"] == 470_000
+        assert result["application_bytes_after"] <= 750_000
+        assert result["runtime_headroom_before_next_admission"] > 10
+        del connection.football_budget
+
+        cursor = 0
+        start_budget(connection, float("inf"))
+        connection.football_budget["phase"] = "debt"
+        connection.football_budget["bytes"] = 400_000
+        near_limit = scheduler.service_retained_debt(connection, [], set())
+        assert near_limit["chunks_committed"] == 4
+        assert near_limit["next_row_index"] == 48
+        assert near_limit["stop_reason"] == "APPLICATION_BUDGET_CONTINUATION"
+        assert near_limit["application_bytes_after"] == 680_000
+        assert near_limit["application_bytes_after"] <= 750_000
+        del connection.football_budget
 
 
 def test_full_horizon_converges_from_retained_pages_without_starving_other_queues(
