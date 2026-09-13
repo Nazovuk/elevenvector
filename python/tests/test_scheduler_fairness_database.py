@@ -172,7 +172,7 @@ def test_budget_deferred_far_is_persisted_and_admitted_first_after_restart(datab
             {
                 "phase": "far",
                 "application_bytes": 180_000,
-                "runtime_seconds": 10,
+                "runtime_seconds": scheduler.NETWORK_PHASE_RUNTIME_HEADROOM_SECONDS,
                 "status": "ADMITTED_FIRST_BY_SERVICE_DEBT",
             }
         ]
@@ -246,7 +246,7 @@ def test_runtime_admission_reserve_preserves_debt_before_phase_entry(database, m
     install_noop_phases(monkeypatch, calls, debt_remaining=False)
 
     def refuse_runtime(connection, required_seconds):
-        assert required_seconds == scheduler.FAIRNESS_RUNTIME_RESERVE_SECONDS
+        assert required_seconds == scheduler.NETWORK_PHASE_RUNTIME_HEADROOM_SECONDS
         raise SchedulerYield("RUNTIME_BUDGET_CONTINUATION")
 
     monkeypatch.setattr(scheduler, "runtime_preflight", refuse_runtime)

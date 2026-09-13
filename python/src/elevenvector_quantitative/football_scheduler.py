@@ -33,6 +33,7 @@ from .result_lifecycle import refresh_results
 from .scheduler_budget import (
     FEATURE_ESTIMATE,
     PHASE_ESTIMATES,
+    RUNTIME_SAFETY_SECONDS,
     SchedulerYield,
     preflight,
     runtime_preflight,
@@ -43,13 +44,22 @@ from .scheduler_budget import (
 from .shadow import ProspectiveValidity, StageSchedulePolicy, validate_prospective_prediction
 from .universe_population import build_fixture_population_plan, current_registry_version
 
-POLICY_VERSION = "football-scheduler-v1.4.0"
+POLICY_VERSION = "football-scheduler-v1.5.0"
 B3_HASH = "6a30f3881b638257b79874dfbca6b575fce87ae4cde7d43d93250b36bf4abf10"
 DISCOVERY_CALLS = 2
 LIFECYCLE_CALLS = 2
 FEATURE_LIMIT = 8
 GLOBAL_CALLS = 4
 RUN_SECONDS = 45
+NETWORK_DEADLINE_RESERVE_SECONDS = 5
+PROVIDER_CONNECT_TIMEOUT_SECONDS = 3
+PROVIDER_READ_TIMEOUT_SECONDS = 7
+NETWORK_OPERATION_ALLOWANCE_SECONDS = (
+    PROVIDER_CONNECT_TIMEOUT_SECONDS + PROVIDER_READ_TIMEOUT_SECONDS
+)
+NETWORK_PHASE_RUNTIME_HEADROOM_SECONDS = (
+    NETWORK_OPERATION_ALLOWANCE_SECONDS + NETWORK_DEADLINE_RESERVE_SECONDS - RUNTIME_SAFETY_SECONDS
+)
 LOCK = "elevenvector-football-scheduler"
 SCHEDULER_KEY = "football-production"
 FAIRNESS_DEFER_REASONS = frozenset(
@@ -58,6 +68,7 @@ FAIRNESS_DEFER_REASONS = frozenset(
 FAIRNESS_RUNTIME_RESERVE_SECONDS = 10
 MAX_ELIGIBLE_PHASE_WAIT_CYCLES = 5
 CANONICAL_PHASES = ("debt", "near", "features", "lifecycle", "far")
+NETWORK_CAPABLE_PHASES = frozenset({"near", "lifecycle", "far"})
 DEBT_PHASE_PROVIDER_ROW_LIMIT = 100
 DEBT_PHASE_CHUNK_LIMIT = 12
 DEBT_SUBCHUNK_APPLICATION_ESTIMATE = 100_000
@@ -256,6 +267,17 @@ def usage(connection, now):
     )
 
 
+def network_phase_preflight(connection, network_deadline):
+    """Admit a provider operation only when its full timeout fits safely."""
+    budget = getattr(connection, "football_budget", None)
+    clock = budget["clock"] if budget is not None else time.monotonic
+    now = clock()
+    if now >= network_deadline:
+        raise RuntimeError("FOOTBALL_NETWORK_BUDGET_EXHAUSTED")
+    if budget is not None and network_deadline - now < NETWORK_OPERATION_ALLOWANCE_SECONDS:
+        raise SchedulerYield("RUNTIME_BUDGET_CONTINUATION")
+
+
 class GovernedTransport:
     """One shared hard ceiling across all football phases, including retries."""
 
@@ -272,8 +294,13 @@ class GovernedTransport:
             url.path == "/matches" or url.path.startswith("/matches/")
         ):
             raise RuntimeError("FOOTBALL_ENDPOINT_NOT_ALLOWED")
-        if self.stopped or len(self.calls) >= GLOBAL_CALLS or time.monotonic() >= self.deadline:
+        if self.stopped or len(self.calls) >= GLOBAL_CALLS:
             raise RuntimeError("FOOTBALL_NETWORK_BUDGET_EXHAUSTED")
+        # The request's 3s connect + 7s read allowance must fit before the
+        # existing network deadline. That deadline still leaves three seconds
+        # before the scheduler's 43s internal boundary for bounded persistence
+        # and finalization.
+        network_phase_preflight(self.connection, self.deadline)
         if usage(self.connection, datetime.now(UTC)) >= 80:
             self.stopped = True
             raise RuntimeError("FOOTBALL_RESERVE_STOP")
@@ -596,9 +623,13 @@ def run_football_scheduler(
         connection.execute("SELECT pg_advisory_unlock(hashtext(%s)) LIMIT 1", (LOCK,))
         raise ValueError("DEPLOYED_COMMIT_AUTHORITY_REQUIRED")
     network = GovernedTransport(
-        transport or UrllibTransport(connect_timeout_seconds=3, read_timeout_seconds=7),
+        transport
+        or UrllibTransport(
+            connect_timeout_seconds=PROVIDER_CONNECT_TIMEOUT_SECONDS,
+            read_timeout_seconds=PROVIDER_READ_TIMEOUT_SECONDS,
+        ),
         connection,
-        deadline - 5,
+        deadline - NETWORK_DEADLINE_RESERVE_SECONDS,
     )
     detail = {"provider_calls": network.calls, "phases": {}, "monetary_cost_gbp": "0.00"}
     all_phases = list(CANONICAL_PHASES)
@@ -646,6 +677,7 @@ def run_football_scheduler(
         while phases:
             phase = phases.pop(0)
             admitted = False
+            provider_calls_before = len(network.calls)
             connection.football_budget["phase"] = phase
             # Save intent before work so process interruption cannot restart the cycle.
             detail["continuation"] = {"phases": deferred + [phase] + list(phases)}
@@ -656,13 +688,22 @@ def run_football_scheduler(
             try:
                 preflight(connection, PHASE_ESTIMATES[phase])
                 if phase in owed_phases:
-                    runtime_preflight(connection, FAIRNESS_RUNTIME_RESERVE_SECONDS)
+                    runtime_preflight(
+                        connection,
+                        NETWORK_PHASE_RUNTIME_HEADROOM_SECONDS
+                        if phase in NETWORK_CAPABLE_PHASES
+                        else FAIRNESS_RUNTIME_RESERVE_SECONDS,
+                    )
                     admitted = True
                     detail["fairness"]["admissions"].append(
                         {
                             "phase": phase,
                             "application_bytes": PHASE_ESTIMATES[phase],
-                            "runtime_seconds": FAIRNESS_RUNTIME_RESERVE_SECONDS,
+                            "runtime_seconds": (
+                                NETWORK_PHASE_RUNTIME_HEADROOM_SECONDS
+                                if phase in NETWORK_CAPABLE_PHASES
+                                else FAIRNESS_RUNTIME_RESERVE_SECONDS
+                            ),
                             "status": "ADMITTED_FIRST_BY_SERVICE_DEBT",
                         }
                     )
@@ -689,6 +730,17 @@ def run_football_scheduler(
                     )
             except SchedulerYield as error:
                 reason = str(error)
+                if (
+                    phase in NETWORK_CAPABLE_PHASES
+                    and len(network.calls) == provider_calls_before
+                    and reason == "RUNTIME_BUDGET_CONTINUATION"
+                ):
+                    # A provider operation refused at its final admission check
+                    # is not a serviced fairness opportunity.
+                    admitted = False
+                    admissions = detail["fairness"]["admissions"]
+                    if admissions and admissions[-1]["phase"] == phase:
+                        admissions.pop()
                 if phase in owed_phases and admitted:
                     if satisfy_service_debt(connection, phase):
                         detail["fairness"]["service_satisfied"].append(

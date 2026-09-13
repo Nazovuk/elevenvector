@@ -51,6 +51,14 @@ class Transport:
         return TransportResponse(self.status, {}, b"{}")
 
 
+class Clock:
+    def __init__(self, value):
+        self.value = value
+
+    def __call__(self):
+        return self.value
+
+
 @pytest.mark.parametrize("used,allowed", [(0, True), (79, True), (80, False), (100, False)])
 def test_network_reserve_before_each_request(monkeypatch, used, allowed):
     monkeypatch.setattr(scheduler, "usage", lambda *a: used)
@@ -119,6 +127,45 @@ def test_transport_deadline_does_not_start_a_provider_call(monkeypatch):
     with pytest.raises(RuntimeError, match="BUDGET"):
         guard.send(SimpleNamespace(url="https://soccer.highlightly.net/matches"))
     assert not transport.calls
+
+
+@pytest.mark.parametrize(
+    ("now", "admitted"),
+    [
+        (29.0, True),
+        (30.0, True),
+        (30.000_001, False),
+        (39.313_334, False),
+    ],
+)
+def test_network_phase_runtime_admission_boundary(monkeypatch, now, admitted):
+    monkeypatch.setattr(scheduler, "usage", lambda *a: 0)
+    clock = Clock(now)
+    connection = SimpleNamespace()
+    scheduler.start_budget(connection, 45.0, clock=clock)
+    connection.football_budget["phase"] = "far"
+    transport = Transport()
+    guard = scheduler.GovernedTransport(transport, connection, 40.0)
+    request = SimpleNamespace(url="https://soccer.highlightly.net/matches")
+
+    if admitted:
+        guard.send(request)
+    else:
+        with pytest.raises(scheduler.SchedulerYield, match="RUNTIME_BUDGET_CONTINUATION"):
+            guard.send(request)
+
+    assert transport.calls == int(admitted)
+    assert len(guard.calls) == int(admitted)
+
+
+def test_network_phase_classification_and_derived_headroom_are_exact():
+    assert scheduler.NETWORK_CAPABLE_PHASES == {"near", "lifecycle", "far"}
+    assert set(scheduler.CANONICAL_PHASES) - scheduler.NETWORK_CAPABLE_PHASES == {
+        "debt",
+        "features",
+    }
+    assert scheduler.NETWORK_OPERATION_ALLOWANCE_SECONDS == 3 + 7
+    assert scheduler.NETWORK_PHASE_RUNTIME_HEADROOM_SECONDS == 13
 
 
 def test_debt_phase_chunk_cap_is_deterministic(monkeypatch):
