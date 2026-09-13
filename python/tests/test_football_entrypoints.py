@@ -103,6 +103,67 @@ def test_missing_database_contract(adapter, monkeypatch):
 
 
 @pytest.mark.parametrize(
+    "expected,deployed",
+    [
+        ("", "a" * 40),
+        ("not-a-sha", "a" * 40),
+        ("a" * 40, ""),
+        ("a" * 40, "b" * 40),
+    ],
+)
+def test_public_clock_fails_closed_before_database_access(adapter, monkeypatch, expected, deployed):
+    monkeypatch.setenv("CRON_SECRET", "test-only")
+    monkeypatch.setenv("DATABASE_URL_UNPOOLED", "postgresql://local-test-only")
+    monkeypatch.setenv("VERCEL_GIT_COMMIT_SHA", deployed)
+    instance = request_instance(
+        adapter,
+        {
+            "Authorization": "Bearer test-only",
+            "X-Football-Trigger": "github-public-schedule",
+            "X-Football-Expected-SHA": expected,
+        },
+    )
+    instance.do_GET()
+    assert response(instance, 409) == {
+        "state": "AUTHORITY_MISMATCH",
+        "provider_calls": 0,
+    }
+    football_http.psycopg.connect.assert_not_called()
+    football_http.run_football_scheduler.assert_not_called()
+
+
+def test_public_clock_delegates_only_for_exact_deployment_sha(adapter, monkeypatch):
+    commit = "a" * 40
+    monkeypatch.setenv("CRON_SECRET", "test-only")
+    monkeypatch.setenv("DATABASE_URL_UNPOOLED", "postgresql://local-test-only")
+    monkeypatch.setenv("VERCEL_GIT_COMMIT_SHA", commit)
+    connection = object()
+    monkeypatch.setattr(
+        football_http.psycopg, "connect", Mock(return_value=nullcontext(connection))
+    )
+    result = {"state": "COMPLETE", "provider_calls": 0, "run_id": "scheduler-run"}
+    run = Mock(return_value=result)
+    monkeypatch.setattr(football_http, "run_football_scheduler", run)
+    instance = request_instance(
+        adapter,
+        {
+            "Authorization": "Bearer test-only",
+            "X-Football-Trigger": "github-public-schedule",
+            "X-Football-Expected-SHA": commit,
+            "X-Football-Run-Id": "public-clock-run",
+        },
+    )
+    instance.do_GET()
+    assert response(instance, 200) == {**result, "code_commit": commit}
+    run.assert_called_once_with(
+        connection,
+        dict(football_http.os.environ),
+        trigger_source="PUBLIC_GITHUB_SCHEDULE_CLAIMED",
+        request_id="public-clock-run",
+    )
+
+
+@pytest.mark.parametrize(
     "state,status",
     [("COMPLETE", 200), ("PARTIAL", 200), ("SKIPPED_RUN_IN_PROGRESS", 200), ("FAILED", 503)],
 )

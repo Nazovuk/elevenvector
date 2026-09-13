@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import json
 import os
+import re
 from http.server import BaseHTTPRequestHandler
 
 import psycopg
@@ -21,6 +22,20 @@ class handler(BaseHTTPRequestHandler):
         ):
             self.respond(401, {"state": "UNAUTHORIZED", "provider_calls": 0})
             return
+        trigger = self.headers.get("X-Football-Trigger")
+        code_commit = os.environ.get("VERCEL_GIT_COMMIT_SHA", "").strip()
+        if trigger == "github-public-schedule":
+            expected_commit = self.headers.get("X-Football-Expected-SHA", "").strip()
+            if (
+                re.fullmatch(r"[0-9a-f]{40}", expected_commit) is None
+                or re.fullmatch(r"[0-9a-f]{40}", code_commit) is None
+                or not hmac.compare_digest(expected_commit, code_commit)
+            ):
+                self.respond(
+                    409,
+                    {"state": "AUTHORITY_MISMATCH", "provider_calls": 0},
+                )
+                return
         url = os.environ.get("DATABASE_URL_UNPOOLED") or os.environ.get("DATABASE_URL")
         if not url:
             self.respond(503, {"state": "DATABASE_NOT_CONFIGURED", "provider_calls": 0})
@@ -28,8 +43,10 @@ class handler(BaseHTTPRequestHandler):
         source = "MANUAL_CANONICAL"
         if self.headers.get("User-Agent", "") == "vercel-cron/1.0":
             source = "VERCEL_CRON_CLAIMED"
-        elif self.headers.get("X-Football-Trigger") == "github-schedule":
+        elif trigger == "github-schedule":
             source = "GITHUB_SCHEDULE_CLAIMED"
+        elif trigger == "github-public-schedule":
+            source = "PUBLIC_GITHUB_SCHEDULE_CLAIMED"
         try:
             with psycopg.connect(
                 url,
@@ -55,9 +72,12 @@ class handler(BaseHTTPRequestHandler):
                 },
             )
             return
+        response = dict(result)
+        if trigger == "github-public-schedule":
+            response["code_commit"] = code_commit
         self.respond(
             200 if result["state"] in ("COMPLETE", "PARTIAL", "SKIPPED_RUN_IN_PROGRESS") else 503,
-            result,
+            response,
         )
 
     def respond(self, status, body):
