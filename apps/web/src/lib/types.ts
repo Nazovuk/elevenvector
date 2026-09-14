@@ -129,11 +129,42 @@ export interface MarketComparisonView extends IntelligenceView {
 }
 
 export interface ProductCoverage {
+  horizonStart: string;
+  horizonEnd: string;
+  horizonLabel: string;
+  dimensions: {
+    fixtures: CoverageDimension;
+    forecasts: CoverageDimension;
+    markets: CoverageDimension;
+    decisions: CoverageDimension;
+    richAnalysis: CoverageDimension;
+  };
+  freshness: {
+    latestRefreshAt: string | null;
+    latestForecastAt: string | null;
+    latestMarketObservedAt: string | null;
+    latestDecisionAt: string | null;
+  };
+  scheduler: {
+    clock: "QSTASH_FREE_SIGNED_SCHEDULE";
+    cadence: "23 * * * * UTC";
+    lastRunAt: string | null;
+    lastState: string | null;
+    nextOpportunityAt: string;
+  };
   upcomingFixtures: number;
   shadowForecasts: number;
   shadowComparisons: number;
   williamHillPriced: number;
   unavailable: { reason: string; count: number }[];
+}
+
+export interface CoverageDimension {
+  covered: number | null;
+  denominator: number | null;
+  percentage: number | null;
+  supported: boolean;
+  label: string;
 }
 
 export interface DecisionView {

@@ -25,6 +25,7 @@ import type {
   XiPlayerView,
   XiTeamView,
 } from "@/lib/types";
+import { nextCanonicalSchedule } from "@/lib/format";
 
 declare global {
   var elevenVectorPool: Pool | undefined;
@@ -858,10 +859,20 @@ export async function getProspectivePerformance(): Promise<DataEnvelope<Prospect
 
 export async function getProductCoverage(): Promise<DataEnvelope<ProductCoverage>> {
   const result = await query<{
+    horizon_start: string;
+    horizon_end: Date;
     upcoming_fixtures: string;
     shadow_forecasts: string;
     shadow_comparisons: string;
     william_hill_priced: string;
+    decision_coverage: string;
+    rich_analysis_coverage: string;
+    latest_refresh_at: Date | null;
+    latest_forecast_at: Date | null;
+    latest_market_observed_at: Date | null;
+    latest_decision_at: Date | null;
+    last_scheduler_at: Date | null;
+    last_scheduler_state: string | null;
     unavailable: unknown;
   }>(
     `WITH upcoming AS MATERIALIZED (
@@ -879,6 +890,18 @@ export async function getProductCoverage(): Promise<DataEnvelope<ProductCoverage
          EXISTS (SELECT 1 FROM market_snapshots m WHERE m.fixture_id=fixture.id) AS priced,
          EXISTS (SELECT 1 FROM market_intelligence_snapshots m WHERE m.fixture_id=fixture.id AND m.comparison_scope='SHADOW'
                    AND m.comparison_state='COMPARISON_AVAILABLE' AND m.prediction_snapshot_id=prediction.id) AS compared,
+         EXISTS (SELECT 1 FROM decision_snapshots d WHERE d.fixture_id=fixture.id AND d.mode='SHADOW'
+                   AND ((prediction.id IS NOT NULL AND d.prediction_snapshot_id=prediction.id)
+                     OR (prediction.id IS NULL AND d.prediction_snapshot_id IS NULL))) AS decided,
+         (EXISTS (SELECT 1 FROM feature_snapshots fs WHERE fs.fixture_id=fixture.id)
+          AND EXISTS (SELECT 1 FROM fixture_context_snapshots cs WHERE cs.fixture_id=fixture.id)
+          AND EXISTS (SELECT 1 FROM expected_xi_snapshots xi WHERE xi.fixture_id=fixture.id)
+          AND (SELECT count(*) FROM fixtures h JOIN fixture_current_results hr ON hr.fixture_id=h.id AND hr.result_finality='FINAL'
+               WHERE h.fixture_status='COMPLETED' AND h.kickoff_at < fixture.kickoff_at
+                 AND fixture.home_team_id IN (h.home_team_id,h.away_team_id)) >= 5
+          AND (SELECT count(*) FROM fixtures a JOIN fixture_current_results ar ON ar.fixture_id=a.id AND ar.result_finality='FINAL'
+               WHERE a.fixture_status='COMPLETED' AND a.kickoff_at < fixture.kickoff_at
+                 AND fixture.away_team_id IN (a.home_team_id,a.away_team_id)) >= 5) AS rich_analysis,
          ${unavailableReasonSql("SHADOW")} AS unavailable_reason
        FROM upcoming fixture JOIN competitions competition ON competition.id=fixture.competition_id
        LEFT JOIN LATERAL (
@@ -889,9 +912,21 @@ export async function getProductCoverage(): Promise<DataEnvelope<ProductCoverage
        ) prediction ON TRUE
        ${READINESS_JOINS}
      )
-     SELECT count(*)::text AS upcoming_fixtures, count(prediction_id)::text AS shadow_forecasts,
+     SELECT min((CURRENT_TIMESTAMP AT TIME ZONE 'Europe/London')::date)::text AS horizon_start,
+       ((CURRENT_TIMESTAMP AT TIME ZONE 'Europe/London')::date+7)::text AS horizon_end,
+       count(*)::text AS upcoming_fixtures, count(prediction_id)::text AS shadow_forecasts,
        count(*) FILTER (WHERE compared)::text AS shadow_comparisons,
        count(*) FILTER (WHERE priced)::text AS william_hill_priced,
+       count(*) FILTER (WHERE decided)::text AS decision_coverage,
+       count(*) FILTER (WHERE rich_analysis)::text AS rich_analysis_coverage,
+       (SELECT max(ended_at) FROM product_refresh_runs
+         WHERE horizon_start <= (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/London')::date
+           AND horizon_end >= CURRENT_TIMESTAMP) AS latest_refresh_at,
+       (SELECT max(p.prediction_timestamp) FROM prediction_snapshots p JOIN upcoming u ON u.id=p.fixture_id) AS latest_forecast_at,
+       (SELECT max(m.observed_at) FROM market_snapshots m JOIN upcoming u ON u.id=m.fixture_id) AS latest_market_observed_at,
+       (SELECT max(d.decided_at) FROM decision_snapshots d JOIN upcoming u ON u.id=d.fixture_id AND d.mode='SHADOW') AS latest_decision_at,
+       (SELECT ended_at FROM football_scheduler_runs WHERE state <> 'RUNNING' ORDER BY ended_at DESC NULLS LAST, started_at DESC LIMIT 1) AS last_scheduler_at,
+       (SELECT state FROM football_scheduler_runs WHERE state <> 'RUNNING' ORDER BY ended_at DESC NULLS LAST, started_at DESC LIMIT 1) AS last_scheduler_state,
        COALESCE((SELECT jsonb_agg(jsonb_build_object('reason',reason,'count',count) ORDER BY reason)
          FROM (SELECT unavailable_reason AS reason,count(*) AS count FROM matrix
                WHERE unavailable_reason IS NOT NULL GROUP BY unavailable_reason) reasons),'[]'::jsonb) AS unavailable
@@ -902,6 +937,29 @@ export async function getProductCoverage(): Promise<DataEnvelope<ProductCoverage
   const unavailable = Array.isArray(row?.unavailable) ? row.unavailable : [];
   return {
     data: {
+      horizonStart: String(row?.horizon_start ?? ""),
+      horizonEnd: String(row?.horizon_end ?? ""),
+      horizonLabel: row?.horizon_start && row?.horizon_end ? `Current governed horizon · ${row.horizon_start} → ${row.horizon_end}` : "Current governed horizon",
+      dimensions: {
+        fixtures: dimension(Number(row?.upcoming_fixtures ?? 0), Number(row?.upcoming_fixtures ?? 0), "Governed fixtures"),
+        forecasts: dimension(Number(row?.shadow_forecasts ?? 0), Number(row?.upcoming_fixtures ?? 0), "Shadow forecasts"),
+        markets: dimension(Number(row?.william_hill_priced ?? 0), Number(row?.upcoming_fixtures ?? 0), "Market coverage"),
+        decisions: dimension(Number(row?.decision_coverage ?? 0), Number(row?.upcoming_fixtures ?? 0), "Decision coverage"),
+        richAnalysis: dimension(Number(row?.rich_analysis_coverage ?? 0), Number(row?.upcoming_fixtures ?? 0), "Rich analysis / explanation"),
+      },
+      freshness: {
+        latestRefreshAt: row?.latest_refresh_at ? iso(row.latest_refresh_at) : null,
+        latestForecastAt: row?.latest_forecast_at ? iso(row.latest_forecast_at) : null,
+        latestMarketObservedAt: row?.latest_market_observed_at ? iso(row.latest_market_observed_at) : null,
+        latestDecisionAt: row?.latest_decision_at ? iso(row.latest_decision_at) : null,
+      },
+      scheduler: {
+        clock: "QSTASH_FREE_SIGNED_SCHEDULE",
+        cadence: "23 * * * * UTC",
+        lastRunAt: row?.last_scheduler_at ? iso(row.last_scheduler_at) : null,
+        lastState: row?.last_scheduler_state ?? null,
+        nextOpportunityAt: nextCanonicalSchedule(),
+      },
       upcomingFixtures: Number(row?.upcoming_fixtures ?? 0),
       shadowForecasts: Number(row?.shadow_forecasts ?? 0),
       shadowComparisons: Number(row?.shadow_comparisons ?? 0),
@@ -913,6 +971,16 @@ export async function getProductCoverage(): Promise<DataEnvelope<ProductCoverage
     },
     databaseState: result.databaseState,
     message: result.message,
+  };
+}
+
+function dimension(covered: number, denominator: number, label: string) {
+  return {
+    covered,
+    denominator,
+    percentage: denominator === 0 ? null : Math.max(0, Math.min(100, (covered / denominator) * 100)),
+    supported: true,
+    label,
   };
 }
 

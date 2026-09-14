@@ -77,6 +77,15 @@ footer { display: flex; justify-content: space-between; padding: 18px max(24px, 
 .production-notice strong { color: var(--text); }
 .board-summary { display: flex; align-items: center; gap: 7px; padding: 1px 3px; color: var(--muted); font-size: 11px; }
 .board-summary i { color: var(--line); font-style: normal; }
+.horizon-summary { display: grid; gap: 8px; padding: 11px 12px; border: 1px solid var(--line-soft); border-radius: 10px; background: rgba(16, 21, 27, .5); }
+.horizon-summary-heading, .horizon-summary-meta { display: flex; justify-content: space-between; gap: 12px; color: var(--muted); font-size: 10px; }
+.horizon-summary-heading strong { color: var(--text); font-size: 11px; }
+.horizon-coverage-grid, .coverage-dimension-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
+.horizon-coverage-grid > div, .coverage-dimension { display: grid; gap: 3px; min-width: 0; padding: 8px 9px; border: 1px solid var(--line-soft); border-radius: 8px; }
+.horizon-coverage-grid span, .coverage-dimension span { color: var(--faint); font-size: 9px; text-transform: uppercase; letter-spacing: .06em; }
+.horizon-coverage-grid strong, .coverage-dimension strong { font: 14px var(--font-mono); }
+.horizon-coverage-grid small, .coverage-dimension small { color: var(--muted); font-size: 10px; }
+.coverage-dimension-grid { grid-template-columns: repeat(5, 1fr); margin: 12px 0 16px; }
 .fixture-board { display: grid; gap: 6px; }
 .fixture-board-heading { display: flex; align-items: end; justify-content: space-between; padding: 2px 3px 3px; }
 .fixture-board-heading h1 { margin: 0; font-size: 19px; letter-spacing: -.035em; }
@@ -354,6 +363,8 @@ td { padding: 12px 13px; border-bottom: 1px solid var(--line-soft); color: #bec7
   .advanced-filters form { position: fixed; top: 62px; right: 12px; left: 12px; width: auto; }
   .board-summary { flex-wrap: wrap; gap: 5px; font-size: 11px; }
   .board-summary span:nth-of-type(4), .board-summary span:nth-of-type(5), .board-summary i:nth-of-type(4) { display: none; }
+  .horizon-coverage-grid, .coverage-dimension-grid { grid-template-columns: repeat(2, 1fr); }
+  .horizon-summary-meta { display: grid; gap: 3px; }
   .fixture-card-link { min-height: 0; grid-template-columns: 1fr; gap: 10px; padding: 12px 14px; }
   .fixture-match-zone, .card-model-market, .card-disagreement, .card-trust, .card-decision { grid-column: 1; }
   .fixture-card-teams { display: flex; padding: 0; }

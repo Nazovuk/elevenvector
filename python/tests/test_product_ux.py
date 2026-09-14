@@ -179,3 +179,24 @@ def test_performance_does_not_reconstruct_history_or_infer_missing_report() -> N
     assert "ORDER BY samples::int" not in database
     assert "Subgroup evidence" in performance
     assert "p.slices" in performance
+
+
+def test_m13_91_coverage_read_model_is_bounded_and_exposes_truthful_state() -> None:
+    source = read("lib/db.ts")
+    coverage = source.split("export async function getProductCoverage", 1)[1].split(
+        "interface PredictionRow", 1
+    )[0]
+    markers = (
+        "horizonStart",
+        "latestRefreshAt",
+        "latestForecastAt",
+        "lastRunAt",
+        "nextOpportunityAt",
+    )
+    for marker in markers:
+        assert marker in source
+    assert "LIMIT 1001" in coverage
+    assert "BEGIN READ ONLY" in source
+    assert "QSTASH_FREE_SIGNED_SCHEDULE" in source
+    assert "23 * * * * UTC" in source
+    assert "SELECT *" not in coverage.upper()

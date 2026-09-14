@@ -39,8 +39,20 @@ export function displayTimestamp(value: string | null): string {
   }).format(new Date(value));
 }
 
+export function nextCanonicalSchedule(value = new Date()): string {
+  const next = new Date(value);
+  next.setUTCSeconds(0, 0);
+  if (next.getUTCMinutes() >= 23) next.setUTCHours(next.getUTCHours() + 1);
+  next.setUTCMinutes(23);
+  return next.toISOString();
+}
+
 export function formatPercent(value: number | null, digits = 1): string {
   return value === null ? "—" : `${(value * 100).toFixed(digits)}%`;
+}
+
+export function formatCoveragePercent(value: number | null): string {
+  return value === null ? "No governed fixtures" : `${value.toFixed(value % 1 ? 1 : 0)}%`;
 }
 
 export function formatEdgePp(value: number | null, digits = 1): string {
@@ -62,6 +74,16 @@ export function formatQuota(value: number | null): string {
 }
 
 const REASON_LABELS: Record<string, string> = {
+  NO_GOVERNED_FIXTURES: "No governed fixtures in this horizon",
+  UNKNOWN_FRESHNESS: "Freshness is unknown",
+  FRESHNESS_UNAVAILABLE: "Freshness metadata unavailable",
+  INSUFFICIENT_SUPPORT: "Finite-support evidence is insufficient",
+  FORECAST_UNAVAILABLE: "Forecast unavailable",
+  MARKET_UNAVAILABLE: "Market evidence unavailable",
+  DECISION_UNAVAILABLE: "Decision state unavailable",
+  EVIDENCE_PENDING: "Evidence pending",
+  OUTCOME_PENDING: "Outcome pending",
+  STALE: "Persisted evidence is stale",
   NO_PRODUCTION_CHAMPION: "Production model not promoted",
   LINEUP_EVIDENCE_REQUIRED: "Lineup evidence required",
   LINEUP_UNCERTAINTY_HIGH: "Lineup uncertainty is high",

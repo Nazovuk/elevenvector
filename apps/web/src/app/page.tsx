@@ -3,9 +3,9 @@ import type { Metadata } from "next";
 import { FixtureIntelligenceCard } from "@/components/fixture-intelligence-card";
 import { TodayControls } from "@/components/today-controls";
 import { EmptyState } from "@/components/ui";
-import { getChampionStatus, getDailyFixtures, getNextFixtureDate, getTopSelections } from "@/lib/db";
+import { getChampionStatus, getDailyFixtures, getNextFixtureDate, getProductCoverage, getTopSelections } from "@/lib/db";
 import { filterFixtures, one, productMode, unique } from "@/lib/filters";
-import { isoDateInLondon } from "@/lib/format";
+import { displayTimestamp, formatCoveragePercent, isoDateInLondon } from "@/lib/format";
 import { boardQuery, boardView, fixtureUniverse } from "@/lib/product";
 
 export const dynamic = "force-dynamic";
@@ -27,10 +27,11 @@ export default async function TodayPage({ searchParams }: { searchParams: Search
   const nextDate = requestedDate ? null : await getNextFixtureDate();
   const selectedDate = requestedDate ?? nextDate?.data ?? isoDateInLondon();
   const view = boardView(one(params.view));
-  const [fixtures, champion, opportunities] = await Promise.all([
+  const [fixtures, champion, opportunities, coverage] = await Promise.all([
     getDailyFixtures(selectedDate, mode, one(params.horizon) === "1"),
     getChampionStatus(),
     getTopSelections(mode, selectedDate, one(params.horizon) === "1"),
+    getProductCoverage(),
   ]);
   const filters = {
     competition: one(params.competition),
@@ -59,6 +60,11 @@ export default async function TodayPage({ searchParams }: { searchParams: Search
     <div className="board-summary" aria-label="Today summary">
       <span>{fixtures.data.length} matches</span><i>·</i><span>{forecastCount} analysed</span><i>·</i><span>{whCount} market-priced</span><i>·</i><span>{opportunities.data.length} {mode.toLowerCase()} opportunities</span><i>·</i><span>£0.00</span>
     </div>
+    <section className="horizon-summary" aria-label="Current horizon coverage">
+      <div className="horizon-summary-heading"><strong>{coverage.data.horizonLabel}</strong><span>Persisted evidence only</span></div>
+      <div className="horizon-coverage-grid">{Object.values(coverage.data.dimensions).slice(0, 4).map((item) => <div key={item.label}><span>{item.label}</span><strong>{item.covered ?? "—"} / {item.denominator ?? "—"}</strong><small>{formatCoveragePercent(item.percentage)}</small></div>)}</div>
+      <div className="horizon-summary-meta"><span>Latest persisted refresh: {displayTimestamp(coverage.data.freshness.latestRefreshAt)}</span><span>Next scheduled opportunity: {displayTimestamp(coverage.data.scheduler.nextOpportunityAt)} UTC</span></div>
+    </section>
     {visible.length ? <section className="fixture-board" aria-label={view === "opportunities" ? "Opportunities" : "All matches"}>
       <div className="fixture-board-heading"><div><h1>{view === "opportunities" ? "Opportunities" : "Today’s matches"}</h1>{view === "opportunities" ? <p>{decisionReadyOpportunity ? "Persisted policy ranking; decision state remains authoritative." : "No decision-ready matches · Persisted Shadow rankings shown as observational disagreements."}</p> : null}</div><span>{visible.length} shown</span></div>
       <div className="fixture-card-list">{visible.map((fixture) => { const ranks = rankedByFixture.get(fixture.id) ?? []; return <FixtureIntelligenceCard fixture={fixture} mode={mode} query={query} ranked={view === "opportunities" ? ranks[0] : undefined} alternates={view === "opportunities" ? ranks.slice(1) : undefined} key={fixture.id} />; })}</div>
