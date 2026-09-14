@@ -172,3 +172,10 @@ def test_performance_does_not_reconstruct_history_or_infer_missing_report() -> N
     assert "FROM prospective_evaluations" in database
     assert "LIMIT 12" in database
     assert "PROSPECTIVE_EVIDENCE_ONLY" in database
+    assert "canonical_name" in database
+    assert "home.name" not in database
+    assert "away.name" not in database
+    assert "c.name" not in database
+    assert "ORDER BY samples::int" not in database
+    assert "Subgroup evidence" in performance
+    assert "p.slices" in performance

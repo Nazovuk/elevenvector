@@ -804,17 +804,19 @@ export async function getProspectivePerformance(): Promise<DataEnvelope<Prospect
         count(*) FILTER (WHERE funnel.metric_eligible)::text AS samples
       FROM funnel JOIN prospective_observations o ON o.id=funnel.id
       JOIN model_artifacts a ON a.id=o.model_artifact_id
-      GROUP BY a.artifact_hash,o.registry_role,o.data_class,o.stage,route
-      ORDER BY samples::int DESC, artifact LIMIT 20`),
+      GROUP BY a.artifact_hash,o.registry_role,o.data_class,o.stage,
+        COALESCE(a.fitting_configuration->>'route_kind','UNSPECIFIED')
+      ORDER BY count(*) FILTER (WHERE funnel.metric_eligible) DESC, a.artifact_hash LIMIT 20`),
     query<ProspectiveSliceRow>(`${PROSPECTIVE_FUNNEL}
-      SELECT c.name AS competition, count(*) FILTER (WHERE funnel.metric_eligible)::text AS sample_count
+      SELECT c.canonical_name AS competition, count(*) FILTER (WHERE funnel.metric_eligible)::text AS sample_count
       FROM funnel JOIN prospective_observations o ON o.id=funnel.id
       JOIN fixtures f ON f.id=o.fixture_id
       JOIN competition_seasons cs ON cs.id=f.competition_season_id
       JOIN competitions c ON c.id=cs.competition_id
-      GROUP BY c.name ORDER BY sample_count::int DESC, c.name LIMIT 12`),
+      GROUP BY c.canonical_name
+      ORDER BY count(*) FILTER (WHERE funnel.metric_eligible) DESC, c.canonical_name LIMIT 12`),
     query<ProspectiveRecentRow>(`${PROSPECTIVE_FUNNEL}
-      SELECT f.id AS fixture_id, home.name || ' — ' || away.name AS fixture_label,
+      SELECT f.id AS fixture_id, home.canonical_name || ' — ' || away.canonical_name AS fixture_label,
         o.stage, a.artifact_hash AS artifact, evaluation.created_at AS evaluated_at,
         COALESCE(evaluation.valid_for_headline_metrics,FALSE) AS valid
       FROM funnel JOIN prospective_observations o ON o.id=funnel.id
