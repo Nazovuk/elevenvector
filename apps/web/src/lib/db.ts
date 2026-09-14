@@ -18,6 +18,7 @@ import type {
   MarketView,
   MarketComparisonView,
   PredictionView,
+  ProspectivePerformance,
   ProductCoverage,
   ScheduleView,
   SystemStatus,
@@ -696,6 +697,161 @@ interface ProspectiveAggregateRow extends QueryResultRow {
   one_x_two_ece: number | null;
   btts_ece: number | null;
   over_ece: number | null;
+}
+
+interface ProspectiveFunnelRow extends QueryResultRow {
+  captured: string;
+  outcome_available: string;
+  evaluable: string;
+  metric_eligible: string;
+  pending: string;
+  excluded: string;
+  earliest: Date | null;
+  latest: Date | null;
+  one_x_two_log_loss: number | null;
+  one_x_two_brier: number | null;
+  one_x_two_rps: number | null;
+  btts_log_loss: number | null;
+  btts_brier: number | null;
+  over_log_loss: number | null;
+  over_brier: number | null;
+  scoreline_nll: number | null;
+}
+
+interface ProspectiveStageRow extends QueryResultRow {
+  stage: string;
+  observations: string;
+  valid: string;
+  evaluated: string;
+  metric_eligible: string;
+}
+
+interface ProspectiveModelRow extends QueryResultRow {
+  artifact: string;
+  role: string;
+  data_class: string;
+  stage: string;
+  route: string;
+  samples: string;
+}
+
+interface ProspectiveSliceRow extends QueryResultRow {
+  competition: string;
+  sample_count: string;
+}
+
+interface ProspectiveRecentRow extends QueryResultRow {
+  fixture_id: string;
+  fixture_label: string;
+  stage: string;
+  artifact: string;
+  evaluated_at: Date | null;
+  valid: boolean;
+}
+
+const PROSPECTIVE_FUNNEL = `
+  WITH latest_outcome AS (
+    SELECT DISTINCT ON (fixture_id) fixture_id, id, completed_at
+    FROM prospective_outcomes
+    ORDER BY fixture_id, correction_version DESC, created_at DESC
+  ), latest_evaluation AS (
+    SELECT DISTINCT ON (prospective_observation_id)
+      prospective_observation_id, valid_for_headline_metrics, created_at,
+      proper_scores
+    FROM prospective_evaluations
+    ORDER BY prospective_observation_id, evaluation_version DESC, created_at DESC
+  ), funnel AS (
+    SELECT o.id, o.created_at, o.prospective_valid,
+      (outcome.id IS NOT NULL AND outcome.completed_at >= o.created_at) AS outcome_available,
+      evaluation.prospective_observation_id IS NOT NULL AS evaluable,
+      COALESCE(evaluation.valid_for_headline_metrics, FALSE) AS metric_eligible,
+      evaluation.proper_scores
+    FROM prospective_observations o
+    LEFT JOIN latest_outcome outcome ON outcome.fixture_id = o.fixture_id
+    LEFT JOIN latest_evaluation evaluation ON evaluation.prospective_observation_id = o.id
+  )
+`;
+
+export async function getProspectivePerformance(): Promise<DataEnvelope<ProspectivePerformance>> {
+  const [funnel, stages, models, slices, recent] = await Promise.all([
+    query<ProspectiveFunnelRow>(`${PROSPECTIVE_FUNNEL}
+      SELECT count(*)::text AS captured,
+        count(*) FILTER (WHERE outcome_available)::text AS outcome_available,
+        count(*) FILTER (WHERE evaluable AND prospective_valid)::text AS evaluable,
+        count(*) FILTER (WHERE metric_eligible)::text AS metric_eligible,
+        count(*) FILTER (WHERE prospective_valid AND NOT outcome_available)::text AS pending,
+        count(*) FILTER (WHERE NOT prospective_valid OR (evaluable AND NOT metric_eligible))::text AS excluded,
+        min(created_at) AS earliest, max(created_at) AS latest,
+        avg((proper_scores->'ONE_X_TWO'->>'log_loss')::numeric) FILTER (WHERE metric_eligible) AS one_x_two_log_loss,
+        avg((proper_scores->'ONE_X_TWO'->>'brier')::numeric) FILTER (WHERE metric_eligible) AS one_x_two_brier,
+        avg((proper_scores->'ONE_X_TWO'->>'rps')::numeric) FILTER (WHERE metric_eligible) AS one_x_two_rps,
+        avg((proper_scores->'BTTS'->>'log_loss')::numeric) FILTER (WHERE metric_eligible) AS btts_log_loss,
+        avg((proper_scores->'BTTS'->>'brier')::numeric) FILTER (WHERE metric_eligible) AS btts_brier,
+        avg((proper_scores->'OVER_2_5'->>'log_loss')::numeric) FILTER (WHERE metric_eligible) AS over_log_loss,
+        avg((proper_scores->'OVER_2_5'->>'brier')::numeric) FILTER (WHERE metric_eligible) AS over_brier,
+        avg((proper_scores->>'scoreline_nll')::numeric) FILTER (WHERE metric_eligible AND proper_scores->>'scoreline_nll' IS NOT NULL) AS scoreline_nll
+      FROM funnel LIMIT 1`),
+    query<ProspectiveStageRow>(`${PROSPECTIVE_FUNNEL}
+      SELECT stage, count(*)::text AS observations,
+        count(*) FILTER (WHERE prospective_valid)::text AS valid,
+        count(*) FILTER (WHERE evaluable AND prospective_valid)::text AS evaluated,
+        count(*) FILTER (WHERE metric_eligible)::text AS metric_eligible
+      FROM funnel JOIN prospective_observations source ON source.id=funnel.id
+      GROUP BY stage ORDER BY stage LIMIT 8`),
+    query<ProspectiveModelRow>(`${PROSPECTIVE_FUNNEL}
+      SELECT a.artifact_hash AS artifact, o.registry_role AS role, o.data_class,
+        o.stage, COALESCE(a.fitting_configuration->>'route_kind','UNSPECIFIED') AS route,
+        count(*) FILTER (WHERE funnel.metric_eligible)::text AS samples
+      FROM funnel JOIN prospective_observations o ON o.id=funnel.id
+      JOIN model_artifacts a ON a.id=o.model_artifact_id
+      GROUP BY a.artifact_hash,o.registry_role,o.data_class,o.stage,route
+      ORDER BY samples::int DESC, artifact LIMIT 20`),
+    query<ProspectiveSliceRow>(`${PROSPECTIVE_FUNNEL}
+      SELECT c.name AS competition, count(*) FILTER (WHERE funnel.metric_eligible)::text AS sample_count
+      FROM funnel JOIN prospective_observations o ON o.id=funnel.id
+      JOIN fixtures f ON f.id=o.fixture_id
+      JOIN competition_seasons cs ON cs.id=f.competition_season_id
+      JOIN competitions c ON c.id=cs.competition_id
+      GROUP BY c.name ORDER BY sample_count::int DESC, c.name LIMIT 12`),
+    query<ProspectiveRecentRow>(`${PROSPECTIVE_FUNNEL}
+      SELECT f.id AS fixture_id, home.name || ' — ' || away.name AS fixture_label,
+        o.stage, a.artifact_hash AS artifact, evaluation.created_at AS evaluated_at,
+        COALESCE(evaluation.valid_for_headline_metrics,FALSE) AS valid
+      FROM funnel JOIN prospective_observations o ON o.id=funnel.id
+      JOIN fixtures f ON f.id=o.fixture_id JOIN teams home ON home.id=f.home_team_id
+      JOIN teams away ON away.id=f.away_team_id JOIN model_artifacts a ON a.id=o.model_artifact_id
+      LEFT JOIN LATERAL (SELECT created_at, valid_for_headline_metrics FROM prospective_evaluations e
+        WHERE e.prospective_observation_id=o.id ORDER BY e.evaluation_version DESC,e.created_at DESC LIMIT 1) evaluation ON TRUE
+      ORDER BY COALESCE(evaluation.created_at,o.created_at) DESC, o.id DESC LIMIT 12`),
+  ]);
+  const row = funnel.data[0];
+  const captured = Number(row?.captured ?? 0);
+  const outcomeAvailable = Number(row?.outcome_available ?? 0);
+  const evaluable = Number(row?.evaluable ?? 0);
+  const metricEligible = Number(row?.metric_eligible ?? 0);
+  const pending = Number(row?.pending ?? 0);
+  const excluded = Number(row?.excluded ?? 0);
+  const calibrationMinimum = 200;
+  const status = captured === 0 ? "NO_EVIDENCE" : outcomeAvailable < captured ? "AWAITING_OUTCOMES" : metricEligible < calibrationMinimum ? "INSUFFICIENT_EVIDENCE" : "DESCRIPTIVE_EVIDENCE_AVAILABLE";
+  const data: ProspectivePerformance = {
+    status, champion: "NONE", evidenceSource: "PROSPECTIVE_SHADOW",
+    evidenceWindow: { earliest: row?.earliest ? iso(row.earliest) : null, latest: row?.latest ? iso(row.latest) : null },
+    counts: { captured, outcomeAvailable, evaluable, metricEligible, pending, excluded },
+    limitations: ["PROSPECTIVE_EVIDENCE_ONLY", "NO_PRODUCTION_CHAMPION", "CALIBRATION_REQUIRES_200_VALID_SAMPLES"],
+    sampleState: status, observations: captured, validObservations: evaluable, completedFixtures: outcomeAvailable,
+    evaluatedObservations: evaluable, headlineEvaluations: metricEligible, calibrationMinimum,
+    calibration: { state: metricEligible >= calibrationMinimum ? "DESCRIPTIVE_ONLY" : "INSUFFICIENT_EVIDENCE", oneXTwoEce: null, bttsEce: null, overEce: null },
+    properScoring: { oneXTwoLogLoss: numberOrNull(row?.one_x_two_log_loss), oneXTwoBrier: numberOrNull(row?.one_x_two_brier), oneXTwoRps: numberOrNull(row?.one_x_two_rps), bttsLogLoss: numberOrNull(row?.btts_log_loss), bttsBrier: numberOrNull(row?.btts_brier), overLogLoss: numberOrNull(row?.over_log_loss), overBrier: numberOrNull(row?.over_brier), scorelineNll: numberOrNull(row?.scoreline_nll) },
+    modelEvidence: { teamSpecific: models.data.filter(m => m.route.includes("TEAM_SPECIFIC")).reduce((n,m)=>n+Number(m.samples),0), pooled: models.data.filter(m => m.route.includes("POOLED")).reduce((n,m)=>n+Number(m.samples),0), matched: metricEligible },
+    stages: stages.data.map(s => ({ stage:s.stage, observations:Number(s.observations), valid:Number(s.valid), evaluated:Number(s.evaluated), skipped:Number(s.observations)-Number(s.valid), missingEvidence:0, quotaBlocked:0 })),
+    skipReasons: excluded ? [{ funnelStep:"EXCLUDED", reason:"INVALID_OR_NOT_METRIC_ELIGIBLE", count:excluded }] : [],
+    models: models.data.map(m => ({ artifact:m.artifact, role:m.role, stage:m.stage, matchedSamples:Number(m.samples), logLoss:null, brier:null, rps:null, bttsLogLoss:null, bttsBrier:null, overLogLoss:null, overBrier:null, scorelineNll:null, dataClass:m.data_class, route:m.route, status:"SHADOW_ONLY" })),
+    market: { evaluatedObservations:0, comparisons:0, realizedWins:0 }, edgeBins:[],
+    slices: slices.data.map(s=>({ dimension:"competition", value:s.competition, sampleCount:Number(s.sample_count), logLoss:null, brier:null, rps:null })),
+    recent: recent.data.map(r=>({ fixtureId:r.fixture_id, fixtureLabel:r.fixture_label, stage:r.stage, artifact:r.artifact, evaluatedAt:r.evaluated_at ? iso(r.evaluated_at) : "PENDING", valid:r.valid })),
+    cost: [],
+  };
+  return { data, databaseState: funnel.databaseState, message: funnel.message };
 }
 
 export async function getProductCoverage(): Promise<DataEnvelope<ProductCoverage>> {

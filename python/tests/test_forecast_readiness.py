@@ -40,7 +40,6 @@ def test_normal_render_has_no_research_or_ledger_queries() -> None:
     layout = (WEB / "app/layout.tsx").read_text()
     assert "getProductShellStatus" in layout and "getSystemStatus" not in layout
     for forbidden in (
-        "FROM prospective_evaluations",
         "FROM provider_requests",
         "FROM usage_ledger",
         "WITH targets AS",
@@ -54,6 +53,8 @@ def test_normal_render_has_no_research_or_ledger_queries() -> None:
     assert "r.home_team_id=fixture.home_team_id" in db
     assert "newer.prediction_timestamp>r.evidence_cutoff" in db
     assert "LIMIT 1001" in db and "CURRENT_HORIZON_READ_BOUND_EXCEEDED" in db
+    assert "getProspectivePerformance" in db
+    assert "LIMIT 12" in db
 
 
 def test_forecast_presence_precedes_blockers_and_board_keeps_unavailable() -> None:

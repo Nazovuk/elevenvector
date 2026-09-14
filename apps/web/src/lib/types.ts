@@ -319,6 +319,12 @@ export interface ProspectiveStageCoverage {
 }
 
 export interface ProspectivePerformance {
+  status: "NO_EVIDENCE" | "AWAITING_OUTCOMES" | "INSUFFICIENT_EVIDENCE" | "DESCRIPTIVE_EVIDENCE_AVAILABLE";
+  champion: "NONE" | "AVAILABLE";
+  evidenceSource: "PROSPECTIVE_SHADOW";
+  evidenceWindow: { earliest: string | null; latest: string | null };
+  counts: { captured: number; outcomeAvailable: number; evaluable: number; metricEligible: number; pending: number; excluded: number };
+  limitations: string[];
   sampleState: string;
   observations: number;
   validObservations: number;
@@ -356,6 +362,7 @@ export interface ProspectivePerformance {
   models: {
     artifact: string;
     role: string;
+    stage: string;
     matchedSamples: number;
     logLoss: number | null;
     brier: number | null;

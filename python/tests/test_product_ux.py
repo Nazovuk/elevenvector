@@ -165,9 +165,10 @@ def test_rendering_has_no_provider_acquisition_or_client_secret() -> None:
 def test_performance_does_not_reconstruct_history_or_infer_missing_report() -> None:
     performance = read("app/performance/page.tsx")
     database = read("lib/db.ts")
-    assert "Performance report unavailable" in performance
-    assert "same fixture · stage · cutoff · data class" in performance
-    assert "pre-match descriptive only" in performance
-    assert "not a profitability claim" in performance
-    assert "getProspectivePerformance" not in database
-    assert "FROM prospective_evaluations" not in database
+    assert "Shadow performance" in performance
+    assert "prospective production/shadow observations only" in performance
+    assert "no M13.40 holdout evidence" in performance
+    assert "getProspectivePerformance" in database
+    assert "FROM prospective_evaluations" in database
+    assert "LIMIT 12" in database
+    assert "PROSPECTIVE_EVIDENCE_ONLY" in database
