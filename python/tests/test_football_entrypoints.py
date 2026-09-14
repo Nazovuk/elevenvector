@@ -1,6 +1,9 @@
 """Vercel adapters expose real handlers without changing the shared HTTP contract."""
 
 import ast
+import base64
+import hashlib
+import hmac
 import importlib.util
 import io
 import json
@@ -43,14 +46,36 @@ def adapter(request, monkeypatch):
     return first
 
 
-def request_instance(adapter, headers):
+def request_instance(adapter, headers, *, body=b"", method="GET"):
     instance = object.__new__(adapter)
     instance.headers = headers
+    instance.command = method
+    instance.rfile = io.BytesIO(body)
     instance.wfile = io.BytesIO()
     instance.send_response = Mock()
     instance.send_header = Mock()
     instance.end_headers = Mock()
     return instance
+
+
+def qstash_signature(body, *, key="current-test-key", subject="https://example.test/cron"):
+    header = base64.urlsafe_b64encode(json.dumps({"alg": "HS256"}).encode()).decode().rstrip("=")
+    claims = {
+        "iss": "Upstash",
+        "sub": subject,
+        "nbf": 0,
+        "exp": 2_000_000_000,
+        "jti": "qstash-test-message",
+        "body": base64.urlsafe_b64encode(hashlib.sha256(body).digest()).decode(),
+    }
+    payload = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    signed = f"{header}.{payload}"
+    signature = (
+        base64.urlsafe_b64encode(hmac.new(key.encode(), signed.encode(), hashlib.sha256).digest())
+        .decode()
+        .rstrip("=")
+    )
+    return f"{signed}.{signature}"
 
 
 def response(instance, status):
@@ -161,6 +186,133 @@ def test_public_clock_delegates_only_for_exact_deployment_sha(adapter, monkeypat
         trigger_source="PUBLIC_GITHUB_SCHEDULE_CLAIMED",
         request_id="public-clock-run",
     )
+
+
+def test_qstash_clock_delegates_without_cron_secret(adapter, monkeypatch):
+    commit = "a" * 40
+    body = b"{}"
+    url = "https://example.test/cron"
+    monkeypatch.delenv("CRON_SECRET", raising=False)
+    monkeypatch.setenv("DATABASE_URL_UNPOOLED", "postgresql://local-test-only")
+    monkeypatch.setenv("VERCEL_GIT_COMMIT_SHA", commit)
+    monkeypatch.setenv("QSTASH_SCHEDULER_URL", url)
+    monkeypatch.setenv("QSTASH_CURRENT_SIGNING_KEY", "current-test-key")
+    monkeypatch.setenv("QSTASH_NEXT_SIGNING_KEY", "next-test-key")
+    connection = object()
+    monkeypatch.setattr(
+        football_http.psycopg, "connect", Mock(return_value=nullcontext(connection))
+    )
+    result = {"state": "COMPLETE", "provider_calls": 0, "run_id": "scheduler-run"}
+    run = Mock(return_value=result)
+    monkeypatch.setattr(football_http, "run_football_scheduler", run)
+    instance = request_instance(
+        adapter,
+        {
+            "Content-Length": "2",
+            "Upstash-Signature": qstash_signature(body),
+            "Upstash-Message-Id": "msg_qstash_test",
+            "X-Football-Trigger": "qstash-schedule",
+            "X-Football-Expected-SHA": commit,
+        },
+        body=body,
+        method="POST",
+    )
+    instance.do_POST()
+    assert response(instance, 200) == {**result, "code_commit": commit}
+    run.assert_called_once_with(
+        connection,
+        dict(football_http.os.environ),
+        trigger_source="QSTASH_SCHEDULE_CLAIMED",
+        request_id="qstash-test-message",
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["missing", "invalid", "wrong-subject", "tampered-body", "get"],
+)
+def test_qstash_clock_fails_closed_before_database_access(adapter, monkeypatch, case):
+    body = b"{}"
+    signed_body = b'{"tampered":true}' if case == "tampered-body" else body
+    subject = "https://wrong.test/cron" if case == "wrong-subject" else "https://example.test/cron"
+    signature = qstash_signature(signed_body, subject=subject)
+    if case == "missing":
+        signature = ""
+    elif case == "invalid":
+        signature = f"{signature[:-1]}A"
+    monkeypatch.setenv("QSTASH_SCHEDULER_URL", "https://example.test/cron")
+    monkeypatch.setenv("QSTASH_CURRENT_SIGNING_KEY", "current-test-key")
+    monkeypatch.setenv("QSTASH_NEXT_SIGNING_KEY", "next-test-key")
+    monkeypatch.setenv("VERCEL_GIT_COMMIT_SHA", "a" * 40)
+    instance = request_instance(
+        adapter,
+        {
+            "Content-Length": "2",
+            "Upstash-Signature": signature,
+            "X-Football-Trigger": "qstash-schedule",
+            "X-Football-Expected-SHA": "a" * 40,
+        },
+        body=body,
+        method="GET" if case == "get" else "POST",
+    )
+    getattr(instance, "do_GET" if case == "get" else "do_POST")()
+    expected_status = 400 if case == "get" else 401
+    expected_state = "INVALID_REQUEST" if case == "get" else "UNAUTHORIZED"
+    assert response(instance, expected_status) == {
+        "state": expected_state,
+        "provider_calls": 0,
+    }
+    football_http.psycopg.connect.assert_not_called()
+    football_http.run_football_scheduler.assert_not_called()
+
+
+def test_qstash_clock_sha_mismatch_precedes_database_access(adapter, monkeypatch):
+    body = b"{}"
+    monkeypatch.setenv("QSTASH_SCHEDULER_URL", "https://example.test/cron")
+    monkeypatch.setenv("QSTASH_CURRENT_SIGNING_KEY", "current-test-key")
+    monkeypatch.setenv("QSTASH_NEXT_SIGNING_KEY", "next-test-key")
+    monkeypatch.setenv("VERCEL_GIT_COMMIT_SHA", "a" * 40)
+    instance = request_instance(
+        adapter,
+        {
+            "Content-Length": "2",
+            "Upstash-Signature": qstash_signature(body),
+            "X-Football-Trigger": "qstash-schedule",
+            "X-Football-Expected-SHA": "b" * 40,
+        },
+        body=body,
+        method="POST",
+    )
+    instance.do_POST()
+    assert response(instance, 409) == {"state": "AUTHORITY_MISMATCH", "provider_calls": 0}
+    football_http.psycopg.connect.assert_not_called()
+    football_http.run_football_scheduler.assert_not_called()
+
+
+def test_unknown_trigger_is_rejected_before_database_access(adapter, monkeypatch):
+    monkeypatch.setenv("CRON_SECRET", "test-only")
+    instance = request_instance(
+        adapter,
+        {"Authorization": "Bearer test-only", "X-Football-Trigger": "unknown-clock"},
+    )
+    instance.do_GET()
+    assert response(instance, 400) == {"state": "UNTRUSTED_TRIGGER", "provider_calls": 0}
+    football_http.psycopg.connect.assert_not_called()
+    football_http.run_football_scheduler.assert_not_called()
+
+
+def test_post_does_not_expand_legacy_bearer_authority(adapter, monkeypatch):
+    monkeypatch.setenv("CRON_SECRET", "test-only")
+    instance = request_instance(
+        adapter,
+        {"Authorization": "Bearer test-only", "Content-Length": "2"},
+        body=b"{}",
+        method="POST",
+    )
+    instance.do_POST()
+    assert response(instance, 400) == {"state": "INVALID_REQUEST", "provider_calls": 0}
+    football_http.psycopg.connect.assert_not_called()
+    football_http.run_football_scheduler.assert_not_called()
 
 
 @pytest.mark.parametrize(
