@@ -26,12 +26,13 @@ def test_web_is_read_only_and_has_no_provider_or_http_dependency() -> None:
     assert "CRON_SECRET" in cron and "Bearer" in cron
 
 
-def test_db_adapter_enforces_read_only_transactions() -> None:
+def test_db_adapter_keeps_reads_read_only_and_limits_personal_mutations() -> None:
     source = (WEB / "lib" / "db.ts").read_text(encoding="utf-8")
+    upper = source.upper()
     assert "BEGIN READ ONLY" in source
-    assert "INSERT INTO" not in source.upper()
-    assert "UPDATE " not in source.upper()
-    assert "DELETE FROM" not in source.upper()
+    assert upper.count("INSERT INTO PERSONAL_WATCHLIST") == 1
+    assert upper.count("DELETE FROM PERSONAL_WATCHLIST") == 1
+    assert "UPDATE " not in upper
 
 
 def test_m10_fixture_render_reads_persisted_xi_and_never_acquires() -> None:

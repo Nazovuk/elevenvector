@@ -6,6 +6,28 @@ export interface DataEnvelope<T> {
   message: string | null;
 }
 
+export interface WatchlistItem {
+  fixtureId: string;
+  savedAt: string;
+  kickoffAt: string;
+  fixtureStatus: string;
+  competition: string;
+  homeTeam: string;
+  awayTeam: string;
+  resultFinality: string | null;
+  homeScore: number | null;
+  awayScore: number | null;
+  forecastAvailable: boolean;
+  supportState: string;
+  decisionState: string;
+}
+
+export interface WatchlistMutationResult {
+  fixtureExists: boolean;
+  changed: boolean;
+  saved: boolean;
+}
+
 export interface DailyFixture {
   id: string;
   kickoffAt: string;

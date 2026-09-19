@@ -64,7 +64,7 @@ def test_market_and_decision_filters_use_persisted_rows_only() -> None:
     assert "fetch(" not in markets + decisions + filters
 
 
-def test_web_is_server_read_only_and_has_no_public_secret_or_provider_route() -> None:
+def test_web_reads_remain_read_only_and_only_owner_watchlist_mutates() -> None:
     source = "\n".join(path.read_text(encoding="utf-8") for path in WEB.rglob("*.ts*"))
     assert "NEXT_PUBLIC_DATABASE" not in source
     assert "NEXT_PUBLIC_PROVIDER" not in source
@@ -78,3 +78,6 @@ def test_web_is_server_read_only_and_has_no_public_secret_or_provider_route() ->
     assert "provider" not in cron_source.lower() or "providerCalls" in cron_source
     assert "BEGIN READ ONLY" in read("lib/db.ts")
     assert "server-only" in read("lib/db.ts")
+    database = read("lib/db.ts").upper()
+    assert database.count("INSERT INTO PERSONAL_WATCHLIST") == 1
+    assert database.count("DELETE FROM PERSONAL_WATCHLIST") == 1

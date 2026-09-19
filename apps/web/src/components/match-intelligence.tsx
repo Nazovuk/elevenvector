@@ -26,6 +26,8 @@ import {
 import { boardQuery, boardView, fixtureUniverse, isOneXTwoMarket, largestDisagreement, matchHref, neighbourFixtures, orderedOneXTwo, todayHref } from "@/lib/product";
 import type { HistoryFixture, IntelligenceView } from "@/lib/types";
 import { buildWhyModel } from "@/lib/why";
+import { getOptionalWatchlistFixtureState } from "@/lib/watchlist";
+import { WatchlistControl } from "@/components/watchlist-control";
 
 type SearchParams = Record<string, string | string[] | undefined>;
 
@@ -53,8 +55,9 @@ export async function MatchIntelligence({ fixtureId, searchParams, embedded = fa
   const mode = parsedMode === "SHADOW" ? "SHADOW" : "PRODUCTION";
   const date = one(searchParams.date);
   const detailPromise = getFixtureDetail(fixtureId, mode);
+  const watchlistPromise = getOptionalWatchlistFixtureState(fixtureId);
   const boardPromise = date ? Promise.all([getDailyFixtures(date, mode, one(searchParams.horizon) === "1"), getTopSelections(mode, date, one(searchParams.horizon) === "1")]) : null;
-  const [detail, board] = await Promise.all([detailPromise, boardPromise]);
+  const [detail, board, watchlistState] = await Promise.all([detailPromise, boardPromise, watchlistPromise]);
   if (!detail.data) notFound();
   const data = detail.data;
   const { fixture, prediction, markets, intelligence, decisions, xi, context, schedule } = data;
@@ -81,7 +84,7 @@ export async function MatchIntelligence({ fixtureId, searchParams, embedded = fa
   return <article className={`match-intelligence ${embedded ? "match-intelligence-embedded" : "match-intelligence-page"}`}>
     <header className="intelligence-header">
       <div className="intelligence-kicker"><span>{fixture.competition}</span><time>{displayTime(fixture.kickoffAt)}</time><nav className="drawer-mode-control" aria-label="Fixture product mode"><Link href={matchHref(fixtureId, productionQuery) as Route} replace scroll={false} aria-current={mode === "PRODUCTION" ? "page" : undefined}>Production</Link><Link href={matchHref(fixtureId, shadowQuery) as Route} replace scroll={false} aria-current={mode === "SHADOW" ? "page" : undefined}>Shadow</Link></nav>{mode === "SHADOW" ? <span className="mode-shadow">Not production validated</span> : null}</div>
-      <div className="intelligence-title-row"><div><h1>{fixture.homeTeam} <span>—</span> {fixture.awayTeam}</h1><p>{decisionHeading(fixture.decisionState)} · {decisionDetail(fixture.decisionState)}</p></div>{!embedded ? <Link href={closeHref as Route}>← Today</Link> : null}</div>
+      <div className="intelligence-title-row"><div><h1>{fixture.homeTeam} <span>—</span> {fixture.awayTeam}</h1><p>{decisionHeading(fixture.decisionState)} · {decisionDetail(fixture.decisionState)}</p></div><div className="intelligence-owner-actions">{watchlistState ? <WatchlistControl fixtureId={fixtureId} saved={watchlistState.data} /> : null}{!embedded ? <Link href={closeHref as Route}>← Today</Link> : null}</div></div>
       <nav className="fixture-neighbours" aria-label="Fixture navigation">
         {neighbours.previous ? <Link href={matchHref(neighbours.previous.id, query) as Route} replace scroll={false} aria-label={`Previous match, ${neighbours.previous.homeTeam} versus ${neighbours.previous.awayTeam}`}>← Previous</Link> : <span aria-disabled="true">← Previous</span>}
         <span>{universe.length ? `${universe.findIndex((item) => item.id === fixtureId) + 1} / ${universe.length}` : "Direct view"}</span>

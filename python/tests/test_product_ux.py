@@ -109,7 +109,8 @@ def test_mode_queries_remain_registry_isolated_and_read_only() -> None:
     assert 'mode === "SHADOW" ? "CHALLENGER"' in db
     assert "comparison_scope = '${mode}'" in db
     assert "BEGIN READ ONLY" in db
-    assert "INSERT INTO" not in db.upper()
+    assert db.upper().count("INSERT INTO PERSONAL_WATCHLIST") == 1
+    assert db.upper().count("DELETE FROM PERSONAL_WATCHLIST") == 1
 
 
 def test_difference_selection_human_terms_and_compact_missing_states() -> None:

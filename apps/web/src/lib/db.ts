@@ -24,6 +24,8 @@ import type {
   SystemStatus,
   XiPlayerView,
   XiTeamView,
+  WatchlistItem,
+  WatchlistMutationResult,
 } from "@/lib/types";
 import { nextCanonicalSchedule } from "@/lib/format";
 
@@ -83,6 +85,28 @@ async function query<T extends QueryResultRow>(
       databaseState: "UNAVAILABLE",
       message: "Persisted ElevenVector data is temporarily unavailable",
     };
+  } finally {
+    client?.release();
+  }
+}
+
+async function mutate<T extends QueryResultRow>(
+  text: string,
+  values: readonly unknown[] = [],
+): Promise<T[]> {
+  const pool = getPool();
+  if (!pool) throw new Error("WATCHLIST_DATABASE_NOT_CONFIGURED");
+  let client: PoolClient | null = null;
+  try {
+    client = await pool.connect();
+    await client.query("BEGIN");
+    await client.query("SET LOCAL statement_timeout = '5s'");
+    const result = await client.query<T>(text, [...values]);
+    await client.query("COMMIT");
+    return result.rows;
+  } catch {
+    await client?.query("ROLLBACK").catch(() => undefined);
+    throw new Error("WATCHLIST_MUTATION_UNAVAILABLE");
   } finally {
     client?.release();
   }
@@ -178,6 +202,182 @@ export async function getActiveOwnerById(ownerId: string): Promise<ProductOwnerI
   return result.databaseState === "CONNECTED" && result.data.length === 1
     ? mapProductOwner(result.data[0])
     : null;
+}
+
+export const WATCHLIST_LIST_LIMIT = 50;
+
+interface WatchlistStateRow extends QueryResultRow {
+  saved: boolean;
+}
+
+interface WatchlistMutationRow extends QueryResultRow {
+  fixture_exists: boolean;
+  changed: boolean;
+  saved: boolean;
+}
+
+interface WatchlistItemRow extends QueryResultRow {
+  fixture_id: string;
+  saved_at: Date;
+  kickoff_at: Date;
+  fixture_status: string;
+  competition: string;
+  home_team: string;
+  away_team: string;
+  result_finality: string | null;
+  home_score: number | null;
+  away_score: number | null;
+  forecast_available: boolean;
+  support_state: string;
+  decision_state: string;
+}
+
+export async function getWatchlistFixtureState(
+  ownerId: string,
+  fixtureId: string,
+): Promise<DataEnvelope<boolean>> {
+  const result = await query<WatchlistStateRow>(
+    `SELECT EXISTS (
+       SELECT 1 FROM personal_watchlist
+        WHERE owner_id = $1::uuid AND fixture_id = $2::uuid
+     ) AS saved`,
+    [ownerId, fixtureId],
+  );
+  return { ...result, data: result.data[0]?.saved ?? false };
+}
+
+export async function saveWatchlistFixture(
+  ownerId: string,
+  fixtureId: string,
+): Promise<WatchlistMutationResult> {
+  const rows = await mutate<WatchlistMutationRow>(
+    `WITH canonical_fixture AS MATERIALIZED (
+       SELECT id FROM fixtures WHERE id = $2::uuid LIMIT 1
+     ), inserted AS (
+       INSERT INTO personal_watchlist(owner_id, fixture_id)
+       SELECT $1::uuid, id FROM canonical_fixture
+       ON CONFLICT (owner_id, fixture_id) DO NOTHING
+       RETURNING fixture_id
+     )
+     SELECT EXISTS (SELECT 1 FROM canonical_fixture) AS fixture_exists,
+            EXISTS (SELECT 1 FROM inserted) AS changed,
+            EXISTS (
+              SELECT 1 FROM personal_watchlist
+               WHERE owner_id = $1::uuid AND fixture_id = $2::uuid
+            ) AS saved`,
+    [ownerId, fixtureId],
+  );
+  const row = rows[0];
+  return {
+    fixtureExists: row?.fixture_exists ?? false,
+    changed: row?.changed ?? false,
+    saved: row?.saved ?? false,
+  };
+}
+
+export async function removeWatchlistFixture(
+  ownerId: string,
+  fixtureId: string,
+): Promise<WatchlistMutationResult> {
+  const rows = await mutate<WatchlistMutationRow>(
+    `WITH canonical_fixture AS MATERIALIZED (
+       SELECT id FROM fixtures WHERE id = $2::uuid LIMIT 1
+     ), removed AS (
+       DELETE FROM personal_watchlist
+        WHERE owner_id = $1::uuid AND fixture_id = $2::uuid
+       RETURNING fixture_id
+     )
+     SELECT EXISTS (SELECT 1 FROM canonical_fixture) AS fixture_exists,
+            EXISTS (SELECT 1 FROM removed) AS changed,
+            FALSE AS saved`,
+    [ownerId, fixtureId],
+  );
+  const row = rows[0];
+  return {
+    fixtureExists: row?.fixture_exists ?? false,
+    changed: row?.changed ?? false,
+    saved: false,
+  };
+}
+
+export async function getWatchlist(ownerId: string): Promise<DataEnvelope<WatchlistItem[]>> {
+  const result = await query<WatchlistItemRow>(
+    `SELECT watch.fixture_id::text, watch.created_at AS saved_at,
+            fixture.kickoff_at, fixture.fixture_status,
+            competition.canonical_name AS competition,
+            home.canonical_name AS home_team,
+            away.canonical_name AS away_team,
+            result.result_finality, result.home_score, result.away_score,
+            (prediction.id IS NOT NULL) AS forecast_available,
+            CASE
+              WHEN prediction.id IS NOT NULL THEN prediction.data_class
+              WHEN readiness.id IS NULL THEN 'EVIDENCE_UNAVAILABLE'
+              WHEN NOT readiness.core_ready THEN 'INSUFFICIENT_SUPPORT'
+              WHEN NOT readiness.priors_ready THEN 'COMPETITION_PRIOR_UNAVAILABLE'
+              ELSE readiness.data_class
+            END AS support_state,
+            COALESCE(decision.state, 'DECISION_UNAVAILABLE') AS decision_state
+       FROM personal_watchlist AS watch
+       JOIN fixtures AS fixture ON fixture.id = watch.fixture_id
+       JOIN competition_seasons AS season ON season.id = fixture.competition_season_id
+       JOIN competitions AS competition ON competition.id = season.competition_id
+       JOIN teams AS home ON home.id = fixture.home_team_id
+       JOIN teams AS away ON away.id = fixture.away_team_id
+       LEFT JOIN LATERAL (
+         SELECT current_result.result_finality, current_result.home_score, current_result.away_score
+           FROM fixture_current_results AS current_result
+          WHERE current_result.fixture_id = fixture.id
+          ORDER BY current_result.observed_at DESC, current_result.created_at DESC,
+                   current_result.id DESC
+          LIMIT 1
+       ) AS result ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT snapshot.id, snapshot.data_class
+           FROM prediction_snapshots AS snapshot
+          WHERE snapshot.fixture_id = fixture.id
+            AND snapshot.registry_role = 'CHALLENGER'
+          ORDER BY snapshot.prediction_timestamp DESC, snapshot.created_at DESC,
+                   snapshot.id DESC
+          LIMIT 1
+       ) AS prediction ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT state.id, state.data_class, state.core_ready, state.priors_ready
+           FROM fixture_feature_readiness AS state
+          WHERE state.fixture_id = fixture.id
+            AND state.evidence_cutoff <= CURRENT_TIMESTAMP
+          ORDER BY state.evidence_cutoff DESC, state.created_at DESC, state.id DESC
+          LIMIT 1
+       ) AS readiness ON TRUE
+       LEFT JOIN LATERAL (
+         SELECT snapshot.state
+           FROM decision_snapshots AS snapshot
+          WHERE snapshot.fixture_id = fixture.id AND snapshot.mode = 'SHADOW'
+          ORDER BY snapshot.decided_at DESC, snapshot.created_at DESC, snapshot.id DESC
+          LIMIT 1
+       ) AS decision ON TRUE
+      WHERE watch.owner_id = $1::uuid
+      ORDER BY watch.created_at DESC, watch.fixture_id DESC
+      LIMIT $2`,
+    [ownerId, WATCHLIST_LIST_LIMIT],
+  );
+  return {
+    ...result,
+    data: result.data.map((row) => ({
+      fixtureId: row.fixture_id,
+      savedAt: iso(row.saved_at),
+      kickoffAt: iso(row.kickoff_at),
+      fixtureStatus: row.fixture_status,
+      competition: row.competition,
+      homeTeam: row.home_team,
+      awayTeam: row.away_team,
+      resultFinality: row.result_finality,
+      homeScore: row.home_score,
+      awayScore: row.away_score,
+      forecastAvailable: row.forecast_available,
+      supportState: row.support_state,
+      decisionState: row.decision_state,
+    })),
+  };
 }
 
 function mapFixture(row: FixtureRow): DailyFixture {
