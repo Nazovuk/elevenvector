@@ -294,6 +294,11 @@ footer { display: flex; justify-content: space-between; padding: 18px max(24px, 
 .section-heading span { color: var(--faint); font-size: 10px; }
 .panel-body { min-width: 0; padding: 16px; }
 .panel-body p { overflow-wrap: anywhere; word-break: break-word; }
+.owner-access-panel { display: grid; gap: 14px; justify-items: start; }
+.owner-access-panel button { min-height: 42px; padding: 0 15px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-raised); color: var(--text); font: inherit; cursor: pointer; }
+.owner-access-panel button:hover { border-color: var(--muted); }
+.owner-access-panel button:focus-visible { outline: 2px solid var(--amber); outline-offset: 3px; }
+.owner-access-panel button:disabled { cursor: wait; opacity: .7; }
 .stack { display: grid; gap: 12px; }
 .two-column { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .cost-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }

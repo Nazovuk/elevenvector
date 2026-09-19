@@ -19,8 +19,10 @@ def test_web_is_read_only_and_has_no_provider_or_http_dependency() -> None:
     )
     assert all(marker not in source for marker in forbidden)
     routes = list((WEB / "app").rglob("route.ts"))
-    assert len(routes) == 1
-    cron = routes[0].read_text(encoding="utf-8")
+    cron_routes = [path for path in routes if "/api/cron/" in path.as_posix()]
+    assert len(cron_routes) == 1
+    assert any("/api/auth/[...nextauth]/route.ts" in path.as_posix() for path in routes)
+    cron = cron_routes[0].read_text(encoding="utf-8")
     assert "CRON_SECRET" in cron and "Bearer" in cron
 
 

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 
 const secondary = [
+  ["Owner access", "/owner"],
   ["System & data", "/system"],
   ["Usage & cost", "/cost"],
   ["Decision audit", "/decisions"],

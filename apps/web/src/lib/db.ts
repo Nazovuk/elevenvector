@@ -135,6 +135,51 @@ interface FixtureRow extends QueryResultRow {
   forecast_unavailable_reason: string | null;
 }
 
+interface ProductOwnerRow extends QueryResultRow {
+  id: string;
+  auth_provider: "github";
+  auth_subject: string;
+}
+
+export interface ProductOwnerIdentity {
+  id: string;
+  authProvider: "github";
+  authSubject: string;
+}
+
+function mapProductOwner(row: ProductOwnerRow): ProductOwnerIdentity {
+  return { id: row.id, authProvider: row.auth_provider, authSubject: row.auth_subject };
+}
+
+export async function getActiveOwnerByAuthIdentity(
+  authProvider: "github",
+  authSubject: string,
+): Promise<ProductOwnerIdentity | null> {
+  const result = await query<ProductOwnerRow>(
+    `SELECT id::text, auth_provider, auth_subject
+       FROM product_owners
+      WHERE auth_provider = $1 AND auth_subject = $2 AND is_active
+      LIMIT 1`,
+    [authProvider, authSubject],
+  );
+  return result.databaseState === "CONNECTED" && result.data.length === 1
+    ? mapProductOwner(result.data[0])
+    : null;
+}
+
+export async function getActiveOwnerById(ownerId: string): Promise<ProductOwnerIdentity | null> {
+  const result = await query<ProductOwnerRow>(
+    `SELECT id::text, auth_provider, auth_subject
+       FROM product_owners
+      WHERE id = $1 AND is_active
+      LIMIT 1`,
+    [ownerId],
+  );
+  return result.databaseState === "CONNECTED" && result.data.length === 1
+    ? mapProductOwner(result.data[0])
+    : null;
+}
+
 function mapFixture(row: FixtureRow): DailyFixture {
   return {
     id: row.id,
