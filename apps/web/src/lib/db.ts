@@ -140,6 +140,7 @@ interface FixtureRow extends QueryResultRow {
   market_freshness: string | null;
   decision_state: string | null;
   decision_mode: string | null;
+  decision_snapshot_id: string | null;
   reason_codes: unknown;
   feq: unknown;
   baq: unknown;
@@ -397,6 +398,7 @@ function mapFixture(row: FixtureRow): DailyFixture {
     marketFreshness: row.market_freshness,
     decisionState: row.decision_state ?? "NO_DECISION",
     decisionMode: row.decision_mode,
+    decisionSnapshotId: row.decision_snapshot_id,
     reasonCodes: stringArray(row.reason_codes),
     feq: numberOrNull(row.feq),
     baq: numberOrNull(row.baq),
@@ -484,6 +486,7 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
          market.odds AS market_odds,
          market.fair_probabilities AS market_fair_probabilities,
          market.observed_at AS market_observed_at,
+         decision.id AS decision_snapshot_id,
          decision.state AS decision_state, decision.mode AS decision_mode,
          decision.reason_codes, decision.feq, decision.baq
          , market.freshness_state IS NOT NULL AS market_available
@@ -601,7 +604,7 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
     ORDER BY prediction_timestamp DESC, created_at DESC LIMIT 1
   ) AS context ON TRUE
   LEFT JOIN LATERAL (
-    SELECT state, mode, reason_codes, feq, baq
+    SELECT id, state, mode, reason_codes, feq, baq
     FROM decision_snapshots
     WHERE fixture_id = fixture.id AND mode = '${mode}'
       AND ((prediction.id IS NOT NULL AND prediction_snapshot_id = prediction.id)
@@ -747,6 +750,14 @@ interface DecisionRow extends QueryResultRow {
   robustness_tier: string;
   feq: unknown;
   baq: unknown;
+  baq_component_status?: string | null;
+  baq_policy_version?: string | null;
+  baq_component_schema_version?: string | null;
+  baq_components?: unknown;
+  baq_weighted_score?: unknown;
+  baq_reason_codes?: unknown;
+  baq_cap_reason_codes?: unknown;
+  baq_unavailable_reason?: string | null;
   is_primary: boolean;
   rank: number | null;
   decision_policy_version: string;
@@ -763,6 +774,10 @@ interface DecisionRow extends QueryResultRow {
 }
 
 function mapDecision(row: DecisionRow): DecisionView {
+  const componentStatus = row.baq_component_status ?? "LEGACY_COMPONENTS_UNAVAILABLE";
+  const components = componentStatus === "COMPONENT_AWARE" && row.baq_components && typeof row.baq_components === "object" && !Array.isArray(row.baq_components)
+    ? Object.fromEntries(Object.entries(row.baq_components).map(([key, value]) => [key, Number(value)]))
+    : null;
   return {
     id: row.id,
     fixtureId: row.fixture_id,
@@ -777,6 +792,16 @@ function mapDecision(row: DecisionRow): DecisionView {
     robustnessTier: row.robustness_tier,
     feq: numberOrNull(row.feq),
     baq: Number(row.baq),
+    baqEvidence: {
+      status: componentStatus as DecisionView["baqEvidence"]["status"],
+      policyVersion: row.baq_policy_version ?? null,
+      componentSchemaVersion: row.baq_component_schema_version ?? null,
+      components,
+      weightedScore: numberOrNull(row.baq_weighted_score),
+      reasonCodes: stringArray(row.baq_reason_codes),
+      capReasonCodes: stringArray(row.baq_cap_reason_codes),
+      unavailableReason: row.baq_unavailable_reason ?? null,
+    },
     primary: row.is_primary,
     rank: row.rank,
     policyVersion: row.decision_policy_version,
@@ -800,6 +825,10 @@ const DECISION_SELECT = `
          decision.market, decision.outcome, decision.mode,
          decision.state, decision.reason_codes, decision.robustness_tier,
          decision.feq, decision.baq, decision.is_primary, decision.rank,
+         decision.baq_component_status, decision.baq_policy_version,
+         decision.baq_component_schema_version, decision.baq_components,
+         decision.baq_weighted_score, decision.baq_reason_codes,
+         decision.baq_cap_reason_codes, decision.baq_unavailable_reason,
          decision.decision_policy_version, decision.decided_at,
          decision.previous_decision_id, decision.model_probability,
          decision.market_fair_probability, decision.offered_odds, decision.edge,

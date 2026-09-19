@@ -24,7 +24,7 @@ import {
   resultLabel,
 } from "@/lib/format";
 import { boardQuery, boardView, fixtureUniverse, isOneXTwoMarket, largestDisagreement, matchHref, neighbourFixtures, orderedOneXTwo, todayHref } from "@/lib/product";
-import type { HistoryFixture, IntelligenceView } from "@/lib/types";
+import type { DecisionView, HistoryFixture, IntelligenceView } from "@/lib/types";
 import { buildWhyModel } from "@/lib/why";
 import { getOptionalWatchlistFixtureState } from "@/lib/watchlist";
 import { WatchlistControl } from "@/components/watchlist-control";
@@ -50,6 +50,37 @@ function comparisonClass(value: IntelligenceView, largestId: string | undefined,
   return "";
 }
 
+const BAQ_COMPONENT_LABELS = [
+  ["bookmaker_confirmation", "Bookmaker confirmation"],
+  ["quote_freshness", "Quote freshness"],
+  ["market_completeness", "Market completeness"],
+  ["market_identity", "Market identity"],
+  ["provider_consistency", "Provider consistency"],
+  ["prediction_quote_timestamp_integrity", "Prediction/quote timing integrity"],
+] as const;
+
+const BAQ_CAP_LABELS: Record<string, string> = {
+  WH_NOT_CONFIRMED: "Bookmaker confirmation limited the final BAQ.",
+  MARKET_STALE: "Quote freshness limited the final BAQ.",
+  MARKET_MAPPING_UNRESOLVED: "Unresolved market identity set the final BAQ to zero.",
+  MARKET_CONFLICTED: "Conflicting provider evidence limited the final BAQ.",
+  TIMESTAMP_INTEGRITY_FAILURE: "Prediction/quote timing failure set the final BAQ to zero.",
+};
+
+function BaqBreakdown({ decision }: { decision: DecisionView | null }) {
+  if (!decision) return <div className="baq-unavailable"><strong>Market evidence quality</strong><span>No decision snapshot is available.</span></div>;
+  const evidence = decision.baqEvidence;
+  return <details className="baq-breakdown">
+    <summary>Market evidence quality <span>{Math.round(decision.baq)} / 100</span></summary>
+    {evidence.status === "COMPONENT_AWARE" && evidence.components ? <div className="baq-breakdown-body">
+      <div className="baq-score-context"><span>Weighted evidence <strong>{Math.round(evidence.weightedScore ?? decision.baq)} / 100</strong></span><span>Final BAQ <strong>{Math.round(decision.baq)} / 100</strong></span></div>
+      <dl>{BAQ_COMPONENT_LABELS.map(([key, label]) => { const value = evidence.components?.[key]; return <div key={key}><dt>{label}</dt><dd>{typeof value === "number" ? `${Math.round(value)} / 100` : "Unavailable"}</dd></div>; })}</dl>
+      {evidence.capReasonCodes.length ? <div className="baq-cap-note"><strong>Governed cap applied</strong>{evidence.capReasonCodes.map((reason) => <span key={reason}>{BAQ_CAP_LABELS[reason] ?? reason}</span>)}</div> : <p className="baq-cap-clear">No governed BAQ cap changed the weighted result.</p>}
+      <small>BAQ describes market evidence quality. It is not validated predictive confidence.</small>
+    </div> : <div className="baq-unavailable"><strong>Component breakdown unavailable</strong><span>{evidence.status === "LEGACY_COMPONENTS_UNAVAILABLE" ? "This historical decision snapshot predates component persistence." : evidence.unavailableReason ?? "The decision snapshot records a canonical unavailable state."}</span><small>The aggregate BAQ remains valid; missing components are not treated as zero.</small></div>}
+  </details>;
+}
+
 export async function MatchIntelligence({ fixtureId, searchParams, embedded = false }: { fixtureId: string; searchParams: SearchParams; embedded?: boolean }) {
   const parsedMode = productMode(one(searchParams.mode));
   const mode = parsedMode === "SHADOW" ? "SHADOW" : "PRODUCTION";
@@ -63,7 +94,7 @@ export async function MatchIntelligence({ fixtureId, searchParams, embedded = fa
   const { fixture, prediction, markets, intelligence, decisions, xi, context, schedule } = data;
   const comparisons = orderedOneXTwo(intelligence);
   const largest = largestDisagreement(comparisons);
-  const latestDecision = decisions.at(-1) ?? null;
+  const latestDecision = decisions.find((decision) => decision.id === fixture.decisionSnapshotId) ?? null;
   const ranked = board?.[1].data.find((item) => item.fixtureId === fixtureId) ?? null;
   const rankedComparison = ranked ? comparisons.find((item) => item.market === ranked.market && item.outcome === ranked.outcome) ?? null : null;
   const query = boardQuery(searchParams);
@@ -121,7 +152,7 @@ export async function MatchIntelligence({ fixtureId, searchParams, embedded = fa
       {ranked && largest && ranked.outcome !== largest.outcome ? <p className="comparison-note"><strong>Ranked opportunity:</strong> {outcomeLabel(ranked.outcome)} {formatEdgePp(ranked.edge === null ? null : ranked.edge * 100)} · distinct from largest absolute disagreement, {outcomeLabel(largest.outcome)} {formatEdgePp(largest.edgePp)}.</p> : null}
     </section>
 
-    <section className="intelligence-section evidence-section"><div className="intelligence-section-heading"><div><span className="section-label">Evidence quality</span><h2>Separate evidence channels</h2></div><strong>{decisionLabel(fixture.decisionState)}</strong></div><div className="evidence-grid"><QualityBar label="Football evidence" value={fixture.feq} kind="FEQ"/><QualityBar label="Market evidence" value={fixture.baq} kind="BAQ"/></div></section>
+    <section className="intelligence-section evidence-section"><div className="intelligence-section-heading"><div><span className="section-label">Evidence quality</span><h2>Separate evidence channels</h2></div><strong>{decisionLabel(fixture.decisionState)}</strong></div><div className="evidence-grid"><QualityBar label="Football evidence" value={fixture.feq} kind="FEQ"/><QualityBar label="Market evidence" value={fixture.baq} kind="BAQ"/></div><BaqBreakdown decision={latestDecision}/></section>
 
     <section className="intelligence-section team-intelligence"><div className="intelligence-section-heading"><div><span className="section-label">Team intelligence</span><h2>Recent form and schedule</h2></div><span>Context only unless marked otherwise</span></div><div className="team-history-grid"><History team={fixture.homeTeam} items={data.homeHistory}/><History team={fixture.awayTeam} items={data.awayHistory}/></div><div className="compact-row"><strong>H2H</strong><span>{data.h2h.length ? `${data.h2h.length} canonical meeting${data.h2h.length === 1 ? "" : "s"}` : "No canonical meetings"}</span></div><div className="schedule-grid"><div><strong>{fixture.homeTeam}</strong><span>Previous {data.homeHistory[0]?.opponent ?? "not available"}</span><span>Rest {schedule?.home.restDays ?? "—"} days</span><span>Next {data.homeNext[0]?.opponent ?? "not available"}</span></div><div><strong>{fixture.awayTeam}</strong><span>Previous {data.awayHistory[0]?.opponent ?? "not available"}</span><span>Rest {schedule?.away.restDays ?? "—"} days</span><span>Next {data.awayNext[0]?.opponent ?? "not available"}</span></div></div></section>
 

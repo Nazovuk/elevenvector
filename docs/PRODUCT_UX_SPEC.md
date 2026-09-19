@@ -727,7 +727,7 @@ Classification:
 | Ranked positive opportunity | existing Top/decision read | Yes | No math change | Merge rank into fixture card | B |
 | FEQ/BAQ aggregate | decision/prediction snapshots | Yes for compared fixtures | No | Bands and plain labels | A |
 | Full FEQ component detail | M4 partial FEQ JSON; M10/M11 states | Partial | No schema for partial display | Compose only persisted components | B/C |
-| Full six-part BAQ breakdown | policy computes score; components not persisted/read | No | Future persistence/read contract | Do not fabricate breakdown | D |
+| Full six-part BAQ breakdown | decision snapshot component evidence | New component-aware snapshots; legacy explicitly unavailable | Additive M13.100 snapshot columns | Bounded snapshot-coherent disclosure; never reconstruct legacy components | A/C |
 | Decision state/reasons | decision snapshots | 27 Shadow rows | No | Human terminology and one primary reason | A |
 | Decision history | immutable decision snapshots | Yes | No | Move to audit/provenance | A |
 | Forecast unavailable reason | feature route/window/artifact checks | Yes | No | Compact plain-language reason | A |

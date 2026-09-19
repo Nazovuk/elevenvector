@@ -255,7 +255,7 @@ Betting Actionability Quality contains:
 - market_completeness: 0.15
 - market_identity: 0.20
 - provider_consistency: 0.10
-- timestamp_integrity: 0.10
+- prediction_quote_timestamp_integrity: 0.10
 
 ## 16. BAQ hard rules
 

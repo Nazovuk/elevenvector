@@ -3,11 +3,13 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from itertools import product
 from uuid import UUID, uuid4
 
 import pytest
 
 from elevenvector_quantitative.decision import (
+    BAQ_COMPONENT_KEYS,
     MAX_PRIMARY_SELECTIONS,
     CandidateEvidence,
     CompetitionIdentity,
@@ -33,6 +35,7 @@ from elevenvector_quantitative.decision import (
     plan_s2_enrichment,
     rank_betting_opportunities,
     rank_forecast_confidence,
+    reconcile_baq,
     run_daily_pipeline,
     screen_recall,
     screen_s1,
@@ -197,6 +200,9 @@ def test_s2_quota_reserve_blocks_scarce_request() -> None:
 def test_baq_is_separate_and_hard_blocks_market_defects() -> None:
     good = good_baq()
     assert good.score == 100
+    assert tuple(good.components) == BAQ_COMPONENT_KEYS
+    assert good.weighted_score == 100
+    assert good.cap_reasons == ()
     stale = assess_baq(
         evidence_state=WilliamHillEvidenceState.ASSUMED,
         freshness_state=FreshnessState.STALE,
@@ -207,8 +213,71 @@ def test_baq_is_separate_and_hard_blocks_market_defects() -> None:
         overround_valid=False,
     )
     assert stale.score == 0
+    assert stale.weighted_score == 0
     assert ReasonCode.WH_NOT_CONFIRMED in stale.blockers
     assert ReasonCode.TIMESTAMP_INTEGRITY_FAILURE in stale.blockers
+    assert stale.cap_reasons == (
+        ReasonCode.WH_NOT_CONFIRMED,
+        ReasonCode.MARKET_STALE,
+        ReasonCode.MARKET_MAPPING_UNRESOLVED,
+        ReasonCode.MARKET_CONFLICTED,
+        ReasonCode.TIMESTAMP_INTEGRITY_FAILURE,
+    )
+
+
+def test_baq_reconciliation_rejects_unknown_non_finite_and_out_of_range_components() -> None:
+    assessment = good_baq()
+    assert reconcile_baq(assessment.components, assessment.blockers) == (100, 100, ())
+    for components in (
+        {**assessment.components, "unknown": 10.0},
+        {**assessment.components, "quote_freshness": float("nan")},
+        {**assessment.components, "market_identity": 101.0},
+    ):
+        with pytest.raises(DecisionError):
+            reconcile_baq(components, assessment.blockers)
+
+
+def test_baq_v1_outputs_are_unchanged_across_all_policy_inputs() -> None:
+    for evidence_state, freshness, completion, identity, consistency, timing, overround in product(
+        WilliamHillEvidenceState,
+        FreshnessState,
+        CompletionState,
+        (False, True),
+        EvidenceQualityState,
+        (False, True),
+        (False, True),
+    ):
+        result = assess_baq(
+            evidence_state=evidence_state,
+            freshness_state=freshness,
+            completion_state=completion,
+            identity_valid=identity,
+            consistency_state=consistency,
+            timestamp_integrity=timing,
+            overround_valid=overround,
+        )
+        expected = sum(
+            result.components[key] * weight
+            for key, weight in {
+                "bookmaker_confirmation": 0.20,
+                "quote_freshness": 0.25,
+                "market_completeness": 0.15,
+                "market_identity": 0.20,
+                "provider_consistency": 0.10,
+                "prediction_quote_timestamp_integrity": 0.10,
+            }.items()
+        )
+        if evidence_state is not WilliamHillEvidenceState.CONFIRMED:
+            expected = min(expected, 50)
+        if freshness not in {FreshnessState.FRESH, FreshnessState.AGING}:
+            expected = min(expected, 40)
+        if not identity:
+            expected = 0
+        if consistency is EvidenceQualityState.CONFLICTED:
+            expected = min(expected, 60)
+        if not timing:
+            expected = 0
+        assert result.score == round(expected, 6)
 
 
 @pytest.mark.parametrize(

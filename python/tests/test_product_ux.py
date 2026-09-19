@@ -155,6 +155,26 @@ def test_drawer_top_is_one_decision_cockpit_with_one_action_to_why() -> None:
     assert 'id="why-model"' in detail
 
 
+def test_baq_breakdown_is_snapshot_linked_truthful_and_accessible() -> None:
+    detail = read("components/match-intelligence.tsx")
+    database = read("lib/db.ts")
+    styles = read("app/globals.css")
+    assert "decision.id === fixture.decisionSnapshotId" in detail
+    assert "BAQ_COMPONENT_LABELS" in detail
+    assert "Prediction/quote timing integrity" in detail
+    assert "Component breakdown unavailable" in detail
+    assert "predates component persistence" in detail
+    assert "missing components are not treated as zero" in detail
+    assert "It is not validated predictive confidence" in detail
+    assert "Governed cap applied" in detail
+    assert '<details className="baq-breakdown">' in detail
+    assert "baq_component_status" in database
+    assert "baq_components" in database
+    assert "LIMIT 100" in database
+    assert ".baq-breakdown > summary" in styles
+    assert ":focus-visible" in styles
+
+
 def test_rendering_has_no_provider_acquisition_or_client_secret() -> None:
     source = "\n".join(path.read_text(encoding="utf-8") for path in WEB.rglob("*.ts*"))
     assert "NEXT_PUBLIC_DATABASE" not in source

@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime
@@ -35,11 +36,28 @@ DAILY_FUNNEL_POLICY_VERSION = "daily-funnel-v1.0.0-provisional"
 DECISION_POLICY_VERSION = "decision-v1.0.0-provisional-research"
 RANKING_POLICY_VERSION = "decision-ranking-v1.0.0-lexicographic"
 BAQ_POLICY_VERSION = "baq-v1.0.0"
-DECISION_SNAPSHOT_SCHEMA_VERSION = "decision-snapshot-v1.0.0"
+BAQ_COMPONENT_SCHEMA_VERSION = "baq-components-v1.0.0"
+DECISION_SNAPSHOT_SCHEMA_VERSION = "decision-snapshot-v1.1.0"
 COST_PLANNING_POLICY_VERSION = "cost-planning-v1.0.0-free-only"
 DECISION_RUN_SCHEMA_VERSION = "decision-run-v1.0.0"
 DECISION_NAMESPACE = UUID("192f5f35-af76-53a3-b130-d266a2d5eb50")
 MAX_PRIMARY_SELECTIONS = 5
+BAQ_COMPONENT_KEYS = (
+    "bookmaker_confirmation",
+    "quote_freshness",
+    "market_completeness",
+    "market_identity",
+    "provider_consistency",
+    "prediction_quote_timestamp_integrity",
+)
+BAQ_COMPONENT_WEIGHTS = {
+    "bookmaker_confirmation": 0.20,
+    "quote_freshness": 0.25,
+    "market_completeness": 0.15,
+    "market_identity": 0.20,
+    "provider_consistency": 0.10,
+    "prediction_quote_timestamp_integrity": 0.10,
+}
 
 
 class DecisionError(ValueError):
@@ -407,6 +425,46 @@ class BAQAssessment:
     components: dict[str, float]
     blockers: tuple[ReasonCode, ...]
     policy_version: str = BAQ_POLICY_VERSION
+    weighted_score: float | None = None
+    cap_reasons: tuple[ReasonCode, ...] = ()
+
+
+def _validate_baq_components(components: dict[str, float]) -> None:
+    if set(components) != set(BAQ_COMPONENT_KEYS):
+        raise DecisionError("BAQ components must contain exactly the canonical six keys")
+    if any(
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(float(value))
+        or not 0 <= float(value) <= 100
+        for value in components.values()
+    ):
+        raise DecisionError("BAQ component values must be finite numbers from 0 to 100")
+
+
+def reconcile_baq(
+    components: dict[str, float], blockers: tuple[ReasonCode, ...]
+) -> tuple[float, float, tuple[ReasonCode, ...]]:
+    """Apply the single canonical BAQ v1 aggregation and hard-cap policy."""
+
+    _validate_baq_components(components)
+    weighted = sum(
+        float(components[key]) * BAQ_COMPONENT_WEIGHTS[key] for key in BAQ_COMPONENT_KEYS
+    )
+    score = weighted
+    cap_reasons: list[ReasonCode] = []
+    caps = (
+        (ReasonCode.WH_NOT_CONFIRMED, 50.0),
+        (ReasonCode.MARKET_STALE, 40.0),
+        (ReasonCode.MARKET_MAPPING_UNRESOLVED, 0.0),
+        (ReasonCode.MARKET_CONFLICTED, 60.0),
+        (ReasonCode.TIMESTAMP_INTEGRITY_FAILURE, 0.0),
+    )
+    for reason, cap in caps:
+        if reason in blockers:
+            score = min(score, cap)
+            cap_reasons.append(reason)
+    return round(weighted, 6), round(score, 6), tuple(cap_reasons)
 
 
 def assess_baq(
@@ -434,36 +492,30 @@ def assess_baq(
             EvidenceQualityState.CONFLICTED: 0.0,
             EvidenceQualityState.INCOMPLETE: 0.0,
         }[consistency_state],
-        "timestamp_integrity": 100.0 if timestamp_integrity else 0.0,
+        "prediction_quote_timestamp_integrity": 100.0 if timestamp_integrity else 0.0,
     }
-    weights = {
-        "bookmaker_confirmation": 0.20,
-        "quote_freshness": 0.25,
-        "market_completeness": 0.15,
-        "market_identity": 0.20,
-        "provider_consistency": 0.10,
-        "timestamp_integrity": 0.10,
-    }
-    score = sum(components[key] * weights[key] for key in weights)
     blockers: list[ReasonCode] = []
     if evidence_state is not WilliamHillEvidenceState.CONFIRMED:
-        score = min(score, 50.0)
         blockers.append(ReasonCode.WH_NOT_CONFIRMED)
     if freshness_state not in {FreshnessState.FRESH, FreshnessState.AGING}:
-        score = min(score, 40.0)
         blockers.append(ReasonCode.MARKET_STALE)
     if completion_state is not CompletionState.COMPLETE or not overround_valid:
         blockers.append(ReasonCode.MARKET_INCOMPLETE)
     if not identity_valid:
-        score = 0.0
         blockers.append(ReasonCode.MARKET_MAPPING_UNRESOLVED)
     if consistency_state is EvidenceQualityState.CONFLICTED:
-        score = min(score, 60.0)
         blockers.append(ReasonCode.MARKET_CONFLICTED)
     if not timestamp_integrity:
-        score = 0.0
         blockers.append(ReasonCode.TIMESTAMP_INTEGRITY_FAILURE)
-    return BAQAssessment(round(score, 6), components, tuple(dict.fromkeys(blockers)))
+    canonical_blockers = tuple(dict.fromkeys(blockers))
+    weighted, score, cap_reasons = reconcile_baq(components, canonical_blockers)
+    return BAQAssessment(
+        score,
+        components,
+        canonical_blockers,
+        weighted_score=weighted,
+        cap_reasons=cap_reasons,
+    )
 
 
 @dataclass(frozen=True)
@@ -555,6 +607,12 @@ class DecisionSnapshot:
     previous_decision_id: UUID | None
     created_at: datetime
     content_hash: str
+    baq_policy_version: str = BAQ_POLICY_VERSION
+    baq_component_schema_version: str = BAQ_COMPONENT_SCHEMA_VERSION
+    baq_components: dict[str, float] = field(default_factory=dict)
+    baq_weighted_score: float | None = None
+    baq_reason_codes: tuple[ReasonCode, ...] = ()
+    baq_cap_reason_codes: tuple[ReasonCode, ...] = ()
     schema_version: str = DECISION_SNAPSHOT_SCHEMA_VERSION
 
 
@@ -675,6 +733,15 @@ def evaluate_candidate(
         "state": state.value,
         "reasons": [reason.value for reason in reasons],
         "robustness": robustness.value,
+        "baq": {
+            "aggregate": evidence.baq.score,
+            "weighted": evidence.baq.weighted_score,
+            "policy": evidence.baq.policy_version,
+            "component_schema": BAQ_COMPONENT_SCHEMA_VERSION,
+            "components": evidence.baq.components,
+            "reasons": [reason.value for reason in evidence.baq.blockers],
+            "cap_reasons": [reason.value for reason in evidence.baq.cap_reasons],
+        },
         "as_of": as_of.isoformat(),
         "previous_decision_id": str(evidence.previous_decision_id)
         if evidence.previous_decision_id
@@ -712,6 +779,12 @@ def evaluate_candidate(
         previous_decision_id=evidence.previous_decision_id,
         created_at=as_of,
         content_hash=digest,
+        baq_policy_version=evidence.baq.policy_version,
+        baq_component_schema_version=BAQ_COMPONENT_SCHEMA_VERSION,
+        baq_components=dict(evidence.baq.components),
+        baq_weighted_score=evidence.baq.weighted_score,
+        baq_reason_codes=evidence.baq.blockers,
+        baq_cap_reason_codes=evidence.baq.cap_reasons,
     )
 
 
@@ -1114,7 +1187,22 @@ class DecisionService:
         return run
 
     def persist_decision(self, run_id: UUID, decision: DecisionSnapshot) -> DecisionSnapshot:
-        self.connection.execute(
+        if decision.baq_policy_version != BAQ_POLICY_VERSION:
+            raise DecisionError("unsupported BAQ policy version")
+        if decision.baq_component_schema_version != BAQ_COMPONENT_SCHEMA_VERSION:
+            raise DecisionError("unsupported BAQ component schema version")
+        weighted, score, cap_reasons = reconcile_baq(
+            decision.baq_components, decision.baq_reason_codes
+        )
+        if decision.baq_weighted_score is None or not math.isclose(
+            decision.baq_weighted_score, weighted, abs_tol=1e-6
+        ):
+            raise DecisionError("persisted BAQ weighted score does not reconcile")
+        if not math.isclose(decision.baq, score, abs_tol=1e-6):
+            raise DecisionError("persisted BAQ aggregate does not reconcile")
+        if decision.baq_cap_reason_codes != cap_reasons:
+            raise DecisionError("persisted BAQ cap metadata does not reconcile")
+        inserted = self.connection.execute(
             """INSERT INTO decision_snapshots (
                 id, run_id, schema_version, fixture_id, market, outcome,
                 prediction_snapshot_id, market_intelligence_snapshot_id,
@@ -1122,12 +1210,16 @@ class DecisionService:
                 prediction_stage,
                 feq, baq, model_probability, market_fair_probability, offered_odds, edge,
                 expected_value, odds_break_even, odds_required, is_primary, correlation_group,
-                rank, rank_tier, near_tie, previous_decision_id, decided_at, content_hash
+                rank, rank_tier, near_tie, previous_decision_id, decided_at, content_hash,
+                baq_component_status, baq_policy_version, baq_component_schema_version,
+                baq_components, baq_weighted_score, baq_reason_codes, baq_cap_reason_codes
             ) VALUES (
                 %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
-                %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s
+                %s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,
+                'COMPONENT_AWARE',%s,%s,%s,%s,%s,%s
             )
-            ON CONFLICT (content_hash) DO NOTHING""",
+            ON CONFLICT (content_hash) DO NOTHING
+            RETURNING id""",
             (
                 decision.id,
                 run_id,
@@ -1161,8 +1253,34 @@ class DecisionService:
                 decision.previous_decision_id,
                 decision.created_at,
                 decision.content_hash,
+                decision.baq_policy_version,
+                decision.baq_component_schema_version,
+                Jsonb(decision.baq_components),
+                decision.baq_weighted_score,
+                Jsonb([reason.value for reason in decision.baq_reason_codes]),
+                Jsonb([reason.value for reason in decision.baq_cap_reason_codes]),
             ),
-        )
+        ).fetchone()
+        if inserted is None:
+            stored = self.connection.execute(
+                """SELECT id, baq, baq_policy_version, baq_component_schema_version,
+                          baq_components, baq_weighted_score, baq_reason_codes,
+                          baq_cap_reason_codes
+                   FROM decision_snapshots WHERE content_hash=%s""",
+                (decision.content_hash,),
+            ).fetchone()
+            expected = (
+                decision.id,
+                Decimal(str(decision.baq)),
+                decision.baq_policy_version,
+                decision.baq_component_schema_version,
+                decision.baq_components,
+                Decimal(str(decision.baq_weighted_score)),
+                [reason.value for reason in decision.baq_reason_codes],
+                [reason.value for reason in decision.baq_cap_reason_codes],
+            )
+            if stored != expected:
+                raise DecisionError("conflicting BAQ evidence for immutable decision snapshot")
         return decision
 
     def persist_cost_summary(self, run_id: UUID, summary: ProviderCostSummary) -> None:

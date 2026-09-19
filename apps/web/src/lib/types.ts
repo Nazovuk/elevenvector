@@ -44,6 +44,7 @@ export interface DailyFixture {
   marketFreshness: string | null;
   decisionState: string;
   decisionMode: string | null;
+  decisionSnapshotId: string | null;
   reasonCodes: string[];
   feq: number | null;
   baq: number | null;
@@ -203,6 +204,16 @@ export interface DecisionView {
   robustnessTier: string;
   feq: number | null;
   baq: number;
+  baqEvidence: {
+    status: "COMPONENT_AWARE" | "LEGACY_COMPONENTS_UNAVAILABLE" | "COMPONENTS_UNAVAILABLE_FOR_CANONICAL_REASON";
+    policyVersion: string | null;
+    componentSchemaVersion: string | null;
+    components: Record<string, number> | null;
+    weightedScore: number | null;
+    reasonCodes: string[];
+    capReasonCodes: string[];
+    unavailableReason: string | null;
+  };
   primary: boolean;
   rank: number | null;
   policyVersion: string;
