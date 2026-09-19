@@ -5,7 +5,7 @@ import { TodayControls } from "@/components/today-controls";
 import { EmptyState } from "@/components/ui";
 import { getChampionStatus, getDailyFixtures, getNextFixtureDate, getProductCoverage, getTopSelections } from "@/lib/db";
 import { filterFixtures, one, productMode, unique } from "@/lib/filters";
-import { displayTimestamp, formatCoveragePercent, isoDateInLondon } from "@/lib/format";
+import { displayDateRange, displayTimestamp, formatCoveragePercent, isoDateInLondon } from "@/lib/format";
 import { boardQuery, boardView, fixtureUniverse } from "@/lib/product";
 
 export const dynamic = "force-dynamic";
@@ -61,7 +61,7 @@ export default async function TodayPage({ searchParams }: { searchParams: Search
       <span>{fixtures.data.length} matches</span><i>·</i><span>{forecastCount} analysed</span><i>·</i><span>{whCount} market-priced</span><i>·</i><span>{opportunities.data.length} {mode.toLowerCase()} opportunities</span><i>·</i><span>£0.00</span>
     </div>
     <section className="horizon-summary" aria-label="Current horizon coverage">
-      <div className="horizon-summary-heading"><strong>{coverage.data.horizonLabel}</strong><span>Persisted evidence only</span></div>
+      <div className="horizon-summary-heading"><strong>Current governed horizon</strong><span>{displayDateRange(coverage.data.horizonStart, coverage.data.horizonEnd)} · persisted evidence only</span></div>
       <div className="horizon-coverage-grid">{Object.values(coverage.data.dimensions).slice(0, 4).map((item) => <div key={item.label}><span>{item.label}</span><strong>{item.covered ?? "—"} / {item.denominator ?? "—"}</strong><small>{formatCoveragePercent(item.percentage)}</small></div>)}</div>
       <div className="horizon-summary-meta"><span>Latest persisted refresh: {displayTimestamp(coverage.data.freshness.latestRefreshAt)}</span><span>Next scheduled opportunity: {displayTimestamp(coverage.data.scheduler.nextOpportunityAt)} UTC</span></div>
     </section>

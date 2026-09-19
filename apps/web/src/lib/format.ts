@@ -19,6 +19,11 @@ export function displayDate(value: string): string {
   }).format(new Date(`${value}T12:00:00Z`));
 }
 
+export function displayDateRange(start: string, end: string): string {
+  if (!start || !end) return "Date range unavailable";
+  return `${displayDate(start)} → ${displayDate(end)}`;
+}
+
 export function displayTime(value: string): string {
   return new Intl.DateTimeFormat("en-GB", {
     timeZone: APP_TIME_ZONE,

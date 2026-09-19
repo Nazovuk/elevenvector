@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import date, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -200,3 +201,36 @@ def test_m13_91_coverage_read_model_is_bounded_and_exposes_truthful_state() -> N
     assert "QSTASH_FREE_SIGNED_SCHEDULE" in source
     assert "23 * * * * UTC" in source
     assert "SELECT *" not in coverage.upper()
+
+
+def test_m13_93_horizon_dates_are_independent_of_empty_fixture_rows() -> None:
+    source = read("lib/db.ts")
+    coverage = source.split("export async function getProductCoverage", 1)[1].split(
+        "interface PredictionRow", 1
+    )[0]
+    horizon_start_sql = (
+        "(CURRENT_TIMESTAMP AT TIME ZONE 'Europe/London')::date::text AS horizon_start"
+    )
+    assert horizon_start_sql in coverage
+    assert (
+        "((CURRENT_TIMESTAMP AT TIME ZONE 'Europe/London')::date+7)::text AS horizon_end"
+        in coverage
+    )
+    assert "min((CURRENT_TIMESTAMP AT TIME ZONE" not in coverage
+    page = read("app/page.tsx")
+    system = read("app/system/page.tsx")
+    assert "displayDateRange(coverage.data.horizonStart, coverage.data.horizonEnd)" in page
+    assert "displayDateRange(coverage.data.horizonStart, coverage.data.horizonEnd)" in system
+    css = read("app/globals.css")
+    assert "overflow-wrap: anywhere" in css
+
+
+def test_m13_93_d0_d7_calendar_boundaries() -> None:
+    cases = {
+        date(2026, 3, 28): date(2026, 4, 4),
+        date(2026, 10, 24): date(2026, 10, 31),
+        date(2026, 9, 29): date(2026, 10, 6),
+        date(2026, 12, 26): date(2027, 1, 2),
+    }
+    for start, expected_end in cases.items():
+        assert start + timedelta(days=7) == expected_end

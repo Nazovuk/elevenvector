@@ -292,7 +292,8 @@ footer { display: flex; justify-content: space-between; padding: 18px max(24px, 
 .section-heading { min-height: 52px; display: flex; align-items: center; justify-content: space-between; padding: 0 16px; border-bottom: 1px solid var(--line-soft); }
 .section-heading h2 { margin: 0; font-size: 12px; text-transform: uppercase; letter-spacing: .07em; }
 .section-heading span { color: var(--faint); font-size: 10px; }
-.panel-body { padding: 16px; }
+.panel-body { min-width: 0; padding: 16px; }
+.panel-body p { overflow-wrap: anywhere; word-break: break-word; }
 .stack { display: grid; gap: 12px; }
 .two-column { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .cost-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
@@ -306,7 +307,7 @@ footer { display: flex; justify-content: space-between; padding: 18px max(24px, 
 .definition-row { display: grid; grid-template-columns: minmax(130px, .75fr) 1.25fr; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line-soft); font-size: 11px; }
 .definition-row:last-child { border: 0; }
 .definition-row dt { color: var(--faint); }
-.definition-row dd { margin: 0; text-align: right; color: #c4ccd2; }
+.definition-row dd { min-width: 0; margin: 0; text-align: right; color: #c4ccd2; overflow-wrap: anywhere; word-break: break-word; }
 .table-scroll, .table-wrap { overflow-x: auto; }
 .data-table, table { width: 100%; border-collapse: collapse; font-size: 11px; }
 th { padding: 10px 13px; border-bottom: 1px solid var(--line); color: var(--faint); text-align: left; text-transform: uppercase; letter-spacing: .06em; font-size: 8px; }

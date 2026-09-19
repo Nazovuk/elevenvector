@@ -860,7 +860,7 @@ export async function getProspectivePerformance(): Promise<DataEnvelope<Prospect
 export async function getProductCoverage(): Promise<DataEnvelope<ProductCoverage>> {
   const result = await query<{
     horizon_start: string;
-    horizon_end: Date;
+    horizon_end: string;
     upcoming_fixtures: string;
     shadow_forecasts: string;
     shadow_comparisons: string;
@@ -912,7 +912,7 @@ export async function getProductCoverage(): Promise<DataEnvelope<ProductCoverage
        ) prediction ON TRUE
        ${READINESS_JOINS}
      )
-     SELECT min((CURRENT_TIMESTAMP AT TIME ZONE 'Europe/London')::date)::text AS horizon_start,
+     SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/London')::date::text AS horizon_start,
        ((CURRENT_TIMESTAMP AT TIME ZONE 'Europe/London')::date+7)::text AS horizon_end,
        count(*)::text AS upcoming_fixtures, count(prediction_id)::text AS shadow_forecasts,
        count(*) FILTER (WHERE compared)::text AS shadow_comparisons,
