@@ -1155,7 +1155,12 @@ class DecisionService:
         self.connection = connection
 
     def persist_run(self, run: DailyDecisionRun) -> DailyDecisionRun:
-        self.connection.execute(
+        persisted, _ = self.persist_run_with_status(run)
+        return persisted
+
+    def persist_run_with_status(self, run: DailyDecisionRun) -> tuple[DailyDecisionRun, bool]:
+        """Persist one immutable daily run and report whether this call inserted it."""
+        inserted = self.connection.execute(
             """INSERT INTO daily_decision_runs (
                 id, schema_version, report_date, as_of, mode, pool_mode, s0_count,
                 s1_retained_count, s2_candidate_count, candidate_count, actionable_count,
@@ -1183,10 +1188,17 @@ class DecisionService:
                 COST_PLANNING_POLICY_VERSION,
                 run.content_hash,
             ),
-        )
-        return run
+        ).rowcount
+        return run, inserted == 1
 
     def persist_decision(self, run_id: UUID, decision: DecisionSnapshot) -> DecisionSnapshot:
+        persisted, _ = self.persist_decision_with_status(run_id, decision)
+        return persisted
+
+    def persist_decision_with_status(
+        self, run_id: UUID, decision: DecisionSnapshot
+    ) -> tuple[DecisionSnapshot, bool]:
+        """Persist one immutable decision and report whether this call inserted it."""
         if decision.baq_policy_version != BAQ_POLICY_VERSION:
             raise DecisionError("unsupported BAQ policy version")
         if decision.baq_component_schema_version != BAQ_COMPONENT_SCHEMA_VERSION:
@@ -1281,7 +1293,7 @@ class DecisionService:
             )
             if stored != expected:
                 raise DecisionError("conflicting BAQ evidence for immutable decision snapshot")
-        return decision
+        return decision, inserted is not None
 
     def persist_cost_summary(self, run_id: UUID, summary: ProviderCostSummary) -> None:
         digest = _hash({"run": str(run_id), "provider": summary.provider.value, "summary": summary})

@@ -96,6 +96,10 @@ def install_noop_phases(monkeypatch, calls, *, spend_before_far=False, debt_rema
         calls.append("features")
         return []
 
+    def decisions(connection, *args):
+        calls.append("decision")
+        return {"status": "NO_ELIGIBLE_FIXTURES", "continuation_required": False}
+
     def lifecycle(connection, *args, **kwargs):
         calls.append("lifecycle")
         if spend_before_far:
@@ -105,6 +109,7 @@ def install_noop_phases(monkeypatch, calls, *, spend_before_far=False, debt_rema
     monkeypatch.setattr(scheduler, "ingest_next_discovery_debt", debt)
     monkeypatch.setattr(scheduler, "discover", discover)
     monkeypatch.setattr(scheduler, "materialize", features)
+    monkeypatch.setattr(scheduler, "materialize_decisions", decisions)
     monkeypatch.setattr(scheduler, "refresh_results", lifecycle)
 
 
@@ -183,7 +188,9 @@ def test_budget_deferred_far_is_persisted_and_admitted_first_after_restart(datab
 
 def test_multiple_owed_phases_rotate_without_lifecycle_or_far_starvation(database, monkeypatch):
     with psycopg.connect(database, autocommit=True) as connection:
-        origin = previous_run(connection, ["debt", "near", "features", "lifecycle", "far"])
+        origin = previous_run(
+            connection, ["debt", "near", "features", "decision", "lifecycle", "far"]
+        )
         seed_service_debt(connection, origin, "lifecycle", 0)
         seed_service_debt(connection, origin, "far", 1)
 
@@ -270,14 +277,14 @@ def test_noop_phases_create_no_phantom_service_debt(database, monkeypatch):
         assert result["application_bytes"] <= 750_000
 
 
-def test_five_phase_fifo_bound_and_concurrent_claim_exclusion(database, monkeypatch):
+def test_six_phase_fifo_bound_and_concurrent_claim_exclusion(database, monkeypatch):
     with psycopg.connect(database, autocommit=True) as connection:
         origin = previous_run(connection, list(scheduler.CANONICAL_PHASES))
         for order, phase in enumerate(scheduler.CANONICAL_PHASES):
             seed_service_debt(connection, origin, phase, order)
         debts = scheduler.fairness_debts(connection)
         assert scheduler.prioritize_owed_phases([], debts) == list(scheduler.CANONICAL_PHASES)
-        assert len(debts) == scheduler.MAX_ELIGIBLE_PHASE_WAIT_CYCLES == 5
+        assert len(debts) == scheduler.MAX_ELIGIBLE_PHASE_WAIT_CYCLES == 6
 
     calls = []
     install_noop_phases(monkeypatch, calls, debt_remaining=False)
@@ -290,7 +297,7 @@ def test_five_phase_fifo_bound_and_concurrent_claim_exclusion(database, monkeypa
                 assert run(contender)["state"] == "SKIPPED_RUN_IN_PROGRESS"
                 assert contender.execute(
                     "SELECT count(*) FROM football_scheduler_phase_service_debts"
-                ).fetchone() == (5,)
+                ).fetchone() == (6,)
         finally:
             locked.execute("SELECT pg_advisory_unlock(hashtext(%s))", (scheduler.LOCK,))
 
@@ -321,6 +328,10 @@ def test_continuous_near_arrival_and_expensive_lifecycle_cannot_starve_far(datab
         calls_by_run[-1].append("features")
         return [{"state": "B3_SHADOW_CAPTURED"}]
 
+    def decisions(connection, *args):
+        calls_by_run[-1].append("decision")
+        return {"status": "NO_ELIGIBLE_FIXTURES", "continuation_required": False}
+
     def lifecycle(connection, *args, **kwargs):
         calls_by_run[-1].append("lifecycle")
         connection.football_budget["bytes"] = 600_000
@@ -329,6 +340,7 @@ def test_continuous_near_arrival_and_expensive_lifecycle_cannot_starve_far(datab
     monkeypatch.setattr(scheduler, "ingest_next_discovery_debt", debt)
     monkeypatch.setattr(scheduler, "discover", discover)
     monkeypatch.setattr(scheduler, "materialize", features)
+    monkeypatch.setattr(scheduler, "materialize_decisions", decisions)
     monkeypatch.setattr(scheduler, "refresh_results", lifecycle)
 
     far_cycles = []
@@ -349,7 +361,7 @@ def test_continuous_near_arrival_and_expensive_lifecycle_cannot_starve_far(datab
 
 def test_multichunk_service_stabilizes_continuous_bounded_arrival(database, monkeypatch):
     pages = [0]
-    opportunities = {phase: [] for phase in ("near", "features", "lifecycle", "far")}
+    opportunities = {phase: [] for phase in ("near", "features", "decision", "lifecycle", "far")}
     backlog = [100]
     cycle = 0
 
@@ -394,6 +406,11 @@ def test_multichunk_service_stabilizes_continuous_bounded_arrival(database, monk
         spend(connection, 100_000)
         return [{"state": "B3_SHADOW_CAPTURED"}]
 
+    def decisions(connection, *args):
+        opportunities["decision"].append(cycle)
+        spend(connection, 100_000)
+        return {"status": "NO_ELIGIBLE_FIXTURES", "continuation_required": False}
+
     def lifecycle(connection, *args, **kwargs):
         opportunities["lifecycle"].append(cycle)
         spend(connection, 100_000)
@@ -402,6 +419,7 @@ def test_multichunk_service_stabilizes_continuous_bounded_arrival(database, monk
     monkeypatch.setattr(scheduler, "ingest_next_discovery_debt", debt)
     monkeypatch.setattr(scheduler, "discover", discover)
     monkeypatch.setattr(scheduler, "materialize", features)
+    monkeypatch.setattr(scheduler, "materialize_decisions", decisions)
     monkeypatch.setattr(scheduler, "refresh_results", lifecycle)
 
     for cycle in range(1, 13):
@@ -418,7 +436,7 @@ def test_multichunk_service_stabilizes_continuous_bounded_arrival(database, monk
     assert backlog[-1] <= backlog[0]
     for values in opportunities.values():
         assert values
-        assert max(b - a for a, b in zip(values, values[1:])) <= 5
+        assert max(b - a for a, b in zip(values, values[1:])) <= 6
     with psycopg.connect(database, autocommit=True) as connection:
         assert (
             max((row["wait_cycles"] for row in scheduler.fairness_debts(connection)), default=0)

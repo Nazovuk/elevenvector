@@ -21,6 +21,7 @@ PHASE_ESTIMATES = {
     "debt": 300_000,
     "near": 180_000,
     "features": 220_000,
+    "decision": 64_000,
     "lifecycle": 180_000,
     "far": 180_000,
 }

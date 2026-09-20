@@ -176,6 +176,11 @@ def test_signed_http_path_persists_qstash_source_provider_free(monkeypatch):
         monkeypatch.setattr(scheduler, "materialize", lambda *args: [])
         monkeypatch.setattr(
             scheduler,
+            "materialize_decisions",
+            lambda *args: {"status": "NO_ELIGIBLE_FIXTURES", "continuation_required": False},
+        )
+        monkeypatch.setattr(
+            scheduler,
             "refresh_results",
             lambda *args, **kwargs: {"status": "BOUNDED_RUN_COMPLETE", "new_results": 0},
         )

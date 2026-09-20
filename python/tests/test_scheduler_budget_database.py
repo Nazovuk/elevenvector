@@ -315,7 +315,7 @@ def test_weekend_committed_continuation_resumes_without_duplicate_materializatio
                 counts == (len(targets), len(targets))
                 and result["state"] == "COMPLETE"
                 and {p for r in runs for p in r["phases"]}
-                == {"debt", "near", "far", "lifecycle", "features"}
+                == {"debt", "near", "far", "features", "decision", "lifecycle"}
             ):
                 break
     assert counts == (len(targets), len(targets))
@@ -325,8 +325,9 @@ def test_weekend_committed_continuation_resumes_without_duplicate_materializatio
         "debt",
         "near",
         "far",
-        "lifecycle",
         "features",
+        "decision",
+        "lifecycle",
     }
     expected_first = (stale["date"][:10], 0) if resume_phase == "legacy" else (str(now.date()), 300)
     assert transport.calls[0] == expected_first

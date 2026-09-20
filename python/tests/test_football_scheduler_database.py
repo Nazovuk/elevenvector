@@ -204,11 +204,19 @@ def test_run_phases_do_not_starve_and_overlap_lock(connection, monkeypatch):
     )
     monkeypatch.setattr(scheduler, "materialize", lambda *a: phases.append("features") or [])
     monkeypatch.setattr(
+        scheduler,
+        "materialize_decisions",
+        lambda *a: (
+            phases.append("decision")
+            or {"status": "NO_ELIGIBLE_FIXTURES", "continuation_required": False}
+        ),
+    )
+    monkeypatch.setattr(
         scheduler, "refresh_results", lambda *a, **kw: phases.append("lifecycle") or {}
     )
     result = scheduler.run_football_scheduler(connection, {"ELEVENVECTOR_CODE_COMMIT": "a" * 40})
     assert result["state"] == "COMPLETE"
-    assert phases == ["near", "features", "lifecycle", "far"]
+    assert phases == ["near", "features", "decision", "lifecycle", "far"]
     assert list(result["phases"])[0] == "debt"
     with psycopg.connect(os.environ["ELEVENVECTOR_DATABASE_URL"], autocommit=True) as other:
         other.execute("SELECT pg_advisory_lock(hashtext(%s))", (scheduler.LOCK,))
@@ -236,6 +244,14 @@ def test_failure_records_phase_and_next_run_prioritizes_lifecycle(connection, mo
     monkeypatch.setattr(scheduler, "discover", lambda *a, **kw: phases.append("discovery") or {})
     monkeypatch.setattr(scheduler, "materialize", lambda *a: phases.append("features") or [])
     monkeypatch.setattr(
+        scheduler,
+        "materialize_decisions",
+        lambda *a: (
+            phases.append("decision")
+            or {"status": "NO_ELIGIBLE_FIXTURES", "continuation_required": False}
+        ),
+    )
+    monkeypatch.setattr(
         scheduler, "refresh_results", lambda *a, **kw: phases.append("lifecycle") or {}
     )
     assert (
@@ -250,6 +266,16 @@ def test_failure_records_phase_and_next_run_prioritizes_lifecycle(connection, mo
 def test_two_canonical_runs_progress_discovery_features_and_lifecycle(connection, monkeypatch):
     from urllib.parse import parse_qs, urlsplit
 
+    monkeypatch.setattr(
+        scheduler,
+        "materialize_decisions",
+        lambda *_: {
+            "status": "NO_ELIGIBLE_FIXTURES",
+            "snapshots_inserted": 0,
+            "continuation_required": False,
+            "provider_calls": 0,
+        },
+    )
     target, future, _ = seed(connection, monkeypatch)
     now = datetime.now(UTC)
     today = now.date()

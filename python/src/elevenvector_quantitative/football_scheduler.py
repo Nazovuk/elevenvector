@@ -36,19 +36,28 @@ from .scheduler_budget import (
     RUNTIME_SAFETY_SECONDS,
     SchedulerYield,
     preflight,
+    runtime_atomic_section,
     runtime_preflight,
     runtime_remaining,
     size,
     start_budget,
 )
-from .shadow import ProspectiveValidity, StageSchedulePolicy, validate_prospective_prediction
+from .shadow import (
+    ProspectiveValidity,
+    ShadowService,
+    StageSchedulePolicy,
+    validate_prospective_prediction,
+)
 from .universe_population import build_fixture_population_plan, current_registry_version
 
-POLICY_VERSION = "football-scheduler-v1.5.0"
+POLICY_VERSION = "football-scheduler-v1.6.0"
 B3_HASH = "6a30f3881b638257b79874dfbca6b575fce87ae4cde7d43d93250b36bf4abf10"
 DISCOVERY_CALLS = 2
 LIFECYCLE_CALLS = 2
 FEATURE_LIMIT = 8
+DECISION_FIXTURE_LIMIT = 1
+DECISION_MAX_SNAPSHOTS = 7
+DECISION_PHASE_RUNTIME_SECONDS = 10
 GLOBAL_CALLS = 4
 RUN_SECONDS = 45
 NETWORK_DEADLINE_RESERVE_SECONDS = 5
@@ -66,8 +75,8 @@ FAIRNESS_DEFER_REASONS = frozenset(
     {"APPLICATION_BUDGET_CONTINUATION", "RUNTIME_BUDGET_CONTINUATION"}
 )
 FAIRNESS_RUNTIME_RESERVE_SECONDS = 10
-MAX_ELIGIBLE_PHASE_WAIT_CYCLES = 5
-CANONICAL_PHASES = ("debt", "near", "features", "lifecycle", "far")
+CANONICAL_PHASES = ("debt", "near", "features", "decision", "lifecycle", "far")
+MAX_ELIGIBLE_PHASE_WAIT_CYCLES = len(CANONICAL_PHASES)
 NETWORK_CAPABLE_PHASES = frozenset({"near", "lifecycle", "far"})
 DEBT_PHASE_PROVIDER_ROW_LIMIT = 100
 DEBT_PHASE_CHUNK_LIMIT = 12
@@ -80,8 +89,10 @@ def fairness_debts(connection):
            FROM football_scheduler_phase_service_debts
            WHERE scheduler_key=%s
            ORDER BY deferred_at,
-             array_position(ARRAY['debt','near','features','lifecycle','far']::text[],phase)
-           LIMIT 6""",
+             array_position(
+               ARRAY['debt','near','features','decision','lifecycle','far']::text[],phase
+             )
+           LIMIT 7""",
         (SCHEDULER_KEY,),
     ).fetchall()
     if len(rows) > len(CANONICAL_PHASES):
@@ -590,6 +601,31 @@ def materialize(connection, now, commit, deadline):
     return outcomes
 
 
+def materialize_decisions(connection, now):
+    """Persist one zero-acquisition, daily-idempotent decision work unit."""
+    with runtime_atomic_section(connection, DECISION_PHASE_RUNTIME_SECONDS):
+        with connection.transaction():
+            result = ShadowService(connection).materialize_product_evidence(
+                as_of=now,
+                horizon_days=7,
+                fixture_limit=DECISION_FIXTURE_LIMIT,
+                exclude_decided_on=now.date(),
+            )
+    return {
+        "status": result["status"],
+        "eligible_fixtures": result["eligible_fixtures"],
+        "fixtures_attempted": result["fixtures_attempted"],
+        "decisions_evaluated": result["decisions_evaluated"],
+        "snapshots_inserted": result["snapshots_inserted"],
+        "snapshot_noops": result["snapshot_noops"],
+        "component_aware_inserts": result["component_aware_inserts"],
+        "continuation_required": result["continuation_required"],
+        "provider_calls": 0,
+        "max_fixtures": DECISION_FIXTURE_LIMIT,
+        "max_snapshots": DECISION_MAX_SNAPSHOTS,
+    }
+
+
 def run_football_scheduler(
     connection,
     environment,
@@ -686,32 +722,57 @@ def run_football_scheduler(
                 (phase, Jsonb(detail), run_id),
             )
             try:
-                preflight(connection, PHASE_ESTIMATES[phase])
-                if phase in owed_phases:
+                next_owed = _next_owed_phase(phases, owed_phases)
+                downstream_application_reserve = (
+                    PHASE_ESTIMATES[next_owed] if phase == "decision" and next_owed else 0
+                )
+                preflight(
+                    connection,
+                    PHASE_ESTIMATES[phase] + downstream_application_reserve,
+                )
+                if phase == "decision":
+                    downstream_runtime_reserve = (
+                        NETWORK_PHASE_RUNTIME_HEADROOM_SECONDS
+                        if next_owed in NETWORK_CAPABLE_PHASES
+                        else FAIRNESS_RUNTIME_RESERVE_SECONDS
+                        if next_owed
+                        else 0
+                    )
                     runtime_preflight(
                         connection,
-                        NETWORK_PHASE_RUNTIME_HEADROOM_SECONDS
-                        if phase in NETWORK_CAPABLE_PHASES
-                        else FAIRNESS_RUNTIME_RESERVE_SECONDS,
+                        DECISION_PHASE_RUNTIME_SECONDS + downstream_runtime_reserve,
                     )
+                if phase in owed_phases:
+                    if phase != "decision":
+                        runtime_preflight(
+                            connection,
+                            NETWORK_PHASE_RUNTIME_HEADROOM_SECONDS
+                            if phase in NETWORK_CAPABLE_PHASES
+                            else FAIRNESS_RUNTIME_RESERVE_SECONDS,
+                        )
                     admitted = True
-                    detail["fairness"]["admissions"].append(
-                        {
-                            "phase": phase,
-                            "application_bytes": PHASE_ESTIMATES[phase],
-                            "runtime_seconds": (
-                                NETWORK_PHASE_RUNTIME_HEADROOM_SECONDS
-                                if phase in NETWORK_CAPABLE_PHASES
-                                else FAIRNESS_RUNTIME_RESERVE_SECONDS
-                            ),
-                            "status": "ADMITTED_FIRST_BY_SERVICE_DEBT",
-                        }
-                    )
+                    admission = {
+                        "phase": phase,
+                        "application_bytes": PHASE_ESTIMATES[phase],
+                        "runtime_seconds": (
+                            NETWORK_PHASE_RUNTIME_HEADROOM_SECONDS
+                            if phase in NETWORK_CAPABLE_PHASES
+                            else DECISION_PHASE_RUNTIME_SECONDS
+                            if phase == "decision"
+                            else FAIRNESS_RUNTIME_RESERVE_SECONDS
+                        ),
+                        "status": "ADMITTED_FIRST_BY_SERVICE_DEBT",
+                    }
+                    if phase == "decision":
+                        admission["downstream_application_reserve"] = downstream_application_reserve
+                    detail["fairness"]["admissions"].append(admission)
                 if phase == "debt":
                     result = service_retained_debt(connection, phases, owed_phases)
                 elif phase == "features":
                     connection.football_next_fixture = None
                     result = materialize(connection, datetime.now(UTC), commit, deadline)
+                elif phase == "decision":
+                    result = materialize_decisions(connection, datetime.now(UTC))
                 elif network.stopped:
                     deferred.append(phase)
                     detail.setdefault("deferred", {})[phase] = "PROVIDER_STOP"
@@ -773,6 +834,7 @@ def run_football_scheduler(
                     or result.get("new_results")
                     or result.get("canonical_results")
                     or result.get("status_updates")
+                    or result.get("snapshots_inserted")
                     or result.get("fixtures")
                     or result.get("pages")
                     or result.get("stale_lookups")
@@ -780,6 +842,8 @@ def run_football_scheduler(
             if phase == "features" and connection.football_next_fixture:
                 detail["continuation"]["feature_next"] = connection.football_next_fixture
                 deferred.append("features")
+            if phase == "decision" and result.get("continuation_required"):
+                deferred.append("decision")
             if phase == "debt" and result.get("remaining_pages", 0):
                 deferred.append("debt")
                 debt_remaining = True

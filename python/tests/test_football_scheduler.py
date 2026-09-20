@@ -163,6 +163,7 @@ def test_network_phase_classification_and_derived_headroom_are_exact():
     assert set(scheduler.CANONICAL_PHASES) - scheduler.NETWORK_CAPABLE_PHASES == {
         "debt",
         "features",
+        "decision",
     }
     assert scheduler.NETWORK_OPERATION_ALLOWANCE_SECONDS == 3 + 7
     assert scheduler.NETWORK_PHASE_RUNTIME_HEADROOM_SECONDS == 13

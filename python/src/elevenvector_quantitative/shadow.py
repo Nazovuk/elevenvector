@@ -16,7 +16,7 @@ import subprocess
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from enum import StrEnum
 from typing import Any
 from uuid import UUID, uuid4
@@ -556,6 +556,8 @@ class ShadowService:
         as_of: datetime,
         model_artifact_id: UUID | None = None,
         horizon_days: int = 7,
+        fixture_limit: int | None = None,
+        exclude_decided_on: date | None = None,
     ) -> dict[str, Any]:
         """Persist zero-acquisition SHADOW evidence for every covered upcoming fixture.
 
@@ -567,8 +569,26 @@ class ShadowService:
         now = _aware(as_of)
         if not 1 <= horizon_days <= 7:
             raise ValueError("product evidence horizon must be between one and seven days")
+        if fixture_limit is not None and not 1 <= fixture_limit <= 8:
+            raise ValueError("product evidence fixture limit must be between one and eight")
+        bounded_limit = fixture_limit + 1 if fixture_limit is not None else None
+        decision_filter = ""
+        limit_clause = ""
+        parameters: list[Any] = [now, now, horizon_days]
+        if exclude_decided_on is not None:
+            decision_filter = """
+                     AND NOT EXISTS (
+                       SELECT 1 FROM decision_snapshots AS prior
+                       WHERE prior.fixture_id = fixture.id AND prior.mode = 'SHADOW'
+                         AND (prior.decided_at AT TIME ZONE 'UTC')::date = %s
+                     )"""
+            parameters.append(exclude_decided_on)
+        parameters.extend((model_artifact_id, model_artifact_id))
+        if bounded_limit is not None:
+            limit_clause = " LIMIT %s"
+            parameters.append(bounded_limit)
         prediction_rows = self.connection.execute(
-            """WITH upcoming AS (
+            f"""WITH upcoming AS (
                    SELECT fixture.id, fixture.kickoff_at
                    FROM fixtures AS fixture
                    JOIN competition_seasons AS season
@@ -579,6 +599,7 @@ class ShadowService:
                      AND fixture.kickoff_at <= %s + %s * INTERVAL '1 day'
                      AND competition.coverage_status IN ('ACTIVE', 'SPECIAL_CASE')
                      AND competition.competition_type = 'DOMESTIC_LEAGUE'
+                     {decision_filter}
                )
                SELECT upcoming.id, upcoming.kickoff_at, prediction.id
                FROM upcoming
@@ -594,9 +615,27 @@ class ShadowService:
                           value.prediction_timestamp DESC, value.created_at DESC, value.id DESC
                  LIMIT 1
                ) AS prediction ON TRUE
-               ORDER BY upcoming.kickoff_at, upcoming.id""",
-            (now, now, horizon_days, model_artifact_id, model_artifact_id),
+               ORDER BY upcoming.kickoff_at, upcoming.id{limit_clause}""",
+            tuple(parameters),
         ).fetchall()
+        continuation_required = fixture_limit is not None and len(prediction_rows) > fixture_limit
+        if fixture_limit is not None:
+            prediction_rows = prediction_rows[:fixture_limit]
+        if fixture_limit is not None and not prediction_rows:
+            return {
+                "status": "NO_ELIGIBLE_FIXTURES",
+                "eligible_fixtures": 0,
+                "fixtures_attempted": 0,
+                "decisions_evaluated": 0,
+                "snapshots_inserted": 0,
+                "snapshot_noops": 0,
+                "component_aware_inserts": 0,
+                "continuation_required": False,
+                "provider_calls": 0,
+                "network_calls": 0,
+                "ai_calls": 0,
+                "external_cost_gbp": 0.0,
+            }
         registry = RegistryService(self.connection)
         market_service = MarketService(self.connection)
         decision_service = DecisionService(self.connection)
@@ -759,9 +798,11 @@ class ShadowService:
             primary_count=0,
             production_status="NON_PRODUCTION",
         )
-        decision_service.persist_run(run)
+        _, run_inserted = decision_service.persist_run_with_status(run)
+        snapshots_inserted = 0
         for decision in decisions:
-            decision_service.persist_decision(run.id, decision)
+            _, inserted = decision_service.persist_decision_with_status(run.id, decision)
+            snapshots_inserted += int(inserted)
         return {
             "status": "SHADOW_PRODUCT_EVIDENCE_READY",
             "fixture_universe": len(prediction_rows),
@@ -769,6 +810,14 @@ class ShadowService:
             "comparison_fixtures": len(compared_fixtures),
             "comparisons": comparison_count,
             "decisions": len(decisions),
+            "eligible_fixtures": len(prediction_rows),
+            "fixtures_attempted": len(prediction_rows),
+            "decisions_evaluated": len(decisions),
+            "snapshots_inserted": snapshots_inserted,
+            "snapshot_noops": len(decisions) - snapshots_inserted,
+            "component_aware_inserts": snapshots_inserted,
+            "daily_run_inserted": run_inserted,
+            "continuation_required": continuation_required,
             "model_artifact_id": str(model_artifact_id) if model_artifact_id else None,
             "decision_states": dict(
                 sorted(Counter(item.state.value for item in decisions).items())

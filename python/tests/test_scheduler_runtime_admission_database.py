@@ -171,6 +171,11 @@ def test_m1376_debt_then_far_runtime_defer_and_cross_run_recovery(database, monk
 
     monkeypatch.setattr(scheduler, "discover", resumed_discovery)
     monkeypatch.setattr(scheduler, "materialize", lambda *a: [])
+    monkeypatch.setattr(
+        scheduler,
+        "materialize_decisions",
+        lambda *a: {"status": "NO_ELIGIBLE_FIXTURES", "continuation_required": False},
+    )
     monkeypatch.setattr(scheduler, "refresh_results", lambda *a, **kw: {"status": "NO_WORK"})
     admitted_transport = Transport()
     with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:

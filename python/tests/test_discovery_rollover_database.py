@@ -332,6 +332,14 @@ def test_orphaned_debt_is_quarantined_and_other_scheduler_queues_continue(databa
     monkeypatch.setattr(scheduler, "materialize", lambda *a: phases.append("features") or [])
     monkeypatch.setattr(
         scheduler,
+        "materialize_decisions",
+        lambda *a: (
+            phases.append("decision")
+            or {"status": "NO_ELIGIBLE_FIXTURES", "continuation_required": False}
+        ),
+    )
+    monkeypatch.setattr(
+        scheduler,
         "refresh_results",
         lambda *a, **kw: (
             phases.append("lifecycle") or {"status": "BOUNDED_RUN_COMPLETE", "provider_units": 0}
@@ -389,7 +397,7 @@ def test_orphaned_debt_is_quarantined_and_other_scheduler_queues_continue(databa
         }
         assert first["phases"]["debt"]["chunks_committed"] == 1
         assert first["phases"]["debt"]["stop_reason"] == "CURRENT_DEBT_TERMINAL"
-        assert phases == ["near", "features", "lifecycle", "far"]
+        assert phases == ["near", "features", "decision", "lifecycle", "far"]
         row = connection.execute(
             "SELECT state,next_row_index,canonicalized_rows,excluded_rows,unresolved_rows,"
             "quarantine_reason,quarantined_at,updated_at "
@@ -419,7 +427,7 @@ def test_orphaned_debt_is_quarantined_and_other_scheduler_queues_continue(databa
         )
         assert second["state"] == "COMPLETE"
         assert second["phases"]["debt"]["state"] == "NO_WORK"
-        assert phases == ["near", "features", "lifecycle", "far"]
+        assert phases == ["near", "features", "decision", "lifecycle", "far"]
         assert connection.execute(
             "SELECT updated_at FROM fixture_discovery_ingestion_debts "
             "WHERE request_fingerprint=%s AND response_hash=%s",
@@ -866,7 +874,7 @@ def test_sep6_sep7_equivalent_convergence_and_queue_fairness(database, monkeypat
                 )[0]
             )
 
-    opportunities = {"near": [], "features": [], "lifecycle": [], "far": []}
+    opportunities = {"near": [], "features": [], "decision": [], "lifecycle": [], "far": []}
     cycle_number = 0
 
     def discover(*args, **kwargs):
@@ -877,12 +885,17 @@ def test_sep6_sep7_equivalent_convergence_and_queue_fairness(database, monkeypat
         opportunities["features"].append(cycle_number)
         return []
 
+    def materialize_decisions(*args):
+        opportunities["decision"].append(cycle_number)
+        return {"status": "NO_ELIGIBLE_FIXTURES", "continuation_required": False}
+
     def lifecycle(*args, **kwargs):
         opportunities["lifecycle"].append(cycle_number)
         return {"status": "BOUNDED_RUN_COMPLETE", "new_results": 0}
 
     monkeypatch.setattr(scheduler, "discover", discover)
     monkeypatch.setattr(scheduler, "materialize", materialize)
+    monkeypatch.setattr(scheduler, "materialize_decisions", materialize_decisions)
     monkeypatch.setattr(scheduler, "refresh_results", lifecycle)
     cycles = []
     for cycle_number in range(1, 31):
@@ -1082,6 +1095,11 @@ def test_full_horizon_converges_from_retained_pages_without_starving_other_queue
         ),
     )
     monkeypatch.setattr(scheduler, "materialize", lambda *args: feature_calls.append(1) or [])
+    monkeypatch.setattr(
+        scheduler,
+        "materialize_decisions",
+        lambda *args: {"status": "NO_ELIGIBLE_FIXTURES", "continuation_required": False},
+    )
 
     class ForbiddenTransport:
         def send(self, request):
