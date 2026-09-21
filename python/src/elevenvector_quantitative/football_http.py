@@ -50,8 +50,15 @@ class handler(BaseHTTPRequestHandler):
                     os.environ.get("QSTASH_CURRENT_SIGNING_KEY", "").strip(),
                     os.environ.get("QSTASH_NEXT_SIGNING_KEY", "").strip(),
                 )
-            except QStashSignatureError:
-                self.respond(401, {"state": "UNAUTHORIZED", "provider_calls": 0})
+            except QStashSignatureError as error:
+                self.respond(
+                    401,
+                    {
+                        "state": "UNAUTHORIZED",
+                        "error_code": error.code,
+                        "provider_calls": 0,
+                    },
+                )
                 return
         else:
             secret = os.environ.get("CRON_SECRET", "").strip()

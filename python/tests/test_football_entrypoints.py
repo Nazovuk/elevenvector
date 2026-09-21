@@ -257,11 +257,35 @@ def test_qstash_clock_fails_closed_before_database_access(adapter, monkeypatch, 
     )
     getattr(instance, "do_GET" if case == "get" else "do_POST")()
     expected_status = 400 if case == "get" else 401
-    expected_state = "INVALID_REQUEST" if case == "get" else "UNAUTHORIZED"
-    assert response(instance, expected_status) == {
-        "state": expected_state,
+    expected = {
+        "state": "INVALID_REQUEST" if case == "get" else "UNAUTHORIZED",
         "provider_calls": 0,
     }
+    if case != "get":
+        expected["error_code"] = {
+            "missing": "QSTASH_SIGNATURE_MISSING",
+            "invalid": "QSTASH_SIGNATURE_INVALID",
+            "wrong-subject": "QSTASH_SUBJECT_INVALID",
+            "tampered-body": "QSTASH_BODY_HASH_INVALID",
+        }[case]
+    assert response(instance, expected_status) == expected
+    football_http.psycopg.connect.assert_not_called()
+    football_http.run_football_scheduler.assert_not_called()
+
+
+@pytest.mark.parametrize("content_length", ["invalid", "-1", "1025"])
+def test_qstash_clock_rejects_malformed_body_length(adapter, content_length):
+    instance = request_instance(
+        adapter,
+        {
+            "Content-Length": content_length,
+            "X-Football-Trigger": "qstash-schedule",
+        },
+        body=b"{}",
+        method="POST",
+    )
+    instance.do_POST()
+    assert response(instance, 400) == {"state": "INVALID_REQUEST", "provider_calls": 0}
     football_http.psycopg.connect.assert_not_called()
     football_http.run_football_scheduler.assert_not_called()
 
