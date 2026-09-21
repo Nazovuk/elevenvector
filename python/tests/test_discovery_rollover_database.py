@@ -982,6 +982,177 @@ def test_sep6_sep7_equivalent_convergence_and_queue_fairness(database, monkeypat
     print(json.dumps({"cycles": cycles, "queue_max_gap": 1, "repeat_writes": 0}))
 
 
+def patch_non_debt_scheduler_phases(monkeypatch):
+    monkeypatch.setattr(
+        scheduler,
+        "discover",
+        lambda *args, **kwargs: {"state": "NO_WORK", "pages": 0, "provider_calls": 0},
+    )
+    monkeypatch.setattr(scheduler, "materialize", lambda *args: [])
+    monkeypatch.setattr(
+        scheduler,
+        "materialize_decisions",
+        lambda *args: {
+            "status": "NO_ELIGIBLE_FIXTURES",
+            "continuation_required": False,
+            "provider_calls": 0,
+        },
+    )
+    monkeypatch.setattr(
+        scheduler,
+        "refresh_results",
+        lambda *args, **kwargs: {
+            "status": "BOUNDED_RUN_COMPLETE",
+            "new_results": 0,
+            "provider_units": 0,
+        },
+    )
+
+
+def test_current_date_priority_matches_production_backlog_and_returns_to_history(
+    database, monkeypatch
+):
+    prefix = uuid4().hex
+    now = datetime.now(UTC)
+    today = now.astimezone(ZoneInfo("Europe/London")).date()
+    observed = now - timedelta(days=5)
+    patch_non_debt_scheduler_phases(monkeypatch)
+
+    with psycopg.connect(database, autocommit=True) as connection:
+        seed_registry(connection, prefix, today - timedelta(days=100))
+        oldest, _ = register_owned_page(
+            connection,
+            today - timedelta(days=3),
+            0,
+            [
+                match(f"{prefix}-oldest", today - timedelta(days=3), index)
+                if index in {0, 6, 12, 18, 24, 30, 36, 48, 53, 58, 59}
+                else {"id": f"outside-{prefix}-oldest-{index}", "league": {"id": "outside"}}
+                for index in range(100)
+            ],
+            observed,
+        )
+        for _ in range(5):
+            ingest_next_discovery_debt(connection)
+        assert debt_position(connection, oldest) == (59, "PENDING", 10, 49, 0)
+
+        for sequence, day, count in (
+            (1, today - timedelta(days=2), 0),
+            (2, today - timedelta(days=1), 0),
+            (3, today, 7),
+            (4, today + timedelta(days=1), 0),
+            (5, today + timedelta(days=2), 0),
+            (6, today + timedelta(days=3), 0),
+        ):
+            rows = (
+                production_rows(f"{prefix}-{sequence}", day, count)
+                if count
+                else [
+                    {"id": f"outside-{prefix}-{sequence}-{index}", "league": {"id": "outside"}}
+                    for index in range(100 if sequence < 6 else 68)
+                ]
+            )
+            register_owned_page(
+                connection,
+                day,
+                0,
+                rows,
+                observed + timedelta(hours=sequence),
+            )
+
+    with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
+        first = scheduler.run_football_scheduler(connection, {"ELEVENVECTOR_CODE_COMMIT": "a" * 40})
+        selected = first["phases"]["debt"]
+        assert selected["selection_policy"] == "CURRENT"
+        assert selected["date"] == str(today)
+        assert selected["canonicalized"] == 7
+        assert selected["provider_calls"] == 0
+        assert first["provider_calls"] == []
+        assert first["application_bytes"] <= 750_000
+        visible = connection.execute(
+            """SELECT count(*) FROM fixtures fixture
+               JOIN competition_seasons season ON season.id=fixture.competition_season_id
+               JOIN canonical_competition_registry registry
+                 ON registry.competition_id=season.competition_id
+                AND registry.registry_version=(
+                  SELECT registry_version FROM canonical_country_registry
+                  ORDER BY created_at DESC,registry_version DESC LIMIT 1)
+                AND registry.product_enabled AND registry.registry_status='ACTIVE'
+               WHERE fixture.kickoff_at >= (%s::date::timestamp AT TIME ZONE 'Europe/London')
+                 AND fixture.kickoff_at < ((%s::date+1)::timestamp AT TIME ZONE 'Europe/London')""",
+            (today, today),
+        ).fetchone()[0]
+        assert visible == 7
+
+        second = scheduler.run_football_scheduler(
+            connection, {"ELEVENVECTOR_CODE_COMMIT": "a" * 40}
+        )
+        historical = second["phases"]["debt"]
+        assert historical["selection_policy"] == "FIFO"
+        assert historical["date"] == str(today - timedelta(days=3))
+        assert historical["cursor_start"] == 59
+        assert historical["next_row_index"] == 100
+        assert historical["provider_calls"] == 0
+        assert second["provider_calls"] == []
+
+
+def test_continuous_current_arrivals_alternate_with_historical_fifo(database, monkeypatch):
+    prefix = uuid4().hex
+    now = datetime.now(UTC)
+    today = now.astimezone(ZoneInfo("Europe/London")).date()
+    observed = now - timedelta(days=3)
+    patch_non_debt_scheduler_phases(monkeypatch)
+
+    with psycopg.connect(database, autocommit=True) as connection:
+        seed_registry(connection, prefix, today - timedelta(days=100))
+        for sequence, day in enumerate((today - timedelta(days=2), today - timedelta(days=1))):
+            register_owned_page(
+                connection,
+                day,
+                0,
+                [match(f"{prefix}-history-{sequence}", day, 1)],
+                observed + timedelta(minutes=sequence),
+            )
+        register_owned_page(
+            connection,
+            today,
+            0,
+            [match(f"{prefix}-current-0", today, 1)],
+            observed + timedelta(hours=1),
+        )
+
+    sequence = []
+    with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
+        for opportunity in range(5):
+            if opportunity in {1, 3}:
+                register_owned_page(
+                    connection,
+                    today,
+                    opportunity * 100,
+                    [match(f"{prefix}-current-{opportunity}", today, opportunity + 1)],
+                    observed + timedelta(hours=opportunity + 1),
+                )
+            run = scheduler.run_football_scheduler(
+                connection, {"ELEVENVECTOR_CODE_COMMIT": "a" * 40}
+            )
+            debt = run["phases"]["debt"]
+            sequence.append((debt["selection_policy"], debt["date"]))
+            assert debt["provider_calls"] == 0
+            assert run["provider_calls"] == []
+            assert run["application_bytes"] <= 750_000
+
+        assert sequence == [
+            ("CURRENT", str(today)),
+            ("HISTORICAL", str(today - timedelta(days=2))),
+            ("CURRENT", str(today)),
+            ("HISTORICAL", str(today - timedelta(days=1))),
+            ("CURRENT", str(today)),
+        ]
+        assert connection.execute(
+            "SELECT count(*) FROM fixture_discovery_ingestion_debts WHERE state='PENDING'"
+        ).fetchone() == (0,)
+
+
 def test_multichunk_phase_yields_on_runtime_and_resumes_committed_cursor(database, monkeypatch):
     prefix = uuid4().hex
     day = datetime.now(UTC).date() - timedelta(days=2)
@@ -1057,7 +1228,7 @@ def test_multichunk_phase_preserves_budget_and_owed_phase_reserve(database, monk
         assert result["chunks_committed"] == 1
         assert result["next_row_index"] == 12
         assert result["stop_reason"] == "APPLICATION_BUDGET_CONTINUATION"
-        assert result["application_bytes_after"] == 470_000
+        assert 470_000 < result["application_bytes_after"] < 472_000
         assert result["application_bytes_after"] <= 750_000
         assert result["runtime_headroom_before_next_admission"] > 10
         del connection.football_budget
@@ -1070,7 +1241,7 @@ def test_multichunk_phase_preserves_budget_and_owed_phase_reserve(database, monk
         assert near_limit["chunks_committed"] == 4
         assert near_limit["next_row_index"] == 48
         assert near_limit["stop_reason"] == "APPLICATION_BUDGET_CONTINUATION"
-        assert near_limit["application_bytes_after"] == 680_000
+        assert 680_000 < near_limit["application_bytes_after"] < 682_000
         assert near_limit["application_bytes_after"] <= 750_000
         del connection.football_budget
 

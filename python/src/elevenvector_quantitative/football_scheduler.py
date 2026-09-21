@@ -50,7 +50,7 @@ from .shadow import (
 )
 from .universe_population import build_fixture_population_plan, current_registry_version
 
-POLICY_VERSION = "football-scheduler-v1.6.0"
+POLICY_VERSION = "football-scheduler-v1.7.0"
 B3_HASH = "6a30f3881b638257b79874dfbca6b575fce87ae4cde7d43d93250b36bf4abf10"
 DISCOVERY_CALLS = 2
 LIFECYCLE_CALLS = 2
@@ -118,11 +118,41 @@ def _next_owed_phase(phases, owed_phases):
     return next((phase for phase in phases if phase in owed_phases), None)
 
 
-def service_retained_debt(connection, remaining_phases, owed_phases):
-    """Service one oldest retained page through bounded atomic subchunks.
+def retained_debt_selection_policy(connection):
+    """Alternate current-date freshness with durable historical FIFO service."""
+    today = connection.execute(
+        "SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/London')::date LIMIT 1"
+    ).fetchone()[0]
+    pending = connection.execute(
+        """SELECT EXISTS(
+                 SELECT 1 FROM fixture_discovery_ingestion_debts
+                 WHERE state='PENDING' AND query_date=%s
+               ), EXISTS(
+                 SELECT 1 FROM fixture_discovery_ingestion_debts
+                 WHERE state='PENDING' AND query_date<%s
+               ) LIMIT 1""",
+        (today, today),
+    ).fetchone()
+    has_current, has_historical = pending
+    if not has_current:
+        return {"mode": "FIFO", "date": today, "last_serviced_date": None}
+    last = connection.execute(
+        """SELECT detail->'phases'->'debt'->>'date'
+           FROM football_scheduler_runs
+           WHERE state<>'RUNNING' AND detail->'phases'->'debt'->>'date' IS NOT NULL
+           ORDER BY started_at DESC,id DESC LIMIT 1"""
+    ).fetchone()
+    last_date = str(last[0]) if last else None
+    mode = "HISTORICAL" if has_historical and last_date == str(today) else "CURRENT"
+    return {"mode": mode, "date": today, "last_serviced_date": last_date}
 
-    The selector remains the canonical oldest-first selector. Reaching that page's
-    terminal state ends this phase; a later debt receives the next phase opportunity.
+
+def service_retained_debt(connection, remaining_phases, owed_phases):
+    """Service one freshness-selected retained page through bounded atomic subchunks.
+
+    D0 and historical FIFO opportunities alternate when both exist. Reaching the
+    selected page's terminal state ends this phase; another debt receives the next
+    phase opportunity.
     """
     budget = getattr(connection, "football_budget", None)
     phase_bytes_start = budget["bytes"] if budget is not None else 0
@@ -137,62 +167,69 @@ def service_retained_debt(connection, remaining_phases, owed_phases):
     last_result = {}
     stop_reason = "NO_RUNNABLE_DEBT"
     runtime_before_next = runtime_remaining(connection)
-    for attempt in range(1, DEBT_PHASE_CHUNK_LIMIT + 1):
-        result = ingest_next_discovery_debt(connection)
-        last_result = result
-        state = str(result.get("state", "UNKNOWN"))
-        rows = int(result.get("rows_processed", 0))
-        end = int(result.get("next_row_index", 0))
-        remaining_pages = int(result.get("remaining_pages", 0))
-        if state == "NO_WORK":
-            stop_reason = "NO_RUNNABLE_DEBT"
-            break
-        chunk = {
-            "attempt": attempt,
-            "date": result.get("date"),
-            "offset": result.get("offset"),
-            "cursor_start": end - rows,
-            "cursor_end": end,
-            "provider_rows_scanned": rows,
-            "governed_rows_committed": int(result.get("canonicalized", 0)),
-            "excluded": int(result.get("excluded", 0)),
-            "unresolved": int(result.get("unresolved", 0)),
-            "state": state,
-        }
-        chunks.append(chunk)
-        for key in totals:
-            totals[key] += int(result.get(key, 0))
-        if "next_row_index" not in result:
-            stop_reason = "GOVERNED_DEFER_OR_FAILURE"
-            break
-        if state in {"PAGE_TERMINAL", "ORPHANED_RETAINED_PAYLOAD"}:
-            stop_reason = "CURRENT_DEBT_TERMINAL"
-            break
-        if state != "CHUNK_COMMITTED":
-            stop_reason = "GOVERNED_DEFER_OR_FAILURE"
-            break
-        if totals["rows_processed"] >= DEBT_PHASE_PROVIDER_ROW_LIMIT:
-            stop_reason = "PHASE_PROVIDER_ROW_LIMIT"
-            break
-        if attempt == DEBT_PHASE_CHUNK_LIMIT:
-            stop_reason = "PHASE_CHUNK_LIMIT"
-            break
-        owed = _next_owed_phase(remaining_phases, owed_phases)
-        byte_reserve = PHASE_ESTIMATES[owed] if owed else 0
-        runtime_reserve = FAIRNESS_RUNTIME_RESERVE_SECONDS if owed else 0
-        runtime_before_next = runtime_remaining(connection)
-        try:
-            preflight(
-                connection,
-                DEBT_SUBCHUNK_APPLICATION_ESTIMATE + byte_reserve,
-            )
-            runtime_preflight(
-                connection,
-                DISCOVERY_DEBT_ATOMIC_RUNTIME_SECONDS + runtime_reserve,
-            )
-        except SchedulerYield as error:
-            stop_reason = str(error)
-            break
+    selection = retained_debt_selection_policy(connection)
+    connection.football_debt_selection_mode = selection["mode"]
+    connection.football_debt_selection_date = selection["date"]
+    try:
+        for attempt in range(1, DEBT_PHASE_CHUNK_LIMIT + 1):
+            result = ingest_next_discovery_debt(connection)
+            last_result = result
+            state = str(result.get("state", "UNKNOWN"))
+            rows = int(result.get("rows_processed", 0))
+            end = int(result.get("next_row_index", 0))
+            remaining_pages = int(result.get("remaining_pages", 0))
+            if state == "NO_WORK":
+                stop_reason = "NO_RUNNABLE_DEBT"
+                break
+            chunk = {
+                "attempt": attempt,
+                "date": result.get("date"),
+                "offset": result.get("offset"),
+                "cursor_start": end - rows,
+                "cursor_end": end,
+                "provider_rows_scanned": rows,
+                "governed_rows_committed": int(result.get("canonicalized", 0)),
+                "excluded": int(result.get("excluded", 0)),
+                "unresolved": int(result.get("unresolved", 0)),
+                "state": state,
+            }
+            chunks.append(chunk)
+            for key in totals:
+                totals[key] += int(result.get(key, 0))
+            if "next_row_index" not in result:
+                stop_reason = "GOVERNED_DEFER_OR_FAILURE"
+                break
+            if state in {"PAGE_TERMINAL", "ORPHANED_RETAINED_PAYLOAD"}:
+                stop_reason = "CURRENT_DEBT_TERMINAL"
+                break
+            if state != "CHUNK_COMMITTED":
+                stop_reason = "GOVERNED_DEFER_OR_FAILURE"
+                break
+            if totals["rows_processed"] >= DEBT_PHASE_PROVIDER_ROW_LIMIT:
+                stop_reason = "PHASE_PROVIDER_ROW_LIMIT"
+                break
+            if attempt == DEBT_PHASE_CHUNK_LIMIT:
+                stop_reason = "PHASE_CHUNK_LIMIT"
+                break
+            owed = _next_owed_phase(remaining_phases, owed_phases)
+            byte_reserve = PHASE_ESTIMATES[owed] if owed else 0
+            runtime_reserve = FAIRNESS_RUNTIME_RESERVE_SECONDS if owed else 0
+            runtime_before_next = runtime_remaining(connection)
+            try:
+                preflight(
+                    connection,
+                    DEBT_SUBCHUNK_APPLICATION_ESTIMATE + byte_reserve,
+                )
+                runtime_preflight(
+                    connection,
+                    DISCOVERY_DEBT_ATOMIC_RUNTIME_SECONDS + runtime_reserve,
+                )
+            except SchedulerYield as error:
+                stop_reason = str(error)
+                break
+    finally:
+        del connection.football_debt_selection_mode
+        del connection.football_debt_selection_date
     phase_bytes_end = budget["bytes"] if budget is not None else phase_bytes_start
     first_chunk = chunks[0] if chunks else {}
     last_chunk = chunks[-1] if chunks else {}
@@ -212,6 +249,9 @@ def service_retained_debt(connection, remaining_phases, owed_phases):
         "provider_rows": last_result.get("provider_rows"),
         "remaining_pages": remaining_pages,
         "provider_calls": 0,
+        "selection_policy": selection["mode"],
+        "selection_date": str(selection["date"]),
+        "last_serviced_date": selection["last_serviced_date"],
         "chunks_attempted": len(chunks),
         "chunks_committed": len(chunks),
         "chunks": chunks,

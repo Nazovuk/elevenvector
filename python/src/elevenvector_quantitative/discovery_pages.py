@@ -156,12 +156,19 @@ def pending_debt_for_page(
 def next_pending_debt(
     connection: psycopg.Connection[Any],
 ) -> DiscoveryIngestionDebt | None:
+    selection_mode = getattr(connection, "football_debt_selection_mode", "FIFO")
+    selection_date = getattr(connection, "football_debt_selection_date", None)
     row = connection.execute(
         """SELECT request_fingerprint,response_hash,registry_version,query_date,page_offset,
                   page_limit,provider_rows,total_count,source_observed_at,next_row_index
            FROM fixture_discovery_ingestion_debts
            WHERE state='PENDING'
-           ORDER BY source_observed_at,query_date,page_offset LIMIT 1""",
+           ORDER BY CASE
+             WHEN %s='CURRENT' AND query_date=%s THEN 0
+             WHEN %s='HISTORICAL' AND query_date<%s THEN 0
+             ELSE 1 END,
+             source_observed_at,query_date,page_offset LIMIT 1""",
+        (selection_mode, selection_date, selection_mode, selection_date),
     ).fetchone()
     return DiscoveryIngestionDebt(*row) if row else None
 

@@ -174,6 +174,15 @@ def test_debt_phase_chunk_cap_is_deterministic(monkeypatch):
     scheduler.start_budget(connection, float("inf"))
     connection.football_budget["phase"] = "debt"
     cursor = 0
+    monkeypatch.setattr(
+        scheduler,
+        "retained_debt_selection_policy",
+        lambda _connection: {
+            "mode": "FIFO",
+            "date": date(2026, 9, 21),
+            "last_serviced_date": None,
+        },
+    )
 
     def governed_chunk(_connection):
         nonlocal cursor
