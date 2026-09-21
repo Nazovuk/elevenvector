@@ -324,7 +324,7 @@ def network_phase_preflight(connection, network_deadline):
     clock = budget["clock"] if budget is not None else time.monotonic
     now = clock()
     if now >= network_deadline:
-        raise RuntimeError("FOOTBALL_NETWORK_BUDGET_EXHAUSTED")
+        raise SchedulerYield("RUNTIME_BUDGET_CONTINUATION")
     if budget is not None and network_deadline - now < NETWORK_OPERATION_ALLOWANCE_SECONDS:
         raise SchedulerYield("RUNTIME_BUDGET_CONTINUATION")
 

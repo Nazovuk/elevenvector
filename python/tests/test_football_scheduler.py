@@ -124,7 +124,7 @@ def test_transport_deadline_does_not_start_a_provider_call(monkeypatch):
     monkeypatch.setattr(scheduler, "usage", lambda *a: 0)
     transport = Transport()
     guard = scheduler.GovernedTransport(transport, None, 0)
-    with pytest.raises(RuntimeError, match="BUDGET"):
+    with pytest.raises(scheduler.SchedulerYield, match="RUNTIME_BUDGET_CONTINUATION"):
         guard.send(SimpleNamespace(url="https://soccer.highlightly.net/matches"))
     assert not transport.calls
 
@@ -136,14 +136,17 @@ def test_transport_deadline_does_not_start_a_provider_call(monkeypatch):
         (30.0, True),
         (30.000_001, False),
         (39.313_334, False),
+        (40.0, False),
+        (40.000_001, False),
     ],
 )
-def test_network_phase_runtime_admission_boundary(monkeypatch, now, admitted):
+@pytest.mark.parametrize("phase", ["lifecycle", "far"])
+def test_network_phase_runtime_admission_boundary(monkeypatch, now, admitted, phase):
     monkeypatch.setattr(scheduler, "usage", lambda *a: 0)
     clock = Clock(now)
     connection = SimpleNamespace()
     scheduler.start_budget(connection, 45.0, clock=clock)
-    connection.football_budget["phase"] = "far"
+    connection.football_budget["phase"] = phase
     transport = Transport()
     guard = scheduler.GovernedTransport(transport, connection, 40.0)
     request = SimpleNamespace(url="https://soccer.highlightly.net/matches")

@@ -224,7 +224,7 @@ def test_each_network_phase_rechecks_runtime_and_no_work_creates_no_debt(databas
     }
     assert result["state"] == "PARTIAL"
 
-    clock.value = 39.313_334
+    clock.value = 40.0
     monkeypatch.setattr(scheduler, "refresh_results", lambda *a, **kw: {"status": "NO_WORK"})
     with psycopg.connect(database, autocommit=True) as connection:
         connection.execute("DELETE FROM football_scheduler_phase_service_debts")

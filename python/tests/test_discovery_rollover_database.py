@@ -6,6 +6,7 @@ import time
 from contextlib import nullcontext
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -1094,6 +1095,129 @@ def test_current_date_priority_matches_production_backlog_and_returns_to_history
         assert historical["next_row_index"] == 100
         assert historical["provider_calls"] == 0
         assert second["provider_calls"] == []
+
+
+def test_current_debt_survives_expired_lifecycle_operation_and_history_runs_next(
+    database, monkeypatch
+):
+    prefix = uuid4().hex
+    now = datetime.now(UTC)
+    today = now.astimezone(ZoneInfo("Europe/London")).date()
+    clock = FakeClock()
+    patch_non_debt_scheduler_phases(monkeypatch)
+
+    with psycopg.connect(database, autocommit=True) as connection:
+        seed_registry(connection, prefix, today - timedelta(days=100))
+        register_owned_page(
+            connection,
+            today - timedelta(days=2),
+            0,
+            production_rows(f"{prefix}-history", today - timedelta(days=2), 1),
+            now - timedelta(days=3),
+        )
+        fingerprint, _ = register_owned_page(
+            connection,
+            today,
+            0,
+            [
+                match(prefix, today, index)
+                if index < 7
+                else {"id": f"outside-{prefix}-{index}", "league": {"id": "outside"}}
+                for index in range(100)
+            ],
+            now - timedelta(hours=1),
+        )
+
+    rows_committed = 0
+    delay_current = True
+
+    def debt_chunk(connection):
+        nonlocal rows_committed
+        result = ingest_next_discovery_debt(connection)
+        if delay_current and result.get("date") == str(today):
+            rows_committed += result.get("rows_processed", 0)
+            if rows_committed >= 68:
+                clock.value = 39.0
+        return result
+
+    def measured_feature_read(connection, *_args):
+        # Reproduce the production application's ~520 KB consumed-byte class.
+        padding = max(0, 500_000 - connection.football_budget["bytes"])
+        connection.execute("SELECT repeat('x', %s) LIMIT 1", (padding,)).fetchone()
+        return []
+
+    def measured_discovery_read(connection, *_args, far=False):
+        if not far:
+            padding = max(0, 300_000 - connection.football_budget["bytes"])
+            connection.execute("SELECT repeat('x', %s) LIMIT 1", (padding,)).fetchone()
+        return {"state": "NO_WORK", "pages": 0, "provider_calls": 0}
+
+    attempted = []
+
+    def late_lifecycle(_connection, _environment, *, transport, **_kwargs):
+        # Lifecycle passed phase admission at 39s; its first operation is later.
+        clock.value = 40.5
+        for candidate in range(2):
+            attempted.append(candidate)
+            transport.send(SimpleNamespace(url="https://soccer.highlightly.net/matches"))
+        return {"status": "BOUNDED_RUN_COMPLETE"}
+
+    monkeypatch.setattr(scheduler, "ingest_next_discovery_debt", debt_chunk)
+    monkeypatch.setattr(scheduler, "discover", measured_discovery_read)
+    monkeypatch.setattr(scheduler, "materialize", measured_feature_read)
+    monkeypatch.setattr(scheduler, "refresh_results", late_lifecycle)
+
+    blocked_urls = []
+    blocked_transport = SimpleNamespace(send=lambda request: blocked_urls.append(request.url))
+    with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
+        first = scheduler.run_football_scheduler(
+            connection,
+            {"ELEVENVECTOR_CODE_COMMIT": "a" * 40},
+            clock=clock,
+            transport=blocked_transport,
+        )
+        committed = debt_position(connection, fingerprint)
+        visible = connection.execute(
+            "SELECT count(*) FROM fixture_discovery_ingestion_row_outcomes "
+            "WHERE request_fingerprint=%s AND outcome='CANONICALIZED' LIMIT 1",
+            (fingerprint,),
+        ).fetchone()[0]
+
+    assert first["state"] == "PARTIAL"  # The HTTP adapter maps PARTIAL to 200.
+    assert first["phases"]["debt"]["selection_policy"] == "CURRENT"
+    assert first["phases"]["debt"]["canonicalized"] == 7
+    assert first["phases"]["debt"]["rows_processed"] >= 68
+    assert committed[0] >= 68 and committed[2] == 7
+    assert visible == 7
+    assert first["deferred"]["decision"] == "RUNTIME_BUDGET_CONTINUATION"
+    assert first["deferred"]["lifecycle"] == "RUNTIME_BUDGET_CONTINUATION"
+    assert {row["phase"] for row in first["fairness"]["owed_after"]} >= {"lifecycle"}
+    assert attempted == [0]
+    assert blocked_urls == []
+    assert first["provider_calls"] == []
+    assert 500_000 <= first["application_bytes"] <= 750_000, {
+        "phases": first["phases"].keys(),
+        "deferred": first["deferred"],
+        "bytes": first["application_bytes"],
+    }
+
+    delay_current = False
+    clock.value = 0.0
+    monkeypatch.setattr(scheduler, "materialize", lambda *_args: [])
+    monkeypatch.setattr(
+        scheduler,
+        "refresh_results",
+        lambda *_args, **_kwargs: {"status": "BOUNDED_RUN_COMPLETE", "new_results": 0},
+    )
+    with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
+        second = scheduler.run_football_scheduler(
+            connection,
+            {"ELEVENVECTOR_CODE_COMMIT": "a" * 40},
+            clock=clock,
+        )
+    assert second["phases"]["debt"]["selection_policy"] == "HISTORICAL"
+    assert second["phases"]["debt"]["date"] == str(today - timedelta(days=2))
+    assert second["provider_calls"] == []
 
 
 def test_continuous_current_arrivals_alternate_with_historical_fifo(database, monkeypatch):
