@@ -319,6 +319,7 @@ def test_two_canonical_runs_progress_discovery_features_and_lifecycle(connection
     first = scheduler.run_football_scheduler(connection, env, transport=transport)
     assert first["state"] == "COMPLETE", first
     assert first["phases"]["near"]["offset"] == 200
+    assert first["phases"]["near"]["canonicalization"]["rows_processed"] == 100
     tomorrow = today + timedelta(days=1)
     expected_hole = (
         tomorrow + timedelta(days=1) if future["date"][:10] == str(tomorrow) else tomorrow
@@ -334,13 +335,12 @@ def test_two_canonical_runs_progress_discovery_features_and_lifecycle(connection
         == 1
     )
     second = scheduler.run_football_scheduler(connection, env, transport=transport)
-    assert second["state"] == "PARTIAL", second
-    assert second["phases"]["debt"]["rows_processed"] == 100
-    assert second["phases"]["debt"]["next_row_index"] == 100
-    assert second["phases"]["debt"]["chunks_committed"] > 1
+    assert second["state"] == "COMPLETE", second
+    assert second["phases"]["debt"]["rows_processed"] == 0
+    assert first["phases"]["near"]["canonicalization"]["chunks_committed"] > 1
     assert all(
         chunk["provider_rows_scanned"] <= DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS
-        for chunk in second["phases"]["debt"]["chunks"]
+        for chunk in first["phases"]["near"]["canonicalization"]["chunks"]
     )
     assert second["phases"]["near"]["status"] == "PAGE_COMMITTED"
     assert second["phases"]["near"]["offset"] == 300

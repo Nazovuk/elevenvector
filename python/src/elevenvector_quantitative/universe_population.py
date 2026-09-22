@@ -32,7 +32,7 @@ from .competition_universe import (
 from .config import load_local_environment
 from .db_safety import DatabaseEnvironment, require_safe_migration
 
-POPULATION_POLICY_VERSION = "universe-population-v1.1.0"
+POPULATION_POLICY_VERSION = "universe-population-v1.2.0"
 COMPLETED_REGISTRY_VERSION = "canonical-football-universe-v1.2.0"
 CATALOGUE_PAGE_LIMIT = 100
 FIXTURE_PAGE_LIMIT = 100
@@ -98,6 +98,42 @@ class FixtureCheckpoint:
 
 
 @dataclass(frozen=True)
+class RetainedInventoryPage:
+    discovery_date: date
+    page_offset: int
+    provider_rows: int
+    total_count: int
+    observed_at: datetime
+
+
+def inventory_date_state(
+    checkpoint: FixtureCheckpoint | None, pending: RetainedInventoryPage | None
+) -> tuple[str, str, int]:
+    """Provider acquisition and canonical row ingestion are distinct facts."""
+    if pending is not None and (
+        checkpoint is None
+        or checkpoint.state == "COMPLETE"
+        or pending.page_offset + FIXTURE_PAGE_LIMIT > checkpoint.next_offset
+    ):
+        next_offset, state = next_page_state(
+            offset=pending.page_offset,
+            returned=pending.provider_rows,
+            total_count=pending.total_count,
+        )
+        return (
+            "COMPLETE" if state == "COMPLETE" else "PARTIAL",
+            "PARTIAL",
+            next_offset,
+        )
+    if checkpoint is None or (
+        checkpoint.next_offset == 0 and checkpoint.last_successful_at is None
+    ):
+        return "NOT_FETCHED", "NOT_FETCHED", 0
+    provider_state = "COMPLETE" if checkpoint.state == "COMPLETE" else "PARTIAL"
+    return provider_state, provider_state, checkpoint.next_offset
+
+
+@dataclass(frozen=True)
 class FixtureDateWork:
     discovery_date: date
     mode: PopulationMode
@@ -120,6 +156,7 @@ class FixturePopulationPlan:
     horizon_dates: tuple[date, ...]
     work: tuple[FixtureDateWork, ...]
     fresh_dates: tuple[date, ...]
+    date_states: tuple[dict[str, object], ...]
     used_today: int
     catalogue_units_executable: int
 
@@ -152,6 +189,13 @@ class FixturePopulationPlan:
             "horizon": [day.isoformat() for day in self.horizon_dates],
             "work": [item.serializable() for item in self.work],
             "fresh_dates": [day.isoformat() for day in self.fresh_dates],
+            "date_states": list(self.date_states),
+            "provider_complete_dates": sum(
+                row["provider"] == "COMPLETE" for row in self.date_states
+            ),
+            "canonicalization_complete_dates": sum(
+                row["canonicalization"] == "COMPLETE" for row in self.date_states
+            ),
             "requests_max": self.requests_max,
             "executable_units_now": self.executable_units,
             "deferred_units_max": max(0, self.requests_max - self.executable_units),
@@ -199,12 +243,13 @@ def schedule_refresh_ttl(day_offset: int) -> timedelta:
     if day_offset < 0 or day_offset > HORIZON_DAYS:
         raise ValueError("day offset is outside the canonical horizon")
     if day_offset == 0:
-        return timedelta(hours=2)
+        return timedelta(hours=12)
     if day_offset == 1:
-        return timedelta(hours=6)
-    if day_offset <= 3:
         return timedelta(hours=24)
-    return timedelta(hours=72)
+    # A date is acquired on entry at D7. Its next routine refresh is when it
+    # reaches D1; repeatedly polling D2-D7 spends quota without improving the
+    # near-kickoff inventory.
+    return timedelta(days=8)
 
 
 def plan_fixture_population(
@@ -214,9 +259,47 @@ def plan_fixture_population(
     persisted_dates: Iterable[date],
     used_today: int,
     catalogue_units_executable: int = 0,
+    retained_pages: Iterable[RetainedInventoryPage] = (),
 ) -> FixturePopulationPlan:
     horizon = london_horizon(as_of)
     checkpoint_by_date = {item.discovery_date: item for item in checkpoints}
+    pending_by_date = {item.discovery_date: item for item in retained_pages}
+    states = []
+    for day in horizon:
+        provider, canonicalization, _ = inventory_date_state(
+            checkpoint_by_date.get(day), pending_by_date.get(day)
+        )
+        states.append(
+            {"date": day.isoformat(), "provider": provider, "canonicalization": canonicalization}
+        )
+    date_states = tuple(states)
+    for page in pending_by_date.values():
+        checkpoint = checkpoint_by_date.get(page.discovery_date)
+        provider_state, _, next_offset = inventory_date_state(checkpoint, page)
+        if provider_state == "COMPLETE":
+            checkpoint_by_date[page.discovery_date] = FixtureCheckpoint(
+                page.discovery_date,
+                checkpoint.mode if checkpoint else PopulationMode.BOOTSTRAP,
+                next_offset,
+                page.total_count,
+                "COMPLETE",
+                as_of,
+                None,
+            )
+        elif provider_state == "PARTIAL" and (
+            checkpoint is None
+            or checkpoint.state == "COMPLETE"
+            or next_offset > checkpoint.next_offset
+        ):
+            checkpoint_by_date[page.discovery_date] = FixtureCheckpoint(
+                page.discovery_date,
+                checkpoint.mode if checkpoint else PopulationMode.BOOTSTRAP,
+                next_offset,
+                page.total_count,
+                "PARTIAL_RESUMABLE",
+                page.observed_at,
+                None,
+            )
     persisted = set(persisted_dates)
     work: list[FixtureDateWork] = []
     fresh: list[date] = []
@@ -227,6 +310,8 @@ def plan_fixture_population(
             "BLOCKED_DEVELOPMENT_QUOTA",
             "FAILED_RETRYABLE",
         }:
+            if checkpoint.next_offset >= MAX_FIXTURE_PAGES_PER_DATE * FIXTURE_PAGE_LIMIT:
+                raise ValueError("FIXTURE_DATE_PAGINATION_BOUND_EXCEEDED")
             remaining_pages = max(
                 1,
                 MAX_FIXTURE_PAGES_PER_DATE - checkpoint.next_offset // FIXTURE_PAGE_LIMIT,
@@ -242,9 +327,7 @@ def plan_fixture_population(
             )
             continue
         if checkpoint and checkpoint.state == "COMPLETE":
-            refresh_after = checkpoint.refresh_after or (
-                (checkpoint.last_successful_at or as_of) + schedule_refresh_ttl(offset)
-            )
+            refresh_after = (checkpoint.last_successful_at or as_of) + schedule_refresh_ttl(offset)
             if refresh_after > as_of.astimezone(UTC):
                 fresh.append(day)
                 continue
@@ -283,6 +366,7 @@ def plan_fixture_population(
         horizon,
         tuple(work),
         tuple(fresh),
+        date_states,
         used_today,
         catalogue_units_executable,
     )
@@ -618,6 +702,16 @@ def build_fixture_population_plan(
         )
         for row in rows
     ]
+    retained_rows = connection.execute(
+        """SELECT DISTINCT ON (query_date) query_date,page_offset,provider_rows,
+                  total_count,source_observed_at
+           FROM fixture_discovery_ingestion_debts
+           WHERE registry_version=%s AND state='PENDING'
+             AND query_date BETWEEN %s AND %s
+           ORDER BY query_date,page_offset DESC,source_observed_at DESC LIMIT 8""",
+        (registry_version, horizon[0], horizon[-1]),
+    ).fetchall()
+    retained_pages = [RetainedInventoryPage(*row) for row in retained_rows]
     persisted = connection.execute(
         """SELECT DISTINCT (fixture.kickoff_at AT TIME ZONE 'Europe/London')::date
              FROM fixtures fixture
@@ -636,6 +730,7 @@ def build_fixture_population_plan(
         persisted_dates=(row[0] for row in persisted),
         used_today=used_today,
         catalogue_units_executable=catalogue_units,
+        retained_pages=retained_pages,
     )
 
 

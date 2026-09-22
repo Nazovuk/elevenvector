@@ -4,9 +4,10 @@ import json
 import os
 import time
 from contextlib import nullcontext
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -26,6 +27,7 @@ from elevenvector_quantitative.acquisition import (
     CacheEntry,
     CacheState,
     QuotaState,
+    TransportResponse,
     response_hash,
 )
 from elevenvector_quantitative.bootstrap import persist_highlightly_fixture
@@ -44,7 +46,10 @@ from elevenvector_quantitative.scheduler_budget import (
     SchedulerYield,
     start_budget,
 )
-from elevenvector_quantitative.universe_population import current_registry_version
+from elevenvector_quantitative.universe_population import (
+    build_fixture_population_plan,
+    current_registry_version,
+)
 
 pytestmark = pytest.mark.database
 
@@ -1064,7 +1069,7 @@ def test_current_date_priority_matches_production_backlog_and_returns_to_history
     with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
         first = scheduler.run_football_scheduler(connection, {"ELEVENVECTOR_CODE_COMMIT": "a" * 40})
         selected = first["phases"]["debt"]
-        assert selected["selection_policy"] == "CURRENT"
+        assert selected["selection_policy"] == "INVENTORY"
         assert selected["date"] == str(today)
         assert selected["canonicalized"] == 7
         assert selected["provider_calls"] == 0
@@ -1088,12 +1093,11 @@ def test_current_date_priority_matches_production_backlog_and_returns_to_history
         second = scheduler.run_football_scheduler(
             connection, {"ELEVENVECTOR_CODE_COMMIT": "a" * 40}
         )
-        historical = second["phases"]["debt"]
-        assert historical["selection_policy"] == "FIFO"
-        assert historical["date"] == str(today - timedelta(days=3))
-        assert historical["cursor_start"] == 59
-        assert historical["next_row_index"] == 100
-        assert historical["provider_calls"] == 0
+        next_inventory = second["phases"]["debt"]
+        assert next_inventory["selection_policy"] == "INVENTORY"
+        assert next_inventory["date"] == str(today + timedelta(days=1))
+        assert next_inventory["provider_calls"] == 0
+        assert debt_position(connection, oldest)[0] == 59
         assert second["provider_calls"] == []
 
 
@@ -1184,7 +1188,7 @@ def test_current_debt_survives_expired_lifecycle_operation_and_history_runs_next
         ).fetchone()[0]
 
     assert first["state"] == "PARTIAL"  # The HTTP adapter maps PARTIAL to 200.
-    assert first["phases"]["debt"]["selection_policy"] == "CURRENT"
+    assert first["phases"]["debt"]["selection_policy"] == "INVENTORY"
     assert first["phases"]["debt"]["canonicalized"] == 7
     assert first["phases"]["debt"]["rows_processed"] >= 68
     assert committed[0] >= 68 and committed[2] == 7
@@ -1215,12 +1219,12 @@ def test_current_debt_survives_expired_lifecycle_operation_and_history_runs_next
             {"ELEVENVECTOR_CODE_COMMIT": "a" * 40},
             clock=clock,
         )
-    assert second["phases"]["debt"]["selection_policy"] == "HISTORICAL"
-    assert second["phases"]["debt"]["date"] == str(today - timedelta(days=2))
+    assert second["phases"]["debt"]["selection_policy"] == "INVENTORY"
+    assert second["phases"]["debt"]["date"] == str(today)
     assert second["provider_calls"] == []
 
 
-def test_continuous_current_arrivals_alternate_with_historical_fifo(database, monkeypatch):
+def test_current_inventory_precedes_historical_fifo_without_starving_it(database, monkeypatch):
     prefix = uuid4().hex
     now = datetime.now(UTC)
     today = now.astimezone(ZoneInfo("Europe/London")).date()
@@ -1266,15 +1270,215 @@ def test_continuous_current_arrivals_alternate_with_historical_fifo(database, mo
             assert run["application_bytes"] <= 750_000
 
         assert sequence == [
-            ("CURRENT", str(today)),
+            ("INVENTORY", str(today)),
+            ("INVENTORY", str(today)),
             ("HISTORICAL", str(today - timedelta(days=2))),
-            ("CURRENT", str(today)),
+            ("INVENTORY", str(today)),
             ("HISTORICAL", str(today - timedelta(days=1))),
-            ("CURRENT", str(today)),
         ]
         assert connection.execute(
             "SELECT count(*) FROM fixture_discovery_ingestion_debts WHERE state='PENDING'"
         ).fetchone() == (0,)
+
+
+def test_rolling_horizon_recovers_all_pages_ahead_of_historical_backlog(database, monkeypatch):
+    prefix = uuid4().hex
+    now = datetime.now(UTC)
+    today = now.astimezone(ZoneInfo("Europe/London")).date()
+    totals = {
+        str(today + timedelta(days=i)): n for i, n in enumerate((1, 157, 68, 0, 150, 1, 0, 100))
+    }
+    historical = today - timedelta(days=10)
+
+    class FixtureTransport:
+        def __init__(self):
+            self.calls = []
+
+        def send(self, request):
+            query = parse_qs(urlsplit(request.url).query)
+            day = query["date"][0]
+            offset = int(query["offset"][0])
+            self.calls.append((day, offset))
+            total = totals[day]
+            count = min(100, max(0, total - offset))
+            rows = [
+                match(f"{prefix}-{day}", date.fromisoformat(day), offset)
+                if index == 0
+                and count
+                and day in {str(today + timedelta(days=1)), str(today + timedelta(days=5))}
+                else {"id": f"outside-{day}-{offset}-{index}", "league": {"id": "outside"}}
+                for index in range(count)
+            ]
+            payload = {
+                "data": rows,
+                "pagination": {"limit": 100, "offset": offset, "totalCount": total},
+            }
+            return TransportResponse(200, {}, json.dumps(payload).encode())
+
+    with psycopg.connect(database, autocommit=True) as connection:
+        seed_registry(connection, prefix, historical)
+        old, _ = register_owned_page(
+            connection,
+            historical,
+            0,
+            [{"id": f"historical-{i}", "league": {"id": "outside"}} for i in range(100)],
+            now - timedelta(days=10),
+        )
+
+    monkeypatch.setattr(scheduler, "materialize", lambda *_: [])
+    monkeypatch.setattr(
+        scheduler,
+        "materialize_decisions",
+        lambda *_: {"status": "NO_ELIGIBLE_FIXTURES", "continuation_required": False},
+    )
+    monkeypatch.setattr(
+        scheduler,
+        "refresh_results",
+        lambda *_args, **_kwargs: {"status": "BOUNDED_RUN_COMPLETE", "provider_units": 0},
+    )
+    transport = FixtureTransport()
+    first_complete_cycle = None
+    with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
+        for cycle in range(1, 25):
+            before = len(transport.calls)
+            run = scheduler.run_football_scheduler(
+                connection,
+                {"ELEVENVECTOR_CODE_COMMIT": "a" * 40, "HIGHLIGHTLY_API_KEY": "test"},
+                transport=transport,
+            )
+            assert run["state"] != "FAILED", run
+            assert len(transport.calls) - before <= 4
+            assert run["application_bytes"] <= 750_000
+            state = build_fixture_population_plan(
+                connection, as_of=datetime.now(UTC), used_today=0, catalogue_units=0
+            ).serializable()
+            if (
+                state["provider_complete_dates"] == 8
+                and state["canonicalization_complete_dates"] == 8
+            ):
+                first_complete_cycle = cycle
+                break
+        assert first_complete_cycle is not None
+        assert first_complete_cycle <= 6
+        assert (str(today + timedelta(days=1)), 100) in transport.calls
+        assert (str(today + timedelta(days=4)), 100) in transport.calls
+        assert len(transport.calls) == 10
+        assert (
+            connection.execute(
+                "SELECT count(*) FROM fixture_discovery_ingestion_row_outcomes "
+                "WHERE outcome='CANONICALIZED' LIMIT 1"
+            ).fetchone()[0]
+            >= 3
+        )
+        assert debt_position(connection, old)[1] in {"PENDING", "TERMINAL"}
+        fixture = connection.execute(
+            """SELECT fixture.id,fixture.kickoff_at
+               FROM fixtures fixture JOIN provider_entity_mappings mapping
+                 ON mapping.fixture_id=fixture.id
+              WHERE mapping.provider='highlightly' AND mapping.entity_type='FIXTURE'
+                AND mapping.provider_entity_id=%s LIMIT 1""",
+            (f"{prefix}-{today + timedelta(days=5)}-0",),
+        ).fetchone()
+        assert fixture is not None
+        fixture_id, kickoff = fixture
+        assert fixture_id in {
+            row[0] for row in scheduler.due_fixtures(connection, kickoff - timedelta(hours=47))
+        }
+
+
+def test_historical_background_slot_survives_continuous_horizon_debt(database, monkeypatch):
+    now = datetime.now(UTC)
+    today = now.astimezone(ZoneInfo("Europe/London")).date()
+    patch_non_debt_scheduler_phases(monkeypatch)
+    outside = [{"id": f"outside-{i}", "league": {"id": "outside"}} for i in range(100)]
+    with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
+        seed_registry(connection, uuid4().hex, today - timedelta(days=5))
+        old, _ = register_owned_page(
+            connection, today - timedelta(days=5), 0, outside, now - timedelta(days=5)
+        )
+        modes = []
+        for cycle in range(4):
+            register_owned_page(
+                connection,
+                today + timedelta(days=cycle),
+                0,
+                outside,
+                now + timedelta(seconds=cycle),
+            )
+            run = scheduler.run_football_scheduler(
+                connection, {"ELEVENVECTOR_CODE_COMMIT": "a" * 40}
+            )
+            modes.append(run["phases"]["debt"]["selection_policy"])
+        assert modes == ["INVENTORY", "INVENTORY", "INVENTORY", "HISTORICAL"]
+        assert 0 < debt_position(connection, old)[0] <= 24
+
+
+def test_bounded_refresh_adds_late_fixture_and_updates_postponement(database):
+    now = datetime.now(UTC)
+    day = now.astimezone(ZoneInfo("Europe/London")).date() + timedelta(days=1)
+    prefix = uuid4().hex
+    with psycopg.connect(database, autocommit=True) as connection:
+        seed_registry(connection, prefix, day)
+        original = match(prefix, day, 0)
+        register_owned_page(connection, day, 0, [original], now - timedelta(hours=2))
+        assert ingest_next_discovery_debt(connection)["state"] == "PAGE_TERMINAL"
+        original_id = connection.execute(
+            "SELECT fixture_id FROM provider_entity_mappings "
+            "WHERE provider='highlightly' AND entity_type='FIXTURE' "
+            "AND provider_entity_id=%s LIMIT 1",
+            (original["id"],),
+        ).fetchone()[0]
+        postponed = {
+            **original,
+            "date": (datetime.fromisoformat(original["date"]) + timedelta(hours=1)).isoformat(),
+            "state": {"description": "Postponed", "score": {"current": "2 - 1"}},
+        }
+        late = match(prefix, day, 1)
+        register_owned_page(connection, day, 0, [postponed, late], now - timedelta(hours=1))
+        result = ingest_next_discovery_debt(connection)
+        assert result["state"] == "PAGE_TERMINAL"
+        assert result["canonicalized"] == 2
+        assert connection.execute(
+            "SELECT fixture_status,kickoff_at FROM fixtures WHERE id=%s LIMIT 1", (original_id,)
+        ).fetchone() == ("POSTPONED", datetime.fromisoformat(postponed["date"]))
+        assert connection.execute(
+            "SELECT count(*) FROM fixture_schedule_observations WHERE fixture_id=%s LIMIT 1",
+            (original_id,),
+        ).fetchone() == (1,)
+        assert connection.execute(
+            "SELECT count(DISTINCT fixture_id) FROM provider_entity_mappings "
+            "WHERE provider='highlightly' AND entity_type='FIXTURE' "
+            "AND provider_entity_id=ANY(%s) LIMIT 1",
+            ([original["id"], late["id"]],),
+        ).fetchone() == (2,)
+
+
+def test_current_horizon_orphan_is_not_reacquired_automatically(database):
+    now = datetime.now(UTC)
+    today = now.astimezone(ZoneInfo("Europe/London")).date()
+    with psycopg.connect(database, autocommit=True) as connection:
+        seed_registry(connection, uuid4().hex, today)
+        connection.execute(
+            """INSERT INTO fixture_discovery_ingestion_debts
+               (request_fingerprint,response_hash,registry_version,query_date,page_offset,
+                page_limit,provider_rows,total_count,source_observed_at,state,
+                quarantine_reason,quarantined_at)
+               VALUES (%s,%s,%s,%s,0,100,100,157,%s,'ORPHANED_RETAINED_PAYLOAD',
+                       'EXACT_RESPONSE_VERSION_MISSING',CURRENT_TIMESTAMP)""",
+            (
+                discovery_page_fingerprint(today, 0),
+                "f" * 64,
+                current_registry_version(connection),
+                today,
+                now,
+            ),
+        )
+        sent = []
+        transport = SimpleNamespace(send=lambda request: sent.append(request.url))
+        result = scheduler.discover(connection, {}, now, transport)
+        assert result["state"] == "BLOCKED_ORPHANED_RETAINED_PAYLOAD"
+        assert result["date"] == str(today)
+        assert sent == []
 
 
 def test_multichunk_phase_yields_on_runtime_and_resumes_committed_cursor(database, monkeypatch):

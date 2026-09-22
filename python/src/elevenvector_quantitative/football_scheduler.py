@@ -15,7 +15,11 @@ from psycopg.types.json import Jsonb
 
 from .acquisition import AcquisitionService, QuotaPolicy, QuotaState, UrllibTransport
 from .adapters import HighlightlyAdapter
-from .discovery_pages import DISCOVERY_DEBT_ATOMIC_RUNTIME_SECONDS, pending_debt_for_page
+from .discovery_pages import (
+    DISCOVERY_DEBT_ATOMIC_RUNTIME_SECONDS,
+    orphaned_debt_for_page,
+    pending_debt_for_page,
+)
 from .features import PredictionStage
 from .operational_features import EvidenceBoundExceeded, operational_engine
 from .persistence import PostgresAcquisitionStore
@@ -50,7 +54,7 @@ from .shadow import (
 )
 from .universe_population import build_fixture_population_plan, current_registry_version
 
-POLICY_VERSION = "football-scheduler-v1.7.0"
+POLICY_VERSION = "football-scheduler-v1.8.0"
 B3_HASH = "6a30f3881b638257b79874dfbca6b575fce87ae4cde7d43d93250b36bf4abf10"
 DISCOVERY_CALLS = 2
 LIFECYCLE_CALLS = 2
@@ -119,40 +123,51 @@ def _next_owed_phase(phases, owed_phases):
 
 
 def retained_debt_selection_policy(connection):
-    """Alternate current-date freshness with durable historical FIFO service."""
+    """Inventory first, with one historical background opportunity every fourth run."""
     today = connection.execute(
         "SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'Europe/London')::date LIMIT 1"
     ).fetchone()[0]
     pending = connection.execute(
         """SELECT EXISTS(
                  SELECT 1 FROM fixture_discovery_ingestion_debts
-                 WHERE state='PENDING' AND query_date=%s
+                 WHERE state='PENDING' AND query_date BETWEEN %s AND %s::date+7
                ), EXISTS(
                  SELECT 1 FROM fixture_discovery_ingestion_debts
                  WHERE state='PENDING' AND query_date<%s
                ) LIMIT 1""",
-        (today, today),
+        (today, today, today),
     ).fetchone()
-    has_current, has_historical = pending
-    if not has_current:
-        return {"mode": "FIFO", "date": today, "last_serviced_date": None}
-    last = connection.execute(
-        """SELECT detail->'phases'->'debt'->>'date'
+    has_inventory, has_historical = pending
+    recent = connection.execute(
+        """SELECT detail->'phases'->'debt'->>'selection_policy',
+                  detail->'phases'->'debt'->>'date'
            FROM football_scheduler_runs
            WHERE state<>'RUNNING' AND detail->'phases'->'debt'->>'date' IS NOT NULL
-           ORDER BY started_at DESC,id DESC LIMIT 1"""
-    ).fetchone()
-    last_date = str(last[0]) if last else None
-    mode = "HISTORICAL" if has_historical and last_date == str(today) else "CURRENT"
-    return {"mode": mode, "date": today, "last_serviced_date": last_date}
+           ORDER BY started_at DESC,id DESC LIMIT 3"""
+    ).fetchall()
+    last_date = str(recent[0][1]) if recent else None
+    inventory_streak = len(recent) == 3 and all(
+        row[0] in {"INVENTORY", "CURRENT"} for row in recent
+    )
+    if has_inventory and (not has_historical or not inventory_streak):
+        mode = "INVENTORY"
+    elif has_historical:
+        mode = "HISTORICAL"
+    else:
+        mode = "FIFO"
+    return {
+        "mode": mode,
+        "date": today,
+        "last_serviced_date": last_date,
+        "background": mode == "HISTORICAL" and has_inventory,
+    }
 
 
-def service_retained_debt(connection, remaining_phases, owed_phases):
+def service_retained_debt(connection, remaining_phases, owed_phases, *, inventory_only=False):
     """Service one freshness-selected retained page through bounded atomic subchunks.
 
-    D0 and historical FIFO opportunities alternate when both exist. Reaching the
-    selected page's terminal state ends this phase; another debt receives the next
-    phase opportunity.
+    D0-D7 pages take inventory priority. Historical FIFO receives a short
+    background opportunity after at most three inventory debt runs.
     """
     budget = getattr(connection, "football_budget", None)
     phase_bytes_start = budget["bytes"] if budget is not None else 0
@@ -168,10 +183,13 @@ def service_retained_debt(connection, remaining_phases, owed_phases):
     stop_reason = "NO_RUNNABLE_DEBT"
     runtime_before_next = runtime_remaining(connection)
     selection = retained_debt_selection_policy(connection)
+    if inventory_only:
+        selection = {**selection, "mode": "INVENTORY", "background": False}
     connection.football_debt_selection_mode = selection["mode"]
     connection.football_debt_selection_date = selection["date"]
     try:
-        for attempt in range(1, DEBT_PHASE_CHUNK_LIMIT + 1):
+        chunk_limit = 2 if selection.get("background") else DEBT_PHASE_CHUNK_LIMIT
+        for attempt in range(1, chunk_limit + 1):
             result = ingest_next_discovery_debt(connection)
             last_result = result
             state = str(result.get("state", "UNKNOWN"))
@@ -208,7 +226,7 @@ def service_retained_debt(connection, remaining_phases, owed_phases):
             if totals["rows_processed"] >= DEBT_PHASE_PROVIDER_ROW_LIMIT:
                 stop_reason = "PHASE_PROVIDER_ROW_LIMIT"
                 break
-            if attempt == DEBT_PHASE_CHUNK_LIMIT:
+            if attempt == chunk_limit:
                 stop_reason = "PHASE_CHUNK_LIMIT"
                 break
             owed = _next_owed_phase(remaining_phases, owed_phases)
@@ -260,7 +278,7 @@ def service_retained_debt(connection, remaining_phases, owed_phases):
         "application_bytes_after": phase_bytes_end,
         "runtime_headroom_before_next_admission": runtime_before_next,
         "phase_provider_row_limit": DEBT_PHASE_PROVIDER_ROW_LIMIT,
-        "phase_chunk_limit": DEBT_PHASE_CHUNK_LIMIT,
+        "phase_chunk_limit": chunk_limit,
         **({"reason": last_result["reason"]} if "reason" in last_result else {}),
     }
 
@@ -422,6 +440,16 @@ def discover(connection, environment, now, transport, *, far=False):
             "offset": offset,
         }
     work = [selected]
+    day = date.fromisoformat(str(selected["date"]))
+    offset = int(selected["next_offset"])
+    if orphaned_debt_for_page(connection, day, offset, registry_version):
+        return {
+            "pages": 0,
+            "units": 0,
+            "state": "BLOCKED_ORPHANED_RETAINED_PAYLOAD",
+            "date": str(day),
+            "offset": offset,
+        }
     # Only the selected page is planned. Never preflight the entire 8-day ceiling.
     work = [{**work[0], "requests_max": 1}]
     units = usage(connection, now)
@@ -447,6 +475,12 @@ def discover(connection, environment, now, transport, *, far=False):
         diagnostics={"fixture_population": {"work": work}},
     )
     items, detail, warnings = _refresh_fixture_horizon(connection, executor, plan)
+    if detail.get("debt_registered"):
+        # A newly retained horizon page must not wait behind the next hourly
+        # scheduler cycle or an unrelated historical FIFO page.
+        detail["canonicalization"] = service_retained_debt(
+            connection, [], set(), inventory_only=True
+        )
     return {
         **detail,
         "date": work[0]["date"],
@@ -744,6 +778,10 @@ def run_football_scheduler(
         elif previous and previous[0] in ("near", "features"):
             # Retain the original legacy-failure fairness policy, including E's Run 1.
             phases = ["debt", "lifecycle", "features", "near", "far"]
+        # Historical cleanup is background work. It cannot consume the opening
+        # admission slot while a current-horizon acquisition is due.
+        if "debt" in phases and retained_debt_selection_policy(connection)["mode"] == "HISTORICAL":
+            phases = [phase for phase in phases if phase != "debt"] + ["debt"]
         phases = prioritize_owed_phases(phases, owed_before)
         detail["fairness"]["starting_phase"] = phases[0] if phases else None
         owed_phases = {row["phase"] for row in owed_before}
@@ -881,6 +919,10 @@ def run_football_scheduler(
                 )
             if phase == "features" and connection.football_next_fixture:
                 detail["continuation"]["feature_next"] = connection.football_next_fixture
+                deferred.append("features")
+            elif phase == "features" and len(result) >= FEATURE_LIMIT:
+                # A full bounded batch may have more due fixtures. Preserve a
+                # feature opportunity even when decision work also continues.
                 deferred.append("features")
             if phase == "decision" and result.get("continuation_required"):
                 deferred.append("decision")

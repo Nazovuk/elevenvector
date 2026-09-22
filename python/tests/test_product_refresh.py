@@ -96,6 +96,8 @@ class _PlanConnection:
             return _Result(rows=self.usage)
         if "FROM fixture_discovery_checkpoints" in sql:
             return _Result(rows=self.fixture_checkpoints)
+        if "FROM fixture_discovery_ingestion_debts" in sql:
+            return _Result(rows=[])
         if "SELECT registry_version FROM canonical_country_registry" in sql:
             return _Result(one=("canonical-football-universe-v1.1.0",))
         if "SELECT DISTINCT (fixture.kickoff_at AT TIME ZONE" in sql:
@@ -194,7 +196,7 @@ def test_complete_date_checkpoints_reuse_schedule_but_stale_dates_are_selective(
     assert "FIXTURE_DATE_PAGINATION_BOUND_EXCEEDED" in source
 
     stale = list(complete)
-    stale[0] = (*stale[0][:-1], now - timedelta(minutes=1))
+    stale[0] = (*stale[0][:5], now - timedelta(hours=13), stale[0][-1])
     expired = build_product_refresh_plan(
         _PlanConnection(fixture_checkpoints=stale),  # type: ignore[arg-type]
         as_of=now,

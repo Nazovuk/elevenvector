@@ -153,6 +153,20 @@ def pending_debt_for_page(
     )
 
 
+def orphaned_debt_for_page(
+    connection: psycopg.Connection[Any], day: date, offset: int, registry_version: str
+) -> bool:
+    return (
+        connection.execute(
+            """SELECT 1 FROM fixture_discovery_ingestion_debts
+               WHERE request_fingerprint=%s AND registry_version=%s
+                 AND state='ORPHANED_RETAINED_PAYLOAD' LIMIT 1""",
+            (discovery_page_fingerprint(day, offset), registry_version),
+        ).fetchone()
+        is not None
+    )
+
+
 def next_pending_debt(
     connection: psycopg.Connection[Any],
 ) -> DiscoveryIngestionDebt | None:
@@ -164,11 +178,19 @@ def next_pending_debt(
            FROM fixture_discovery_ingestion_debts
            WHERE state='PENDING'
            ORDER BY CASE
-             WHEN %s='CURRENT' AND query_date=%s THEN 0
+             WHEN %s='INVENTORY' AND query_date BETWEEN %s AND %s::date+7 THEN 0
              WHEN %s='HISTORICAL' AND query_date<%s THEN 0
              ELSE 1 END,
+             CASE WHEN %s='INVENTORY' THEN query_date END,
              source_observed_at,query_date,page_offset LIMIT 1""",
-        (selection_mode, selection_date, selection_mode, selection_date),
+        (
+            selection_mode,
+            selection_date,
+            selection_date,
+            selection_mode,
+            selection_date,
+            selection_mode,
+        ),
     ).fetchone()
     return DiscoveryIngestionDebt(*row) if row else None
 

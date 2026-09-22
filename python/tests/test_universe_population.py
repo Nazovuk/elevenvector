@@ -2,13 +2,17 @@ from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
 
+import pytest
+
 from elevenvector_quantitative.competition_universe import COUNTRIES
 from elevenvector_quantitative.production_capacity import CapacityInputs, build_capacity_model
 from elevenvector_quantitative.universe_population import (
     FixtureCheckpoint,
     PopulationMode,
     PopulationState,
+    RetainedInventoryPage,
     build_catalogue_plan,
+    inventory_date_state,
     london_horizon,
     next_page_state,
     plan_fixture_population,
@@ -57,7 +61,15 @@ def test_bootstrap_and_steady_state_are_distinct_and_cache_valid_skips() -> None
     horizon = london_horizon(NOW)
     checkpoints = [
         _complete(horizon[0], refresh_after=NOW + timedelta(minutes=1)),
-        _complete(horizon[1], refresh_after=NOW - timedelta(minutes=1)),
+        FixtureCheckpoint(
+            horizon[1],
+            PopulationMode.BOOTSTRAP,
+            300,
+            250,
+            "COMPLETE",
+            NOW - timedelta(hours=25),
+            NOW - timedelta(minutes=1),
+        ),
     ]
     plan = plan_fixture_population(
         as_of=NOW,
@@ -71,6 +83,56 @@ def test_bootstrap_and_steady_state_are_distinct_and_cache_valid_skips() -> None
     assert stale.reason == "DATE_TTL_EXPIRED"
     missing = next(item for item in plan.work if item.discovery_date == horizon[-1])
     assert missing.mode is PopulationMode.BOOTSTRAP
+
+
+def test_retained_two_page_inventory_is_not_complete_at_100_of_157() -> None:
+    day = london_horizon(NOW)[1]
+    first = RetainedInventoryPage(day, 0, 100, 157, NOW)
+    second = RetainedInventoryPage(day, 100, 57, 157, NOW)
+    assert inventory_date_state(None, first) == ("PARTIAL", "PARTIAL", 100)
+    plan = plan_fixture_population(
+        as_of=NOW, checkpoints=[], persisted_dates=[], used_today=0, retained_pages=[first]
+    )
+    work = next(item for item in plan.work if item.discovery_date == day)
+    assert work.next_offset == 100
+    assert plan.serializable()["date_states"][1] == {
+        "date": day.isoformat(),
+        "provider": "PARTIAL",
+        "canonicalization": "PARTIAL",
+    }
+    assert inventory_date_state(None, second) == ("COMPLETE", "PARTIAL", 200)
+    plan = plan_fixture_population(
+        as_of=NOW, checkpoints=[], persisted_dates=[], used_today=0, retained_pages=[second]
+    )
+    assert day in plan.fresh_dates
+    assert all(item.discovery_date != day for item in plan.work)
+    assert plan.serializable()["date_states"][1] == {
+        "date": day.isoformat(),
+        "provider": "COMPLETE",
+        "canonicalization": "PARTIAL",
+    }
+
+
+def test_rolling_inventory_refresh_is_near_date_only() -> None:
+    start = datetime(2026, 8, 14, 21, tzinfo=UTC)
+    horizon = london_horizon(start)
+    checkpoints = [
+        FixtureCheckpoint(day, PopulationMode.BOOTSTRAP, 100, 68, "COMPLETE", start, None)
+        for day in horizon
+    ]
+    tomorrow = start + timedelta(hours=3)
+    plan = plan_fixture_population(
+        as_of=tomorrow, checkpoints=checkpoints, persisted_dates=[], used_today=0
+    )
+    assert [item.discovery_date for item in plan.work] == [horizon[-1] + timedelta(days=1)]
+    older = [
+        FixtureCheckpoint(
+            day, PopulationMode.BOOTSTRAP, 100, 68, "COMPLETE", start - timedelta(days=2), None
+        )
+        for day in horizon
+    ]
+    plan = plan_fixture_population(as_of=start, checkpoints=older, persisted_dates=[], used_today=0)
+    assert [item.discovery_date for item in plan.work] == list(horizon[:2])
 
 
 def test_horizon_roll_adds_exactly_one_new_far_end_date() -> None:
@@ -106,6 +168,17 @@ def test_partial_and_quota_interruption_resume_from_next_offset() -> None:
         "PARTIAL_RESUMABLE",
     )
     assert next_page_state(offset=700, returned=3, total_count=703) == (800, "COMPLETE")
+
+
+def test_date_pagination_bound_fails_closed_before_another_provider_call() -> None:
+    day = london_horizon(NOW)[0]
+    checkpoint = FixtureCheckpoint(
+        day, PopulationMode.BOOTSTRAP, 1000, 1001, "PARTIAL_RESUMABLE", NOW, None
+    )
+    with pytest.raises(ValueError, match="FIXTURE_DATE_PAGINATION_BOUND_EXCEEDED"):
+        plan_fixture_population(
+            as_of=NOW, checkpoints=[checkpoint], persisted_dates=[], used_today=0
+        )
 
 
 def test_capacity_model_is_deterministic_and_rejects_invalid_scope() -> None:
