@@ -61,7 +61,7 @@ class Clock:
 
 @pytest.mark.parametrize("used,allowed", [(0, True), (79, True), (80, False), (100, False)])
 def test_network_reserve_before_each_request(monkeypatch, used, allowed):
-    monkeypatch.setattr(scheduler, "usage", lambda *a: used)
+    monkeypatch.setattr(scheduler, "shared_daily_usage", lambda *a: used)
     fake = Transport()
     guard = scheduler.GovernedTransport(fake, None, float("inf"))
     request = SimpleNamespace(
@@ -75,8 +75,8 @@ def test_network_reserve_before_each_request(monkeypatch, used, allowed):
     assert fake.calls == int(allowed)
 
 
-def test_global_cap_and_no_market_endpoint(monkeypatch):
-    monkeypatch.setattr(scheduler, "usage", lambda *a: 0)
+def test_global_cap_and_market_endpoint_allowlist(monkeypatch):
+    monkeypatch.setattr(scheduler, "shared_daily_usage", lambda *a: 0)
     transport = Transport()
     guard = scheduler.GovernedTransport(transport, None, float("inf"))
     for _ in range(4):
@@ -87,9 +87,15 @@ def test_global_cap_and_no_market_endpoint(monkeypatch):
         guard.send(SimpleNamespace(url="https://soccer.highlightly.net/odds"))
     assert transport.calls == 4
 
+    market_guard = scheduler.GovernedTransport(transport, None, float("inf"))
+    market_guard.send(SimpleNamespace(url="https://api.odds-api.io/v3/events?apiKey=secret"))
+    assert market_guard.calls[0]["query"] == "REDACTED"
+    with pytest.raises(RuntimeError, match="ENDPOINT"):
+        market_guard.send(SimpleNamespace(url="http://api.odds-api.io/v3/events"))
+
 
 def test_provider_error_stops_later_phases(monkeypatch):
-    monkeypatch.setattr(scheduler, "usage", lambda *a: 0)
+    monkeypatch.setattr(scheduler, "shared_daily_usage", lambda *a: 0)
     transport = Transport(429)
     guard = scheduler.GovernedTransport(transport, None, float("inf"))
     guard.send(SimpleNamespace(url="https://soccer.highlightly.net/matches"))
@@ -121,7 +127,7 @@ def test_authentication_rejects_before_database_access(monkeypatch):
 
 
 def test_transport_deadline_does_not_start_a_provider_call(monkeypatch):
-    monkeypatch.setattr(scheduler, "usage", lambda *a: 0)
+    monkeypatch.setattr(scheduler, "shared_daily_usage", lambda *a: 0)
     transport = Transport()
     guard = scheduler.GovernedTransport(transport, None, 0)
     with pytest.raises(scheduler.SchedulerYield, match="RUNTIME_BUDGET_CONTINUATION"):
@@ -142,7 +148,7 @@ def test_transport_deadline_does_not_start_a_provider_call(monkeypatch):
 )
 @pytest.mark.parametrize("phase", ["lifecycle", "far"])
 def test_network_phase_runtime_admission_boundary(monkeypatch, now, admitted, phase):
-    monkeypatch.setattr(scheduler, "usage", lambda *a: 0)
+    monkeypatch.setattr(scheduler, "shared_daily_usage", lambda *a: 0)
     clock = Clock(now)
     connection = SimpleNamespace()
     scheduler.start_budget(connection, 45.0, clock=clock)
@@ -162,7 +168,7 @@ def test_network_phase_runtime_admission_boundary(monkeypatch, now, admitted, ph
 
 
 def test_network_phase_classification_and_derived_headroom_are_exact():
-    assert scheduler.NETWORK_CAPABLE_PHASES == {"near", "lifecycle", "far"}
+    assert scheduler.NETWORK_CAPABLE_PHASES == {"near", "market", "lifecycle", "far"}
     assert set(scheduler.CANONICAL_PHASES) - scheduler.NETWORK_CAPABLE_PHASES == {
         "debt",
         "features",

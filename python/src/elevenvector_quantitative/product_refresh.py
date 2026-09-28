@@ -336,6 +336,105 @@ def _market_due_rows(
     return [(item[1], item[2], item[3]) for item in sorted(due, key=lambda item: item[0])]
 
 
+def acquire_scheduled_shadow_markets(
+    connection: psycopg.Connection[Any],
+    environment: dict[str, str],
+    *,
+    as_of: datetime,
+    artifact_hash: str,
+    transport: Any,
+) -> dict[str, object]:
+    """One bounded, durable opportunity using the existing market acquisition engine."""
+
+    rows = connection.execute(
+        """SELECT fixture.id,fixture.kickoff_at,competition.canonical_name,
+                  market.provider_updated_at,market.retrieved_at
+           FROM fixtures fixture
+           JOIN competition_seasons season ON season.id=fixture.competition_season_id
+           JOIN competitions competition ON competition.id=season.competition_id
+           JOIN canonical_competition_registry governed
+             ON governed.competition_id=competition.id
+           LEFT JOIN LATERAL (
+             SELECT provider_updated_at,retrieved_at FROM market_snapshots
+             WHERE fixture_id=fixture.id AND market='MATCH_RESULT_1X2'
+             ORDER BY COALESCE(provider_updated_at,retrieved_at) DESC,
+                      observed_at DESC,created_at DESC,id DESC LIMIT 1
+           ) market ON TRUE
+           WHERE fixture.fixture_status='SCHEDULED'
+             AND fixture.kickoff_at>%s AND fixture.kickoff_at<=%s
+             AND governed.product_enabled AND governed.market_eligible
+             AND governed.registry_status='ACTIVE'
+             AND governed.registry_version=(
+               SELECT registry_version FROM canonical_country_registry
+               ORDER BY created_at DESC,registry_version DESC LIMIT 1)
+             AND competition.canonical_name=ANY(%s)
+             AND EXISTS (
+               SELECT 1 FROM prediction_snapshots prediction
+               JOIN model_artifacts artifact ON artifact.id=prediction.model_artifact_id
+               WHERE prediction.fixture_id=fixture.id
+                 AND artifact.artifact_hash=%s
+                 AND prediction.registry_role='CHALLENGER'
+             )
+             AND NOT EXISTS (
+               SELECT 1 FROM football_market_attempts attempt
+               WHERE attempt.fixture_id=fixture.id AND attempt.attempt_date=%s
+             )
+           ORDER BY fixture.kickoff_at,fixture.id LIMIT 24""",
+        (
+            as_of,
+            as_of + StageSchedulePolicy().early_offset,
+            list(ODDS_API_IO_COMPETITION_ALIASES),
+            artifact_hash,
+            as_of.date(),
+        ),
+    ).fetchall()
+    freshness = FreshnessPolicy()
+    due = [
+        row
+        for row in rows
+        if (row[3] is None and row[4] is None)
+        or (
+            freshness.classify(
+                as_of=as_of, kickoff_at=row[1], provider_updated_at=row[3], retrieved_at=row[4]
+            )
+            is not FreshnessState.FRESH
+        )
+    ]
+    selected = due[:2]
+    if not selected:
+        return {
+            "status": "NO_DUE_MARKET",
+            "fixtures_attempted": 0,
+            "snapshots_persisted": 0,
+            "continuation_required": False,
+        }
+    if not environment.get("ODDS_API_IO_KEY", "").strip():
+        return {
+            "status": "BLOCKED_MARKET_PROVIDER_NOT_CONFIGURED",
+            "fixtures_attempted": 0,
+            "snapshots_persisted": 0,
+            "continuation_required": True,
+        }
+    before = len(transport.calls)
+    executor = BootstrapExecutor(connection, environment, transport=transport)
+    ids = [row[0] for row in selected]
+    snapshots = executor._markets(ids, as_of.date(), 2)
+    calls = len(transport.calls) - before
+    for fixture_id in ids:
+        connection.execute(
+            """INSERT INTO football_market_attempts(fixture_id,attempt_date)
+               VALUES (%s,%s) ON CONFLICT DO NOTHING""",
+            (fixture_id, as_of.date()),
+        )
+    return {
+        "status": "BOUNDED_MARKET_ATTEMPT" if calls else "CACHE_ONLY_MARKET_ATTEMPT",
+        "fixtures_attempted": len(ids),
+        "snapshots_persisted": snapshots,
+        "provider_calls": calls,
+        "continuation_required": len(due) > len(selected),
+    }
+
+
 def _market_decision_value_priority(
     *, feq: float | None, freshness: FreshnessState, has_market: bool
 ) -> tuple[int, float]:

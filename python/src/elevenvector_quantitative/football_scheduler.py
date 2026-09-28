@@ -1,4 +1,4 @@
-"""Football-only, resumable scheduler. No market, history acquisition or research path."""
+"""Resumable football and governed Shadow market scheduler."""
 
 from __future__ import annotations
 
@@ -23,7 +23,11 @@ from .discovery_pages import (
 from .features import PredictionStage
 from .operational_features import EvidenceBoundExceeded, operational_engine
 from .persistence import PostgresAcquisitionStore
-from .product_refresh import _refresh_fixture_horizon, ingest_next_discovery_debt
+from .product_refresh import (
+    _refresh_fixture_horizon,
+    acquire_scheduled_shadow_markets,
+    ingest_next_discovery_debt,
+)
 from .registry import (
     CalibrationBundle,
     CompatibilityError,
@@ -54,7 +58,7 @@ from .shadow import (
 )
 from .universe_population import build_fixture_population_plan, current_registry_version
 
-POLICY_VERSION = "football-scheduler-v1.8.0"
+POLICY_VERSION = "football-scheduler-v1.9.0"
 B3_HASH = "6a30f3881b638257b79874dfbca6b575fce87ae4cde7d43d93250b36bf4abf10"
 DISCOVERY_CALLS = 2
 LIFECYCLE_CALLS = 2
@@ -79,9 +83,9 @@ FAIRNESS_DEFER_REASONS = frozenset(
     {"APPLICATION_BUDGET_CONTINUATION", "RUNTIME_BUDGET_CONTINUATION"}
 )
 FAIRNESS_RUNTIME_RESERVE_SECONDS = 10
-CANONICAL_PHASES = ("debt", "near", "features", "decision", "lifecycle", "far")
+CANONICAL_PHASES = ("debt", "near", "features", "market", "decision", "lifecycle", "far")
 MAX_ELIGIBLE_PHASE_WAIT_CYCLES = len(CANONICAL_PHASES)
-NETWORK_CAPABLE_PHASES = frozenset({"near", "lifecycle", "far"})
+NETWORK_CAPABLE_PHASES = frozenset({"near", "market", "lifecycle", "far"})
 DEBT_PHASE_PROVIDER_ROW_LIMIT = 100
 DEBT_PHASE_CHUNK_LIMIT = 12
 DEBT_SUBCHUNK_APPLICATION_ESTIMATE = 100_000
@@ -94,9 +98,9 @@ def fairness_debts(connection):
            WHERE scheduler_key=%s
            ORDER BY deferred_at,
              array_position(
-               ARRAY['debt','near','features','decision','lifecycle','far']::text[],phase
+               ARRAY['debt','near','features','market','decision','lifecycle','far']::text[],phase
              )
-           LIMIT 7""",
+           LIMIT 8""",
         (SCHEDULER_KEY,),
     ).fetchall()
     if len(rows) > len(CANONICAL_PHASES):
@@ -336,6 +340,23 @@ def usage(connection, now):
     )
 
 
+def shared_daily_usage(connection, now):
+    return int(
+        connection.execute(
+            """SELECT GREATEST(
+                 (SELECT coalesce(sum(actual_units),0) FROM usage_ledger
+                  WHERE provider IN ('highlightly','odds_api_io','the_odds_api')
+                    AND occurred_at>=date_trunc('day',%s::timestamptz)),
+                 (SELECT count(*) FROM provider_requests
+                  WHERE provider IN ('highlightly','odds_api_io','the_odds_api')
+                    AND result_state IN ('SUCCEEDED','FAILED','RATE_LIMITED')
+                    AND requested_at>=date_trunc('day',%s::timestamptz))
+               ) LIMIT 1""",
+            (now, now),
+        ).fetchone()[0]
+    )
+
+
 def network_phase_preflight(connection, network_deadline):
     """Admit a provider operation only when its full timeout fits safely."""
     budget = getattr(connection, "football_budget", None)
@@ -359,9 +380,11 @@ class GovernedTransport:
 
     def send(self, request):
         url = urlsplit(request.url)
-        if url.hostname != "soccer.highlightly.net" or not (
+        football = url.hostname == "soccer.highlightly.net" and (
             url.path == "/matches" or url.path.startswith("/matches/")
-        ):
+        )
+        market = url.hostname == "api.odds-api.io" and url.path in ("/v3/events", "/v3/odds/multi")
+        if url.scheme != "https" or not (football or market):
             raise RuntimeError("FOOTBALL_ENDPOINT_NOT_ALLOWED")
         if self.stopped or len(self.calls) >= GLOBAL_CALLS:
             raise RuntimeError("FOOTBALL_NETWORK_BUDGET_EXHAUSTED")
@@ -370,11 +393,15 @@ class GovernedTransport:
         # before the scheduler's 43s internal boundary for bounded persistence
         # and finalization.
         network_phase_preflight(self.connection, self.deadline)
-        if usage(self.connection, datetime.now(UTC)) >= 80:
+        if shared_daily_usage(self.connection, datetime.now(UTC)) >= 80:
             self.stopped = True
             raise RuntimeError("FOOTBALL_RESERVE_STOP")
         preflight(self.connection, 180_000)  # Retention/ingestion room before any live request.
-        item = {"path": url.path, "query": url.query, "http_status": None}
+        item = {
+            "path": url.path,
+            "query": url.query if football else "REDACTED",
+            "http_status": None,
+        }
         self.calls.append(item)
         try:
             response = self.transport.send(request)
@@ -718,7 +745,8 @@ def run_football_scheduler(
         "AND to_regclass('football_materialization_attempts') IS NOT NULL "
         "AND to_regclass('fixture_discovery_ingestion_debts') IS NOT NULL "
         "AND to_regclass('fixture_discovery_ingestion_row_outcomes') IS NOT NULL "
-        "AND to_regclass('football_scheduler_phase_service_debts') IS NOT NULL LIMIT 1"
+        "AND to_regclass('football_scheduler_phase_service_debts') IS NOT NULL "
+        "AND to_regclass('football_market_attempts') IS NOT NULL LIMIT 1"
     ).fetchone()[0]
     if not ready:
         return {"state": "BLOCKED_SCHEMA_NOT_INSTALLED", "provider_calls": 0}
@@ -855,6 +883,14 @@ def run_football_scheduler(
                     deferred.append(phase)
                     detail.setdefault("deferred", {})[phase] = "PROVIDER_STOP"
                     continue
+                elif phase == "market":
+                    result = acquire_scheduled_shadow_markets(
+                        connection,
+                        environment,
+                        as_of=datetime.now(UTC),
+                        artifact_hash=B3_HASH,
+                        transport=network,
+                    )
                 elif phase == "lifecycle":
                     result = refresh_results(
                         connection,
@@ -913,6 +949,7 @@ def run_football_scheduler(
                     or result.get("canonical_results")
                     or result.get("status_updates")
                     or result.get("snapshots_inserted")
+                    or result.get("snapshots_persisted")
                     or result.get("fixtures")
                     or result.get("pages")
                     or result.get("stale_lookups")
@@ -926,6 +963,8 @@ def run_football_scheduler(
                 deferred.append("features")
             if phase == "decision" and result.get("continuation_required"):
                 deferred.append("decision")
+            if phase == "market" and result.get("continuation_required"):
+                deferred.append("market")
             if phase == "debt" and result.get("remaining_pages", 0):
                 deferred.append("debt")
                 debt_remaining = True

@@ -573,13 +573,11 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
     LEFT JOIN market_quote_observations AS away_quote ON away_quote.id = snapshot.away_quote_id
     WHERE snapshot.fixture_id = fixture.id
       AND snapshot.market IN ('MATCH_RESULT_1X2', '1X2', 'ONE_X_TWO')
-      AND (prediction.prediction_timestamp IS NULL OR (
-        (snapshot.provider_updated_at IS NULL
-          OR snapshot.provider_updated_at <= prediction.prediction_timestamp)
-        AND snapshot.observed_at <= prediction.prediction_timestamp
-        AND snapshot.retrieved_at <= prediction.prediction_timestamp
-        AND snapshot.created_at <= prediction.prediction_timestamp
-      ))
+      AND (snapshot.provider_updated_at IS NULL
+        OR snapshot.provider_updated_at <= CURRENT_TIMESTAMP)
+      AND snapshot.observed_at <= CURRENT_TIMESTAMP
+      AND snapshot.retrieved_at <= CURRENT_TIMESTAMP
+      AND snapshot.created_at <= CURRENT_TIMESTAMP
     ORDER BY COALESCE(snapshot.provider_updated_at,snapshot.retrieved_at) DESC,
              snapshot.observed_at DESC, snapshot.created_at DESC LIMIT 1
   ) AS market ON TRUE

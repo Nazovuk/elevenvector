@@ -315,7 +315,7 @@ def test_weekend_committed_continuation_resumes_without_duplicate_materializatio
                 counts == (len(targets), len(targets))
                 and result["state"] == "COMPLETE"
                 and {p for r in runs for p in r["phases"]}
-                == {"debt", "near", "far", "features", "decision", "lifecycle"}
+                == {"debt", "near", "far", "features", "market", "decision", "lifecycle"}
             ):
                 break
     assert counts == (len(targets), len(targets))
@@ -326,6 +326,7 @@ def test_weekend_committed_continuation_resumes_without_duplicate_materializatio
         "near",
         "far",
         "features",
+        "market",
         "decision",
         "lifecycle",
     }

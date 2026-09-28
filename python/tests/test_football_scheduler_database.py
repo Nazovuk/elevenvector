@@ -56,15 +56,33 @@ def bind(c, fid):
     )
 
 
-def seed(c, monkeypatch):
+def seed(c, monkeypatch, *, history_count=4):
     prefix = "scheduler-" + uuid4().hex
     now = datetime.now(UTC)
-    for i in range(4):
-        m = match(prefix, now - timedelta(days=5 - i), number=i, state="Finished")
+    for i in range(history_count):
+        m = match(prefix, now - timedelta(days=history_count + 1 - i), number=i, state="Finished")
         fid = persist_highlightly_fixture(c, m)
         HistoricalIngestionService(c).ingest_completed_result(
             fixture_id=fid, provider="highlightly", match=m, observed_at=now - timedelta(minutes=1)
         )
+        if history_count >= 12:
+            HistoricalIngestionService(c).ingest_completed_statistics(
+                fixture_id=fid,
+                provider="highlightly",
+                provider_fixture_id=m["id"],
+                statistics_payload=[
+                    {
+                        "team": {"id": team},
+                        "statistics": [
+                            {"name": "Shots on target", "value": 5},
+                            {"name": "Possession", "value": "52%"},
+                            {"name": "Key passes", "value": 9},
+                        ],
+                    }
+                    for team in (m["homeTeam"]["id"], m["awayTeam"]["id"])
+                ],
+                observed_at=now - timedelta(minutes=1),
+            )
     future = match(prefix, now + timedelta(hours=12), number=20)
     target = persist_highlightly_fixture(c, future)
     bind(c, target)
@@ -134,6 +152,144 @@ def test_due_b3_prediction_prospective_atomicity_and_idempotent_repeat(connectio
         ).fetchone()[0]
         == 1
     )
+
+
+@pytest.fixture()
+def market_connection():
+    from test_scheduler_decision_materialization_database import (
+        disposable_database,
+        migration_module,
+    )
+
+    with disposable_database("shadow_market_") as target:
+        migration_module().apply_migrations(target)
+        with psycopg.connect(target, autocommit=True, cursor_factory=SchedulerCursor) as connection:
+            sync_registry(connection)
+            yield connection
+
+
+def test_governed_market_phase_reuses_existing_wh_engine(market_connection, monkeypatch):
+    from elevenvector_quantitative.product_refresh import acquire_scheduled_shadow_markets
+    from elevenvector_quantitative.scheduler_budget import start_budget
+
+    connection = market_connection
+    target, _, artifact = seed(connection, monkeypatch, history_count=12)
+    now = datetime.now(UTC).replace(microsecond=0)
+    assert scheduler.materialize(connection, now, "a" * 40, time.monotonic() + 30)
+    before_market = scheduler.materialize_decisions(connection, now)
+    assert before_market["snapshots_inserted"] == 3
+    assert (
+        connection.execute(
+            "SELECT feq_snapshot FROM prediction_snapshots WHERE fixture_id=%s LIMIT 1", (target,)
+        ).fetchone()[0]
+        is not None
+    )
+    initial_states = connection.execute(
+        "SELECT DISTINCT state,feq,reason_codes FROM decision_snapshots "
+        "WHERE fixture_id=%s LIMIT 3",
+        (target,),
+    ).fetchall()
+    assert all(row[0] == "PASS_MARKET" for row in initial_states), initial_states
+    assert connection.execute(
+        "SELECT count(*) FROM market_intelligence_snapshots WHERE fixture_id=%s", (target,)
+    ).fetchone() == (0,)
+    home, away, kickoff = connection.execute(
+        "SELECT h.canonical_name,a.canonical_name,f.kickoff_at FROM fixtures f "
+        "JOIN teams h ON h.id=f.home_team_id JOIN teams a ON a.id=f.away_team_id "
+        "WHERE f.id=%s LIMIT 1",
+        (target,),
+    ).fetchone()
+
+    class MarketTransport:
+        def __init__(self):
+            self.calls = []
+
+        def send(self, request):
+            self.calls.append(request.url)
+            if "/events" in request.url:
+                payload = {
+                    "data": [
+                        {
+                            "id": "governed-event-1",
+                            "league": {"name": "England - Championship"},
+                            "homeTeam": {"name": home},
+                            "awayTeam": {"name": away},
+                            "date": kickoff.isoformat(),
+                        }
+                    ]
+                }
+            else:
+                payload = {
+                    "data": [
+                        {
+                            "id": "governed-event-1",
+                            "bookmaker": {"key": "williamhill", "name": "William Hill"},
+                            "market": "ML",
+                            "updatedAt": now.isoformat(),
+                            "outcomes": [
+                                {"name": home, "price": 2.1},
+                                {"name": "Draw", "price": 3.2},
+                                {"name": away, "price": 3.7},
+                            ],
+                        }
+                    ]
+                }
+            return TransportResponse(200, {}, json.dumps(payload).encode())
+
+    transport = MarketTransport()
+    start_budget(connection, time.monotonic() + 40)
+    governed = scheduler.GovernedTransport(transport, connection, time.monotonic() + 35)
+    first = acquire_scheduled_shadow_markets(
+        connection,
+        {"ODDS_API_IO_KEY": "disposable-test"},
+        as_of=now,
+        artifact_hash=artifact.artifact_hash,
+        transport=governed,
+    )
+    assert first["snapshots_persisted"] == 1, first
+    assert first["provider_calls"] == 2
+    assert len(governed.calls) == 2
+    assert all(item["query"] == "REDACTED" for item in governed.calls)
+    assert connection.execute(
+        "SELECT count(*) FROM market_snapshots WHERE fixture_id=%s", (target,)
+    ).fetchone() == (1,)
+    snapshot = connection.execute(
+        "SELECT bookmaker,evidence_quality_state,fair_probabilities FROM market_snapshots "
+        "WHERE fixture_id=%s LIMIT 1",
+        (target,),
+    ).fetchone()
+    assert snapshot[0] == "WILLIAM_HILL"
+    assert snapshot[2] is not None
+    assert len(snapshot[2]) == 3
+    second = acquire_scheduled_shadow_markets(
+        connection,
+        {"ODDS_API_IO_KEY": "disposable-test"},
+        as_of=now,
+        artifact_hash=artifact.artifact_hash,
+        transport=governed,
+    )
+    assert second["status"] == "NO_DUE_MARKET"
+    assert len(transport.calls) == 2
+    connection.football_budget["phase"] = "decision"
+    decision = scheduler.materialize_decisions(connection, datetime.now(UTC) + timedelta(seconds=1))
+    assert decision["snapshots_inserted"] == 3
+    assert connection.execute(
+        "SELECT count(*) FROM market_intelligence_snapshots WHERE fixture_id=%s", (target,)
+    ).fetchone() == (3,)
+    assert connection.execute(
+        "SELECT count(*) FROM decision_snapshots WHERE fixture_id=%s", (target,)
+    ).fetchone() == (6,)
+    final_rows = connection.execute(
+        "SELECT state,feq,baq,baq_components,model_probability,market_fair_probability,"
+        "offered_odds,reason_codes FROM decision_snapshots WHERE fixture_id=%s "
+        "AND market_intelligence_snapshot_id IS NOT NULL ORDER BY outcome LIMIT 3",
+        (target,),
+    ).fetchall()
+    assert len(final_rows) == 3
+    assert all(row[0] != "PASS_MARKET" for row in final_rows), final_rows
+    assert all(row[1] >= 70 and row[2] >= 0 for row in final_rows)
+    assert all(row[3] and len(row[3]) == 6 for row in final_rows)
+    assert all(all(value is not None for value in row[4:7]) for row in final_rows)
 
 
 def test_unavailable_fixture_evidence_is_persisted_and_visible(connection, monkeypatch):
@@ -265,6 +421,16 @@ def test_failure_records_phase_and_next_run_prioritizes_lifecycle(connection, mo
 
 def test_two_canonical_runs_progress_discovery_features_and_lifecycle(connection, monkeypatch):
     from urllib.parse import parse_qs, urlsplit
+
+    monkeypatch.setattr(
+        scheduler,
+        "acquire_scheduled_shadow_markets",
+        lambda *_args, **_kwargs: {
+            "status": "NO_DUE_MARKET",
+            "continuation_required": False,
+            "snapshots_persisted": 0,
+        },
+    )
 
     monkeypatch.setattr(
         scheduler,

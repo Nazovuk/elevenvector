@@ -29,5 +29,5 @@ def test_shadow_and_web_retain_latest_legitimate_prediction_and_bind_temporal_ma
     )
     assert "max(feature.prediction_timestamp)" not in shadow_source
     assert "available_by=market_cutoff" in shadow_source
-    assert "snapshot.created_at <= prediction.prediction_timestamp" in web_source
+    assert "snapshot.created_at <= CURRENT_TIMESTAMP" in web_source
     assert "prediction_snapshot_id = prediction.id" in web_source

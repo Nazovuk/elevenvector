@@ -771,12 +771,14 @@ def _exact_the_odds_api_alias(
 
 
 class BootstrapExecutor:
-    def __init__(self, connection: psycopg.Connection[Any], environment: dict[str, str]) -> None:
+    def __init__(
+        self, connection: psycopg.Connection[Any], environment: dict[str, str], *, transport=None
+    ) -> None:
         self.connection = connection
         store = PostgresAcquisitionStore(connection)
         used = self._provider_usage_today()
         self.acquisition = AcquisitionService(
-            UrllibTransport(),
+            transport or UrllibTransport(),
             store=store,
             quota_policies={
                 "highlightly": QuotaPolicy("highlightly", reserve_units=20),
@@ -799,9 +801,10 @@ class BootstrapExecutor:
     def _provider_usage_today(self) -> dict[str, int]:
         rows = self.connection.execute(
             "SELECT provider, COALESCE(sum(actual_units), 0)::int FROM usage_ledger "
-            "WHERE occurred_at >= CASE WHEN provider='the_odds_api' "
+            "WHERE provider IN ('highlightly','odds_api_io','the_odds_api') "
+            "AND occurred_at >= CASE WHEN provider='the_odds_api' "
             "THEN date_trunc('month', CURRENT_TIMESTAMP) "
-            "ELSE date_trunc('day', CURRENT_TIMESTAMP) END GROUP BY provider"
+            "ELSE date_trunc('day', CURRENT_TIMESTAMP) END GROUP BY provider LIMIT 3"
         ).fetchall()
         used = {"highlightly": 0, "odds_api_io": 0, "the_odds_api": 0}
         used.update({str(provider).lower(): int(units) for provider, units in rows})
@@ -1049,7 +1052,7 @@ class BootstrapExecutor:
                JOIN competitions competition ON competition.id = season.competition_id
                JOIN teams home ON home.id = fixture.home_team_id
                JOIN teams away ON away.id = fixture.away_team_id
-               WHERE fixture.id = ANY(%s)""",
+               WHERE fixture.id = ANY(%s) LIMIT 10""",
             (list(fixture_ids),),
         ).fetchall()
         fixture_order = {fixture_id: index for index, fixture_id in enumerate(fixture_ids)}

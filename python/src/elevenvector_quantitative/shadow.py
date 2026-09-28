@@ -581,6 +581,16 @@ class ShadowService:
                        SELECT 1 FROM decision_snapshots AS prior
                        WHERE prior.fixture_id = fixture.id AND prior.mode = 'SHADOW'
                          AND (prior.decided_at AT TIME ZONE 'UTC')::date = %s
+                         AND NOT EXISTS (
+                           SELECT 1 FROM market_snapshots AS newer_market
+                           WHERE newer_market.fixture_id = fixture.id
+                             AND newer_market.created_at > prior.decided_at
+                         )
+                         AND NOT EXISTS (
+                           SELECT 1 FROM prediction_snapshots AS newer_prediction
+                           WHERE newer_prediction.fixture_id = fixture.id
+                             AND newer_prediction.created_at > prior.decided_at
+                         )
                      )"""
             parameters.append(exclude_decided_on)
         parameters.extend((model_artifact_id, model_artifact_id))
@@ -652,7 +662,9 @@ class ShadowService:
             if prediction is not None:
                 forecast_count += 1
             feq = self._product_feq(prediction.feq_snapshot) if prediction is not None else None
-            market_cutoff = prediction.prediction_timestamp if prediction is not None else now
+            # Decisions use quotes known at decision time. Forecast features remain
+            # frozen at prediction_timestamp; a later quote is independent evidence.
+            market_cutoff = now
             snapshots = market_service.latest_snapshots_for_fixture(
                 fixture_id, available_by=market_cutoff
             )

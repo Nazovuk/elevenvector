@@ -110,6 +110,15 @@ def install_noop_phases(monkeypatch, calls, *, spend_before_far=False, debt_rema
     monkeypatch.setattr(scheduler, "discover", discover)
     monkeypatch.setattr(scheduler, "materialize", features)
     monkeypatch.setattr(scheduler, "materialize_decisions", decisions)
+    monkeypatch.setattr(
+        scheduler,
+        "acquire_scheduled_shadow_markets",
+        lambda *_args, **_kwargs: {
+            "status": "NO_DUE_MARKET",
+            "continuation_required": False,
+            "snapshots_persisted": 0,
+        },
+    )
     monkeypatch.setattr(scheduler, "refresh_results", lifecycle)
 
 
@@ -284,7 +293,7 @@ def test_six_phase_fifo_bound_and_concurrent_claim_exclusion(database, monkeypat
             seed_service_debt(connection, origin, phase, order)
         debts = scheduler.fairness_debts(connection)
         assert scheduler.prioritize_owed_phases([], debts) == list(scheduler.CANONICAL_PHASES)
-        assert len(debts) == scheduler.MAX_ELIGIBLE_PHASE_WAIT_CYCLES == 6
+        assert len(debts) == scheduler.MAX_ELIGIBLE_PHASE_WAIT_CYCLES == 7
 
     calls = []
     install_noop_phases(monkeypatch, calls, debt_remaining=False)
@@ -297,7 +306,7 @@ def test_six_phase_fifo_bound_and_concurrent_claim_exclusion(database, monkeypat
                 assert run(contender)["state"] == "SKIPPED_RUN_IN_PROGRESS"
                 assert contender.execute(
                     "SELECT count(*) FROM football_scheduler_phase_service_debts"
-                ).fetchone() == (6,)
+                ).fetchone() == (7,)
         finally:
             locked.execute("SELECT pg_advisory_unlock(hashtext(%s))", (scheduler.LOCK,))
 
