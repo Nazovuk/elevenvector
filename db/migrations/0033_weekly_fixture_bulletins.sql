@@ -7,6 +7,8 @@ CREATE TABLE weekly_fixture_bulletins (
     provider_date DATE NOT NULL,
     next_offset INTEGER NOT NULL DEFAULT 0 CHECK (next_offset>=0 AND next_offset%100=0),
     partition_total INTEGER CHECK (partition_total>=0),
+    partition_drift BOOLEAN NOT NULL DEFAULT FALSE,
+    total_count_drift BOOLEAN NOT NULL DEFAULT FALSE,
     partitions_completed INTEGER NOT NULL DEFAULT 0 CHECK (partitions_completed BETWEEN 0 AND 8),
     chunk_a_complete BOOLEAN NOT NULL DEFAULT FALSE,
     chunk_b_complete BOOLEAN NOT NULL DEFAULT FALSE,
@@ -22,6 +24,7 @@ CREATE TABLE weekly_fixture_bulletin_pages (
     request_fingerprint TEXT NOT NULL,
     response_hash TEXT NOT NULL,
     registry_version TEXT NOT NULL,
+    acquired_live BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY (week_start,provider_date,page_offset),
     FOREIGN KEY (request_fingerprint,response_hash,registry_version)
         REFERENCES fixture_discovery_ingestion_debts(request_fingerprint,response_hash,registry_version)

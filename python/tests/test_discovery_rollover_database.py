@@ -1361,7 +1361,9 @@ def test_weekly_bulletin_recovers_all_pages_ahead_of_historical_backlog(database
         assert first_complete_cycle <= 24
         assert (str(dates[1]), 100) in transport.calls
         assert (str(dates[4]), 100) in transport.calls
-        assert len(transport.calls) == sum(max(1, (n + 99) // 100) for n in totals.values())
+        assert len(transport.calls) == sum(
+            max(1, (n + 99) // 100) + int(n > 0 and n % 100 == 0) for n in totals.values()
+        )
         assert (
             connection.execute(
                 "SELECT count(*) FROM fixture_discovery_ingestion_row_outcomes "

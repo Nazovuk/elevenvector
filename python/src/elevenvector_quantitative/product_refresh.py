@@ -1413,13 +1413,31 @@ def ingest_next_discovery_debt(
                                 observed_at=debt.observed_at,
                             )
                     outcome, reason = "CANONICALIZED", "EXACT_PROVIDER_IDENTITY"
-                    items.append(
-                        {
-                            "provider_fixture_id": provider_fixture_id,
-                            "fixture_id": str(fixture_id),
-                            "status": source_status,
-                        }
-                    )
+                    if (
+                        week_bounds is not None
+                        and connection.execute(
+                            """SELECT 1 FROM weekly_fixture_bulletin_pages page
+                           JOIN fixture_discovery_ingestion_row_outcomes prior
+                             ON prior.request_fingerprint=page.request_fingerprint
+                            AND prior.response_hash=page.response_hash
+                            AND prior.registry_version=page.registry_version
+                           WHERE page.week_start=%s AND prior.provider_fixture_id=%s
+                             AND prior.outcome='CANONICALIZED' LIMIT 1""",
+                            (week_bounds[0].date(), provider_fixture_id),
+                        ).fetchone()
+                    ):
+                        # Preserve row evidence and any schedule update, but one
+                        # provider identity contributes only one weekly admission.
+                        outcome, reason = "EXCLUDED", "DUPLICATE_WEEKLY_PROVIDER_ID"
+                        fixture_id = None
+                    if outcome == "CANONICALIZED":
+                        items.append(
+                            {
+                                "provider_fixture_id": provider_fixture_id,
+                                "fixture_id": str(fixture_id),
+                                "status": source_status,
+                            }
+                        )
                 except (KeyError, TypeError, ValueError, psycopg.Error) as error:
                     outcome = "UNRESOLVED"
                     reason = "CANONICALIZATION_" + type(error).__name__.upper()

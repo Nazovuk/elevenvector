@@ -106,9 +106,11 @@ def test_complete_week_all_pages_and_no_hourly_refetch(connection, count, nonemp
             break
     else:
         pytest.fail("weekly inventory did not finish")
-    assert len([p for p in transport.calls if p[0] == transport.day]) == nonempty_pages
+    assert len([p for p in transport.calls if p[0] == transport.day]) == nonempty_pages + int(
+        count % 100 == 0
+    )
     # Six empty provider dates still require six physical calls, not six jobs.
-    assert len(transport.calls) == nonempty_pages + 6
+    assert len(transport.calls) == nonempty_pages + 6 + int(count % 100 == 0)
     row = connection.execute(
         "SELECT count(*),bool_and(chunk_a_complete AND chunk_b_complete),"
         "max(partitions_completed) FROM weekly_fixture_bulletins LIMIT 1"
@@ -181,20 +183,19 @@ def test_retained_page_resume_and_no_backlog_acquisition(connection):
     )
 
 
-def test_changed_total_blocks_without_restarting_partition(connection):
+@pytest.mark.parametrize("changed", [510, 490])
+def test_changed_total_advances_without_restarting_partition(connection, changed):
     transport = BulletinTransport(500)
     run(connection, transport)
-    transport.count = 510
-    for _ in range(10):
+    transport.count = changed
+    for _ in range(25):
         result = run(connection, transport)
-        if result and result["status"] == "BLOCKED_WEEKLY_PARTITION_TOTAL_CHANGED":
+        if result and result["status"] == "COMPLETE":
             break
-    else:
-        pytest.fail("totalCount drift was not blocked")
-    assert (
-        connection.execute("SELECT status FROM weekly_fixture_bulletins LIMIT 1").fetchone()[0]
-        == "PARTIAL"
-    )
+    assert result and result["status"] == "COMPLETE"
+    assert connection.execute(
+        "SELECT status,total_count_drift FROM weekly_fixture_bulletins LIMIT 1"
+    ).fetchone() == ("COMPLETE", True)
     assert transport.calls.count((transport.day, 0)) == 1
 
 
@@ -304,24 +305,35 @@ def test_daily_reserve_refuses_cold_acquisition_without_advancing(connection):
     ).fetchone() == ("PARTIAL", 0, 0)
 
 
-def test_repeated_ids_across_pages_cannot_claim_complete_partition(connection):
+def test_repeated_ids_across_pages_are_deduplicated_and_complete(connection):
     for offset in (0, 100):
         retain(
             connection,
             {
-                "data": [match("repeated", "2026-11-02", i) for i in range(100)],
+                "data": [match("repeated", "2026-11-02", i, governed=i == 0) for i in range(100)],
                 "pagination": {"offset": offset, "limit": 100, "totalCount": 200},
             },
             NOW.date(),
             offset,
         )
     transport = BulletinTransport(0)
-    for _ in range(8):
+    for _ in range(15):
         result = run(connection, transport)
-        if result and result["status"] == "BLOCKED_WEEKLY_PARTITION_ROW_COVERAGE":
+        if result and result["status"] == "COMPLETE":
             break
-    assert result and result["status"] == "BLOCKED_WEEKLY_PARTITION_ROW_COVERAGE"
-    assert transport.calls == []
+    assert result and result["status"] == "COMPLETE"
+    assert ("2026-11-02", 200) in transport.calls
+    assert (
+        connection.execute(
+            "SELECT count(*) FROM provider_entity_mappings WHERE provider='highlightly' "
+            "AND entity_type='FIXTURE' AND provider_entity_id='repeated-2026-11-02-0' LIMIT 1"
+        ).fetchone()[0]
+        == 1
+    )
     assert connection.execute(
-        "SELECT status,partitions_completed FROM weekly_fixture_bulletins LIMIT 1"
-    ).fetchone() == ("PARTIAL", 0)
+        "SELECT outcome,reason FROM fixture_discovery_ingestion_row_outcomes "
+        "WHERE provider_fixture_id='repeated-2026-11-02-0' ORDER BY reason LIMIT 3"
+    ).fetchall() == [
+        ("EXCLUDED", "DUPLICATE_WEEKLY_PROVIDER_ID"),
+        ("CANONICALIZED", "EXACT_PROVIDER_IDENTITY"),
+    ]

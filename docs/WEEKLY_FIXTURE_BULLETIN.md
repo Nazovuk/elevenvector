@@ -27,9 +27,13 @@ and two logical chunks. A broader provider range has not been established.
 Migration `0033_weekly_fixture_bulletins.sql` adds the weekly state and immutable
 page ownership. State includes week bounds, frozen registry version, current A/B
 chunk, provider date, offset, partition total, completed partition count, both chunk
-completion flags, weekly status, and last acquisition timestamp. Existing immutable
+completion flags, weekly status, last acquisition timestamp, partition/week drift flags,
+and whether a pinned page was acquired live. Existing immutable
 response versions, ingestion debts, row cursors, outcomes and receipts are reused.
 Existing daily checkpoints cannot skip pages of the new weekly inventory.
+
+Migration 0033 remains unshipped and was updated rather than adding 0034. Its new
+SHA-256 is `b49c020ca9349935cc748b5efbfd19865ad03354587ed870df83b2744e249751`.
 
 Each page is retained and pinned before reconciliation. Its row cursor survives
 application/runtime deferral. No later page is acquired until that page is terminal
@@ -38,11 +42,27 @@ governance classifies rows; out-of-week boundary rows are excluded. Raw evidence
 retained even when a competition is excluded. Background reconciliation also honors
 weekly ownership and cannot create separate daily checkpoints for owned pages.
 
-Each partition must have valid pagination, a stable total and the expected number
-of distinct provider fixture IDs across all reconciled pages. Changed totals,
-duplicate/missing row coverage, malformed pagination, unresolved governance, or
-orphaned evidence block completion. There is no automatic restart or refetch loop
-to hide inconsistent evidence. A blocked bulletin remains PARTIAL.
+`totalCount` is guidance, not completion authority. Actual row traversal drives
+exhaustion. A full 100-row page always advances by 100, even when metadata claims
+it is the final page. A current empty page establishes terminality regardless of
+stale totals. A current partial page terminates unless its own metadata requires
+more rows. A coherent retained partial/empty page may terminate an undrifted pass.
+A retained partial page in a drifted pass is reconciled, then advances to the next
+offset for terminal evidence. An ambiguous retained empty page has no useful rows:
+it requires one fresh request at that offset, bypassing the acquisition TTL cache.
+
+Changing totals or disagreement between actual row count and guidance persist a
+partition drift flag and a weekly drift audit flag. The latest total replaces the
+previous guidance; historical response content remains immutable. Each successfully
+reconciled page advances the durable cursor. There is no drift-only blocking state,
+no cursor reset and no repeated selection of a previously reconciled ambiguous page.
+Byte/runtime/quota/provider refusal remains a legitimate bounded continuation.
+
+Overlapping provider IDs retain separate immutable row evidence, but contribute
+only one weekly canonical admission. Existing canonical UUIDs and schedule updates
+are preserved. Replay cannot insert duplicate outcomes for the same evidence row.
+Malformed pagination, unresolved governance and orphaned evidence still block safe
+completion; metadata differences alone do not.
 
 COMPLETE requires every intersecting provider date to be exhausted and reconciled
 and both A/B chunks complete. Future hourly calls return before reading/fetching
@@ -60,11 +80,13 @@ and 750,000 application bytes per run, with Highlightly's 100/day allowance and
 chunk completion does not imply completion in one scheduler execution.
 
 For UTC date totals `n_d`, cold physical discovery calls are
-`sum(max(1, ceil(n_d / 100)))`: empty dates require one response to establish exhaustion.
+`sum(max(1, ceil(n_d / 100)) + int(n_d > 0 and n_d % 100 == 0))`: empty dates
+require one response; a full final page requires an additional empty probe.
 Retained pages reduce those calls. The call-only lower bound is `ceil(calls / 4)`
 runs; canonicalization, byte/runtime limits and other phases can require more.
 The 87/350/1,000 test inventories have respectively 1/4/10 nonempty pages plus
-six empty date pages: 7/10/16 calls, at least 2/3/4 runs in a winter week. No range
+six empty date pages, and a terminal probe for 1,000: 7/10/17 calls, at least
+2/3/5 runs in a winter week. Drift may require additional terminal probes. No range
 API is assumed. After COMPLETE, routine discovery calls/day are zero until rollover.
 
 ## Current Production week: read-only evidence
@@ -88,27 +110,40 @@ request, manual scheduler invocation, migration, or Production write was perform
   Oct 6 = 166/172; Oct 9 = 311/315/320; Oct 10 = 836/833;
   Oct 11 = 567/582/585.
 
-The 30-page inventory corresponds to at least eight cold acquisition runs if
-each had four available calls, before canonicalization/runtime constraints. All
-these pages can be read without new provider calls, but they cannot prove a
-complete consistent current-week bulletin. The new logic would stop at Oct 6's
-total mismatch rather than declare COMPLETE. Additional calls/rows required to
-resolve completeness cannot be established from this evidence. Routine fixture
-discovery calls for a qualified completed week would be zero; other lifecycle and
-market calls retain their separate existing policies.
+These are historical audit observations, not a newly executed Production read.
+The original `a4358a2` logic was reproduced from its exact Git source against a
+disposable database: Oct 6's retained 166/172 totals returned
+`BLOCKED_WEEKLY_PARTITION_TOTAL_CHANGED` twice at unchanged date/offset 100.
+
+The corrected code was tested against disposable Oct 4–11 state with these exact
+30 page/row/total shapes, an existing canonical fixture, and Oct 11 debts at offset
+400 row 12/100 and offset 500 row 0/85. It reconciled all retained rows, preserved
+all original response hashes/payloads and the existing fixture UUID, and completed
+both chunks without unresolved debt. Only four simulated live terminal probes were
+needed: Oct 6/200, Oct 9/400, Oct 10/900, Oct 11/600. They returned empty pages in
+the test. Real responses may require further bounded traversal. There was no cold
+reacquisition of the 30 pages. Every reconnect made cursor/reconciliation progress;
+the following completed-week execution made zero discovery requests.
+
+CURRENT_WEEK_RECOVERY_PATH = PROVEN locally. This establishes an automatic forward
+path after separately authorized activation; it does not claim Production completion.
+No Production provider requests, reads or mutations were made during the drift repair.
 
 ## Qualification and publication boundary
 
-Local qualification passes: 516 unit tests; 178 database tests on a fresh disposable
+Local qualification passes: 524 unit tests; 186 database tests on a fresh disposable
 UTF-8 PostgreSQL instance, one existing test skipped; `make verify` passes including
-repository sanity, secret guard, Ruff and TypeScript. Coverage includes pagination
+repository sanity, secret guard, Ruff and TypeScript; the web production build also
+passes. The one skipped test requires an exact local-only Production capture; its
+synthetic case runs. Coverage includes pagination
 87/350/1,000, durable scheduler reconnects, no completed-week rediscovery, rollover,
 early fixture persistence, replay/UUID/postponements, expired retained-page reuse
-without network, London/DST boundaries, orphan blocking, total drift, duplicate
+without network, London/DST boundaries, orphan blocking, total drift recovery, overlapping
 page IDs, shared byte/call ceilings, daily reserve, scheduler fairness/runtime,
 feature/Shadow/market/decision/lifecycle regressions and immutable ownership.
 
 This is local source qualification only. Current-week Production acceptance remains
-unproven due to inconsistent retained evidence. Migration has not been applied to
-Production. One local commit is authorized; push and deployment are not authorized.
+unproven until separately authorized activation and natural completion. Migration
+has not been applied to Production. One local commit is authorized; push and
+deployment are not authorized.
 Protected Highlightly audit scripts remain untouched. External cost: $0 / £0.

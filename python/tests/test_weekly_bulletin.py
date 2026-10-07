@@ -5,6 +5,7 @@ import pytest
 from elevenvector_quantitative.weekly_bulletin import (
     chunk_for,
     football_week,
+    partition_exhausted,
     provider_dates,
     validate_page,
 )
@@ -39,7 +40,7 @@ def test_monday_rollover_not_sliding_horizon():
 @pytest.mark.parametrize(
     "payload",
     [
-        {"data": [], "pagination": {"offset": 0, "limit": 100, "totalCount": 10}},
+        {"data": None, "pagination": {"offset": 0, "limit": 100, "totalCount": 10}},
         {"data": [], "pagination": {"offset": 0, "limit": 100, "totalCount": True}},
         {"data": [], "pagination": {"offset": 100, "limit": 100, "totalCount": 0}},
         {
@@ -51,3 +52,20 @@ def test_monday_rollover_not_sliding_horizon():
 def test_missing_truncated_or_wrong_partition_never_completes(payload):
     with pytest.raises(ValueError):
         validate_page(payload, date(2026, 11, 2), 0)
+
+
+@pytest.mark.parametrize(
+    "rows,total,offset,live,drift,done",
+    [
+        (100, 166, 100, False, False, False),
+        (100, 200, 100, True, False, False),
+        (72, 172, 100, False, True, False),
+        (72, 172, 100, True, True, True),
+        (50, 250, 100, True, False, False),
+        (0, 1000, 200, True, True, True),
+        (0, 0, 200, False, True, False),
+        (0, 0, 0, False, False, True),
+    ],
+)
+def test_terminal_authority(rows, total, offset, live, drift, done):
+    assert partition_exhausted(rows, total, offset, acquired_live=live, drift=drift) == done
