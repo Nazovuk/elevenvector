@@ -14,7 +14,6 @@ from elevenvector_quantitative import football_scheduler as scheduler
 from elevenvector_quantitative.acquisition import TransportResponse
 from elevenvector_quantitative.bootstrap import persist_highlightly_fixture
 from elevenvector_quantitative.competition_universe import sync_registry
-from elevenvector_quantitative.discovery_pages import DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS
 from elevenvector_quantitative.features import FeatureEngine
 from elevenvector_quantitative.ingestion import HistoricalIngestionService
 from elevenvector_quantitative.operational_features import EvidenceBoundExceeded, operational_engine
@@ -322,33 +321,33 @@ class Transport:
         return TransportResponse(200, {}, json.dumps(self.payload).encode())
 
 
-def test_discovery_resume_and_new_horizon_checkpoint(connection):
-    now = datetime.now(UTC)
-    today = now.date()
+def test_weekly_discovery_ignores_legacy_date_jobs(connection):
+    from test_weekly_bulletin_database import NOW, BulletinTransport, run
+
     version = connection.execute(
         "SELECT registry_version FROM canonical_country_registry ORDER BY created_at DESC LIMIT 1"
     ).fetchone()[0]
     connection.execute(
         "INSERT INTO fixture_discovery_checkpoints(provider,registry_version,discovery_date,"
         "operation_mode,next_offset,total_count,state) "
-        "VALUES ('highlightly',%s,%s,'BOOTSTRAP',200,678,'PARTIAL_RESUMABLE') "
-        "ON CONFLICT(provider,registry_version,discovery_date) "
-        "DO UPDATE SET next_offset=200,state='PARTIAL_RESUMABLE'",
-        (version, today),
+        "VALUES ('highlightly',%s,%s,'BOOTSTRAP',200,678,'PARTIAL_RESUMABLE')",
+        (version, NOW.date()),
     )
-    # Synthetic page stays partial; next invocation must request offset 300.
-    transport = Transport(
-        {"data": [{"league": {"id": "not-governed"}}] * 100, "pagination": {"totalCount": 678}}
+    transport = BulletinTransport(350)
+    for _ in range(15):
+        result = run(connection, transport)
+        if result and result["status"] == "COMPLETE":
+            break
+    assert result and result["status"] == "COMPLETE"
+    assert [p[1] for p in transport.calls if p[0] == transport.day] == [0, 100, 200, 300]
+    assert (
+        connection.execute("SELECT count(*) FROM weekly_fixture_bulletins LIMIT 1").fetchone()[0]
+        == 1
     )
-    result = scheduler.discover(connection, {"HIGHLIGHTLY_API_KEY": "test"}, now, transport)
-    assert result["offset"] == 200
-    again = scheduler.discover(connection, {"HIGHLIGHTLY_API_KEY": "test"}, now, transport)
-    assert again["offset"] == 300
-    future = scheduler.discover(
-        connection, {"HIGHLIGHTLY_API_KEY": "test"}, now, transport, far=True
-    )
-    assert future["date"] == str(today + timedelta(days=1))
-    assert len(transport.urls) == 3
+    assert connection.execute(
+        "SELECT count(*),max(next_offset) FROM fixture_discovery_checkpoints LIMIT 1"
+    ).fetchone() == (1, 200)
+    assert scheduler.discover(connection, {}, NOW, transport, far=True)["state"] == "NO_WORK"
 
 
 def test_run_phases_do_not_starve_and_overlap_lock(connection, monkeypatch):
@@ -444,21 +443,9 @@ def test_two_canonical_runs_progress_discovery_features_and_lifecycle(connection
     )
     target, future, _ = seed(connection, monkeypatch)
     now = datetime.now(UTC)
-    today = now.date()
     stale = match("stale-" + uuid4().hex, now - timedelta(days=1), number=99)
     stale_id = persist_highlightly_fixture(connection, stale)
     stale["state"] = {"description": "Finished", "score": {"current": "1 - 0"}}
-    version = connection.execute(
-        "SELECT registry_version FROM canonical_country_registry ORDER BY created_at DESC LIMIT 1"
-    ).fetchone()[0]
-    connection.execute(
-        "INSERT INTO fixture_discovery_checkpoints(provider,registry_version,discovery_date,"
-        "operation_mode,next_offset,total_count,state) "
-        "VALUES ('highlightly',%s,%s,'BOOTSTRAP',200,678,'PARTIAL_RESUMABLE') "
-        "ON CONFLICT(provider,registry_version,discovery_date) "
-        "DO UPDATE SET next_offset=200,state='PARTIAL_RESUMABLE'",
-        (version, today),
-    )
 
     class PipelineTransport:
         def __init__(self):
@@ -469,30 +456,28 @@ def test_two_canonical_runs_progress_discovery_features_and_lifecycle(connection
             day = q["date"][0]
             offset = int(q["offset"][0])
             self.calls.append((day, offset))
-            if day == str(today):
-                # Keep provider date identity valid even when +12h crosses UTC midnight.
-                data = [future] if future["date"][:10] == day else []
-                data += [{"league": {"id": "outside"}}] * (100 - len(data))
-                payload = {"data": data, "pagination": {"totalCount": 678}}
-            elif day == stale["date"][:10]:
-                payload = {"data": [stale], "pagination": {"totalCount": 1}}
-            else:
-                payload = {"data": [], "pagination": {"totalCount": 0}}
+            data = [row for row in (future, stale) if row["date"][:10] == day]
+            payload = {
+                "data": data[offset : offset + 100],
+                "pagination": {"totalCount": len(data), "offset": offset, "limit": 100},
+            }
             return TransportResponse(200, {}, json.dumps(payload).encode())
 
     transport = PipelineTransport()
     env = {"ELEVENVECTOR_CODE_COMMIT": "a" * 40, "HIGHLIGHTLY_API_KEY": "test"}
-    first = scheduler.run_football_scheduler(connection, env, transport=transport)
-    assert first["state"] == "COMPLETE", first
-    assert first["phases"]["near"]["offset"] == 200
-    assert first["phases"]["near"]["canonicalization"]["rows_processed"] == 100
-    tomorrow = today + timedelta(days=1)
-    expected_hole = (
-        tomorrow + timedelta(days=1) if future["date"][:10] == str(tomorrow) else tomorrow
-    )
-    assert first["phases"]["far"]["date"] == str(expected_hole)
+    runs = []
+    for _ in range(12):
+        result = scheduler.run_football_scheduler(connection, env, transport=transport)
+        assert result["state"] != "FAILED", result
+        runs.append(result)
+        state = connection.execute("SELECT status FROM weekly_fixture_bulletins LIMIT 1").fetchone()
+        if state and state[0] == "COMPLETE":
+            break
+    assert state[0] == "COMPLETE"
     assert any(
-        r["fixture_id"] == str(target) and r["prediction_id"] for r in first["phases"]["features"]
+        row["fixture_id"] == str(target) and row["prediction_id"]
+        for result in runs
+        for row in result["phases"].get("features", [])
     )
     assert (
         connection.execute(
@@ -500,26 +485,20 @@ def test_two_canonical_runs_progress_discovery_features_and_lifecycle(connection
         ).fetchone()[0]
         == 1
     )
-    second = scheduler.run_football_scheduler(connection, env, transport=transport)
-    assert second["state"] == "COMPLETE", second
-    assert second["phases"]["debt"]["rows_processed"] == 0
-    assert first["phases"]["near"]["canonicalization"]["chunks_committed"] > 1
-    assert all(
-        chunk["provider_rows_scanned"] <= DISCOVERY_DEBT_CHUNK_PROVIDER_ROWS
-        for chunk in first["phases"]["near"]["canonicalization"]["chunks"]
-    )
-    assert second["phases"]["near"]["status"] == "PAGE_COMMITTED"
-    assert second["phases"]["near"]["offset"] == 300
-    subsequent = [scheduler.run_football_scheduler(connection, env, transport=transport)]
-    assert subsequent[0]["phases"]["debt"]["rows_processed"] <= 100
     assert (
         connection.execute(
             "SELECT count(*) FROM prediction_snapshots WHERE fixture_id=%s", (target,)
         ).fetchone()[0]
         == 1
     )
-    assert transport.calls.count((str(today), 200)) == 1
-    assert all(len(r["provider_calls"]) <= 4 for r in (first, second, *subsequent))
+    assert all(len(result["provider_calls"]) <= 4 for result in runs)
+    # Completed inventory remains a no-op while other scheduler phases continue.
+    monkeypatch.setattr(scheduler, "refresh_results", lambda *a, **kw: {})
+    before = list(transport.calls)
+    final = scheduler.run_football_scheduler(connection, env, transport=transport)
+    assert final["state"] == "COMPLETE", final
+    assert transport.calls == before
+    assert final["phases"]["near"]["status"] == "COMPLETE"
 
 
 def test_materialization_rollback_after_inference_failure(connection, monkeypatch):

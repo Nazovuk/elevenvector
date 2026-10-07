@@ -259,21 +259,26 @@ def test_weekend_committed_continuation_resumes_without_duplicate_materializatio
             query = parse_qs(urlsplit(request.url).query)
             day, offset = query["date"][0], int(query["offset"][0])
             self.calls.append((day, offset))
-            if day == str(now.date()):
-                # Full 100-row page with 14 already canonical governed fixtures.
-                outside = [
+            # Provider dates remain physical partitions of one weekly job.
+            rows = [row for row in payloads[:14] + [stale] if row["date"][:10] == day]
+            outside = (
+                [
                     {
-                        **payloads[i % 24],
-                        "id": "outside-" + str(i),
+                        **payloads[0],
+                        "id": f"outside-{day}-{i}",
+                        "date": f"{day}T12:00:00Z",
                         "league": {"id": "outside", "name": "Untracked", "season": 2026},
                     }
                     for i in range(86)
                 ]
-                payload = {"data": payloads[:14] + outside, "pagination": {"totalCount": 678}}
-            elif day == stale["date"][:10]:
-                payload = {"data": [stale], "pagination": {"totalCount": 1}}
-            else:
-                payload = {"data": [], "pagination": {"totalCount": 0}}
+                if day == str(now.date())
+                else []
+            )
+            rows += outside
+            payload = {
+                "data": rows[offset : offset + 100],
+                "pagination": {"totalCount": len(rows), "offset": offset, "limit": 100},
+            }
             return TransportResponse(200, {}, json.dumps(payload).encode())
 
     transport = WeekendTransport()
@@ -330,10 +335,14 @@ def test_weekend_committed_continuation_resumes_without_duplicate_materializatio
         "decision",
         "lifecycle",
     }
-    expected_first = (stale["date"][:10], 0) if resume_phase == "legacy" else (str(now.date()), 300)
+    from elevenvector_quantitative.weekly_bulletin import football_week, provider_dates
+
+    weekly_first = str(provider_dates(*football_week(now))[0])
+    expected_first = (stale["date"][:10], 0) if resume_phase == "legacy" else (weekly_first, 0)
     assert transport.calls[0] == expected_first
-    assert (str(now.date()), 300) in transport.calls
-    assert not any(day == str(now.date()) and offset < 300 for day, offset in transport.calls)
+    assert (str(now.date()), 0) in transport.calls
+    # Existing sliding-date offset 300 cannot skip the new weekly inventory.
+    assert not any(offset >= 300 for _, offset in transport.calls)
     assert all(len(r["provider_calls"]) <= 4 for r in runs)
     with psycopg.connect(database) as c:
         assert (
@@ -447,5 +456,13 @@ def test_deferral_before_any_work_does_not_claim_forward_progress(database, monk
         result = scheduler.run_football_scheduler(c, {"ELEVENVECTOR_CODE_COMMIT": "a" * 40})
         assert result["state"] == "PARTIAL"
         assert result["result"] == "PARTIAL_BUDGET_DEFERRED"
-        assert result["continuation"]["phases"] == ["near", "far"]
+        assert result["continuation"]["phases"] == [
+            "debt",
+            "near",
+            "features",
+            "market",
+            "decision",
+            "lifecycle",
+            "far",
+        ]
         assert result["provider_calls"] == []

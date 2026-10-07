@@ -4,27 +4,20 @@ from __future__ import annotations
 
 import hashlib
 import time
-from datetime import UTC, date, datetime, timedelta
-from types import SimpleNamespace
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
 from uuid import uuid4
-from zoneinfo import ZoneInfo
 
 from psycopg.types.json import Jsonb
 
-from .acquisition import AcquisitionService, QuotaPolicy, QuotaState, UrllibTransport
-from .adapters import HighlightlyAdapter
+from .acquisition import UrllibTransport
 from .discovery_pages import (
     DISCOVERY_DEBT_ATOMIC_RUNTIME_SECONDS,
-    orphaned_debt_for_page,
-    pending_debt_for_page,
 )
 from .features import PredictionStage
 from .operational_features import EvidenceBoundExceeded, operational_engine
-from .persistence import PostgresAcquisitionStore
 from .product_refresh import (
-    _refresh_fixture_horizon,
     acquire_scheduled_shadow_markets,
     ingest_next_discovery_debt,
 )
@@ -56,9 +49,9 @@ from .shadow import (
     StageSchedulePolicy,
     validate_prospective_prediction,
 )
-from .universe_population import build_fixture_population_plan, current_registry_version
+from .weekly_bulletin import acquire_weekly_bulletin
 
-POLICY_VERSION = "football-scheduler-v1.9.0"
+POLICY_VERSION = "football-scheduler-v1.10.0-weekly-bulletin"
 B3_HASH = "6a30f3881b638257b79874dfbca6b575fce87ae4cde7d43d93250b36bf4abf10"
 DISCOVERY_CALLS = 2
 LIFECYCLE_CALLS = 2
@@ -425,99 +418,16 @@ def discovery_work(work, today, *, far=False):
 
 
 def discover(connection, environment, now, transport, *, far=False):
-    population = build_fixture_population_plan(
-        connection, as_of=now, used_today=usage(connection, now), catalogue_units=0
-    )
-    today = now.astimezone(ZoneInfo("Europe/London")).date()
-    planned = population.serializable()["work"]
-    work = discovery_work(planned, today, far=far)
-    if not work:
-        return {"pages": 0, "units": 0, "state": "FRESH"}
-    registry_version = current_registry_version(connection)
-    ordered = sorted(planned, key=lambda row: (row["date"], row["next_offset"]))
+    """One weekly job; legacy far slots do not run an independent acquisition."""
     if far:
-        candidates = [
-            row for row in ordered if row["reason"] == "DATE_MISSING_FROM_CANONICAL_HORIZON"
-        ] or ordered
-    else:
-        candidates = [row for row in ordered if row["date"] <= str(today + timedelta(days=1))]
-        candidates = candidates or ordered
-    selected = next(
-        (
-            row
-            for row in candidates
-            if not pending_debt_for_page(
-                connection,
-                date.fromisoformat(str(row["date"])),
-                int(row["next_offset"]),
-                registry_version,
-            )
-        ),
-        None,
-    )
-    if selected is None:
-        selected = work[0]
-        day = date.fromisoformat(str(selected["date"]))
-        offset = int(selected["next_offset"])
-        return {
-            "pages": 0,
-            "units": 0,
-            "state": "DEBT_PENDING",
-            "date": str(day),
-            "offset": offset,
-        }
-    work = [selected]
-    day = date.fromisoformat(str(selected["date"]))
-    offset = int(selected["next_offset"])
-    if orphaned_debt_for_page(connection, day, offset, registry_version):
-        return {
-            "pages": 0,
-            "units": 0,
-            "state": "BLOCKED_ORPHANED_RETAINED_PAYLOAD",
-            "date": str(day),
-            "offset": offset,
-        }
-    # Only the selected page is planned. Never preflight the entire 8-day ceiling.
-    work = [{**work[0], "requests_max": 1}]
-    units = usage(connection, now)
-    service = AcquisitionService(
-        transport,
-        store=PostgresAcquisitionStore(connection),
-        quota_policies={"highlightly": QuotaPolicy("highlightly", reserve_units=20)},
-        quota_states={
-            "highlightly": QuotaState(remaining=max(0, 100 - units), used=units, limit=100)
-        },
-        max_attempts=1,
-    )
-    executor = SimpleNamespace(
-        highlightly=HighlightlyAdapter(service, environment.get("HIGHLIGHTLY_API_KEY"))
-    )
-    plan = SimpleNamespace(
+        return {"state": "NO_WORK", "pages": 0, "provider_calls": 0}
+    return acquire_weekly_bulletin(
+        connection,
+        environment,
         as_of=now,
-        horizon_start=today,
-        horizon_end=datetime.combine(
-            today + timedelta(days=8), datetime.min.time(), tzinfo=ZoneInfo("Europe/London")
-        ),
-        fixture_dates_due=1,
-        diagnostics={"fixture_population": {"work": work}},
+        transport=transport,
+        used_today=usage(connection, now),
     )
-    items, detail, warnings = _refresh_fixture_horizon(connection, executor, plan)
-    if detail.get("debt_registered"):
-        # A newly retained horizon page must not wait behind the next hourly
-        # scheduler cycle or an unrelated historical FIFO page.
-        detail["canonicalization"] = service_retained_debt(
-            connection, [], set(), inventory_only=True
-        )
-    return {
-        **detail,
-        "date": work[0]["date"],
-        "offset": work[0]["next_offset"],
-        "fixtures": len(items),
-        "warnings": warnings,
-        "status": "BLOCKED_PROVIDER"
-        if any(w.startswith("FIXTURE_SOURCE_") for w in warnings)
-        else "PAGE_COMMITTED",
-    }
 
 
 def due_fixtures(connection, now):
@@ -746,7 +656,9 @@ def run_football_scheduler(
         "AND to_regclass('fixture_discovery_ingestion_debts') IS NOT NULL "
         "AND to_regclass('fixture_discovery_ingestion_row_outcomes') IS NOT NULL "
         "AND to_regclass('football_scheduler_phase_service_debts') IS NOT NULL "
-        "AND to_regclass('football_market_attempts') IS NOT NULL LIMIT 1"
+        "AND to_regclass('football_market_attempts') IS NOT NULL "
+        "AND to_regclass('weekly_fixture_bulletins') IS NOT NULL "
+        "AND to_regclass('weekly_fixture_bulletin_pages') IS NOT NULL LIMIT 1"
     ).fetchone()[0]
     if not ready:
         return {"state": "BLOCKED_SCHEMA_NOT_INSTALLED", "provider_calls": 0}
@@ -806,8 +718,7 @@ def run_football_scheduler(
         elif previous and previous[0] in ("near", "features"):
             # Retain the original legacy-failure fairness policy, including E's Run 1.
             phases = ["debt", "lifecycle", "features", "near", "far"]
-        # Historical cleanup is background work. It cannot consume the opening
-        # admission slot while a current-horizon acquisition is due.
+        # Preserve historical retained-evidence cleanup as background work.
         if "debt" in phases and retained_debt_selection_policy(connection)["mode"] == "HISTORICAL":
             phases = [phase for phase in phases if phase != "debt"] + ["debt"]
         phases = prioritize_owed_phases(phases, owed_before)
@@ -963,8 +874,8 @@ def run_football_scheduler(
                 deferred.append("features")
             if phase == "decision" and result.get("continuation_required"):
                 deferred.append("decision")
-            if phase == "market" and result.get("continuation_required"):
-                deferred.append("market")
+            if phase in {"near", "market"} and result.get("continuation_required"):
+                deferred.append(phase)
             if phase == "debt" and result.get("remaining_pages", 0):
                 deferred.append("debt")
                 debt_remaining = True
@@ -977,7 +888,7 @@ def run_football_scheduler(
             )
         # A retained backlog is serviced first on every cycle, while the other
         # queues retain one bounded opportunity per cycle.
-        phases = list(all_phases) if debt_remaining else deferred
+        phases = list(all_phases) if debt_remaining or "near" in deferred else deferred
         detail["continuation"] = {"phases": phases} if phases else None
         blocked = any(
             isinstance(v, dict) and str(v.get("status", "")).startswith("BLOCKED")

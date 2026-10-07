@@ -1279,11 +1279,34 @@ def _checkpoint_fixture_page(
 
 def ingest_next_discovery_debt(
     connection: psycopg.Connection[Any],
+    *,
+    debt=None,
+    week_bounds=None,
 ) -> dict[str, object]:
-    """Commit one bounded retained-page chunk independent of the D0-D7 horizon."""
-    debt = next_pending_debt(connection)
+    """Commit one bounded retained-page chunk, optionally owned by a weekly bulletin."""
+    debt = debt if debt is not None else next_pending_debt(connection)
     if debt is None:
         return {"state": "NO_WORK", "rows_processed": 0, "remaining_pages": 0}
+    # Legacy background reconciliation may resume an owned weekly page too.
+    # Honor its London membership and never create independent date checkpoints.
+    if (
+        week_bounds is None
+        and connection.execute(
+            "SELECT to_regclass('weekly_fixture_bulletin_pages') IS NOT NULL LIMIT 1"
+        ).fetchone()[0]
+    ):
+        owner = connection.execute(
+            """SELECT week_start FROM weekly_fixture_bulletin_pages
+               WHERE request_fingerprint=%s AND response_hash=%s AND registry_version=%s
+               ORDER BY week_start DESC LIMIT 1""",
+            (debt.fingerprint, debt.response_hash, debt.registry_version),
+        ).fetchone()
+        if owner:
+            london = ZoneInfo("Europe/London")
+            week_bounds = (
+                datetime.combine(owner[0], datetime.min.time(), london),
+                datetime.combine(owner[0] + timedelta(days=7), datetime.min.time(), london),
+            )
     active_leagues = {
         str(row[0])
         for row in connection.execute(
@@ -1353,7 +1376,13 @@ def ingest_next_discovery_debt(
             league = match.get("league")
             league_id = _provider_id(league) if isinstance(league, dict) else ""
             target = TARGET_BY_LEAGUE.get(league_id)
-            if league_id not in active_leagues:
+            outside_week = False
+            if week_bounds is not None:
+                kickoff = _aware_datetime(match.get("date"))
+                outside_week = not week_bounds[0] <= kickoff < week_bounds[1]
+            if outside_week:
+                reason = "OUTSIDE_LONDON_WEEK"
+            elif league_id not in active_leagues:
                 reason = "OUTSIDE_ACTIVE_REGISTRY"
             elif target is None:
                 outcome, reason = "UNRESOLVED", "ACTIVE_REGISTRY_TARGET_MISSING"
@@ -1438,35 +1467,37 @@ def ingest_next_discovery_debt(
         )
         if terminal:
             record_page_ingestion_evidence(connection, debt)
-            complete = (
-                debt.provider_rows == 0 or debt.page_offset + debt.provider_rows >= debt.total_count
-            )
-            existing = connection.execute(
-                """SELECT operation_mode FROM fixture_discovery_checkpoints
-                   WHERE provider='highlightly' AND registry_version=%s
-                     AND discovery_date=%s LIMIT 1""",
-                (debt.registry_version, debt.query_date),
-            ).fetchone()
-            mode = str(existing[0]) if existing else "BOOTSTRAP"
-            today = datetime.now(ZoneInfo("Europe/London")).date()
-            refresh_after = (
-                debt.observed_at + schedule_refresh_ttl(max(0, (debt.query_date - today).days))
-                if complete
-                else None
-            )
-            _checkpoint_fixture_page(
-                connection,
-                day=debt.query_date,
-                mode=mode,
-                next_offset=debt.page_offset + debt.page_limit,
-                total_count=debt.total_count,
-                state="COMPLETE" if complete else "PARTIAL_RESUMABLE",
-                observed_at=debt.observed_at,
-                refresh_after=refresh_after,
-                fingerprint=debt.fingerprint,
-                registry_version=debt.registry_version,
-                evidence_response_hash=debt.response_hash,
-            )
+            if week_bounds is None:
+                complete = (
+                    debt.provider_rows == 0
+                    or debt.page_offset + debt.provider_rows >= debt.total_count
+                )
+                existing = connection.execute(
+                    """SELECT operation_mode FROM fixture_discovery_checkpoints
+                       WHERE provider='highlightly' AND registry_version=%s
+                         AND discovery_date=%s LIMIT 1""",
+                    (debt.registry_version, debt.query_date),
+                ).fetchone()
+                mode = str(existing[0]) if existing else "BOOTSTRAP"
+                today = datetime.now(ZoneInfo("Europe/London")).date()
+                refresh_after = (
+                    debt.observed_at + schedule_refresh_ttl(max(0, (debt.query_date - today).days))
+                    if complete
+                    else None
+                )
+                _checkpoint_fixture_page(
+                    connection,
+                    day=debt.query_date,
+                    mode=mode,
+                    next_offset=debt.page_offset + debt.page_limit,
+                    total_count=debt.total_count,
+                    state="COMPLETE" if complete else "PARTIAL_RESUMABLE",
+                    observed_at=debt.observed_at,
+                    refresh_after=refresh_after,
+                    fingerprint=debt.fingerprint,
+                    registry_version=debt.registry_version,
+                    evidence_response_hash=debt.response_hash,
+                )
     remaining = connection.execute(
         """SELECT count(*) FROM fixture_discovery_ingestion_debts
            WHERE state='PENDING' LIMIT 1""",

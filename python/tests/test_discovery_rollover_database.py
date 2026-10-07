@@ -47,7 +47,6 @@ from elevenvector_quantitative.scheduler_budget import (
     start_budget,
 )
 from elevenvector_quantitative.universe_population import (
-    build_fixture_population_plan,
     current_registry_version,
 )
 
@@ -1281,13 +1280,14 @@ def test_current_inventory_precedes_historical_fifo_without_starving_it(database
         ).fetchone() == (0,)
 
 
-def test_rolling_horizon_recovers_all_pages_ahead_of_historical_backlog(database, monkeypatch):
+def test_weekly_bulletin_recovers_all_pages_ahead_of_historical_backlog(database, monkeypatch):
     prefix = uuid4().hex
     now = datetime.now(UTC)
     today = now.astimezone(ZoneInfo("Europe/London")).date()
-    totals = {
-        str(today + timedelta(days=i)): n for i, n in enumerate((1, 157, 68, 0, 150, 1, 0, 100))
-    }
+    from elevenvector_quantitative.weekly_bulletin import football_week, provider_dates
+
+    dates = provider_dates(*football_week(now))
+    totals = {str(day): n for day, n in zip(dates, (1, 157, 68, 0, 150, 1, 0, 100), strict=False)}
     historical = today - timedelta(days=10)
 
     class FixtureTransport:
@@ -1303,10 +1303,12 @@ def test_rolling_horizon_recovers_all_pages_ahead_of_historical_backlog(database
             count = min(100, max(0, total - offset))
             rows = [
                 match(f"{prefix}-{day}", date.fromisoformat(day), offset)
-                if index == 0
-                and count
-                and day in {str(today + timedelta(days=1)), str(today + timedelta(days=5))}
-                else {"id": f"outside-{day}-{offset}-{index}", "league": {"id": "outside"}}
+                if index == 0 and count and day in {str(dates[1]), str(dates[5])}
+                else {
+                    "id": f"outside-{day}-{offset}-{index}",
+                    "date": f"{day}T12:00:00Z",
+                    "league": {"id": "outside"},
+                }
                 for index in range(count)
             ]
             payload = {
@@ -1349,26 +1351,23 @@ def test_rolling_horizon_recovers_all_pages_ahead_of_historical_backlog(database
             assert run["state"] != "FAILED", run
             assert len(transport.calls) - before <= 4
             assert run["application_bytes"] <= 750_000
-            state = build_fixture_population_plan(
-                connection, as_of=datetime.now(UTC), used_today=0, catalogue_units=0
-            ).serializable()
-            if (
-                state["provider_complete_dates"] == 8
-                and state["canonicalization_complete_dates"] == 8
-            ):
+            state = connection.execute(
+                "SELECT status FROM weekly_fixture_bulletins LIMIT 1"
+            ).fetchone()
+            if state and state[0] == "COMPLETE":
                 first_complete_cycle = cycle
                 break
         assert first_complete_cycle is not None
-        assert first_complete_cycle <= 6
-        assert (str(today + timedelta(days=1)), 100) in transport.calls
-        assert (str(today + timedelta(days=4)), 100) in transport.calls
-        assert len(transport.calls) == 10
+        assert first_complete_cycle <= 24
+        assert (str(dates[1]), 100) in transport.calls
+        assert (str(dates[4]), 100) in transport.calls
+        assert len(transport.calls) == sum(max(1, (n + 99) // 100) for n in totals.values())
         assert (
             connection.execute(
                 "SELECT count(*) FROM fixture_discovery_ingestion_row_outcomes "
                 "WHERE outcome='CANONICALIZED' LIMIT 1"
             ).fetchone()[0]
-            >= 3
+            >= 2
         )
         assert debt_position(connection, old)[1] in {"PENDING", "TERMINAL"}
         fixture = connection.execute(
@@ -1377,7 +1376,7 @@ def test_rolling_horizon_recovers_all_pages_ahead_of_historical_backlog(database
                  ON mapping.fixture_id=fixture.id
               WHERE mapping.provider='highlightly' AND mapping.entity_type='FIXTURE'
                 AND mapping.provider_entity_id=%s LIMIT 1""",
-            (f"{prefix}-{today + timedelta(days=5)}-0",),
+            (f"{prefix}-{dates[5]}-0",),
         ).fetchone()
         assert fixture is not None
         fixture_id, kickoff = fixture
@@ -1455,7 +1454,9 @@ def test_bounded_refresh_adds_late_fixture_and_updates_postponement(database):
 
 def test_current_horizon_orphan_is_not_reacquired_automatically(database):
     now = datetime.now(UTC)
-    today = now.astimezone(ZoneInfo("Europe/London")).date()
+    from elevenvector_quantitative.weekly_bulletin import football_week, provider_dates
+
+    today = provider_dates(*football_week(now))[0]
     with psycopg.connect(database, autocommit=True) as connection:
         seed_registry(connection, uuid4().hex, today)
         connection.execute(
@@ -1474,10 +1475,9 @@ def test_current_horizon_orphan_is_not_reacquired_automatically(database):
             ),
         )
         sent = []
-        transport = SimpleNamespace(send=lambda request: sent.append(request.url))
+        transport = SimpleNamespace(calls=[], send=lambda request: sent.append(request.url))
         result = scheduler.discover(connection, {}, now, transport)
-        assert result["state"] == "BLOCKED_ORPHANED_RETAINED_PAYLOAD"
-        assert result["date"] == str(today)
+        assert result["status"] == "BLOCKED_ORPHANED_RETAINED_PAYLOAD"
         assert sent == []
 
 
@@ -1574,12 +1574,13 @@ def test_multichunk_phase_preserves_budget_and_owed_phase_reserve(database, monk
         del connection.football_budget
 
 
-def test_full_horizon_converges_from_retained_pages_without_starving_other_queues(
+def test_full_week_converges_from_retained_pages_without_starving_other_queues(
     database, monkeypatch
 ):
     now = datetime.now(UTC)
-    london_today = now.astimezone(ZoneInfo("Europe/London")).date()
-    horizon = [london_today + timedelta(days=offset) for offset in range(8)]
+    from elevenvector_quantitative.weekly_bulletin import football_week, provider_dates
+
+    horizon = provider_dates(*football_week(now))
     with psycopg.connect(database, autocommit=True) as connection:
         for day in horizon:
             retain_empty_page(connection, day, now)
@@ -1614,18 +1615,15 @@ def test_full_horizon_converges_from_retained_pages_without_starving_other_queue
                 {"ELEVENVECTOR_CODE_COMMIT": "a" * 40, "HIGHLIGHTLY_API_KEY": "unused"},
                 transport=ForbiddenTransport(),
             )
-            complete = connection.execute(
-                """SELECT count(*) FROM fixture_discovery_checkpoints
-                   WHERE registry_version=%s AND discovery_date=ANY(%s)
-                     AND state='COMPLETE'""",
-                (current_registry_version(connection), horizon),
-            ).fetchone()[0]
+            complete, weekly_state = connection.execute(
+                "SELECT partitions_completed,status FROM weekly_fixture_bulletins LIMIT 1"
+            ).fetchone()
             trajectory.append((complete, result["application_bytes"]))
             assert result["application_bytes"] <= 750_000
             assert result["provider_calls"] == []
-            if complete == 8:
+            if weekly_state == "COMPLETE":
                 break
-    assert trajectory[-1][0] == 8
+    assert trajectory[-1][0] == len(horizon)
     assert [point[0] for point in trajectory] == sorted(point[0] for point in trajectory)
     assert len(lifecycle_calls) == len(feature_calls) == len(trajectory)
     assert max(value for _, value in trajectory) <= 750_000
