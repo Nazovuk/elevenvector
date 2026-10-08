@@ -150,13 +150,35 @@ class OperationalEvidence(CutoffSafeEvidenceStore):
                             observed_at,created_at,model_available_at
                      FROM eligible ORDER BY fixture_id,team_id,provider,provider_stat_name,
                        created_at DESC,model_available_at DESC,id DESC
-                   ) SELECT fixture_id,team_id,canonical_stat_key,numeric_value,
-                            methodology_version
-                     FROM latest ORDER BY fixture_id,team_id,canonical_stat_key,
-                       model_available_at DESC,id DESC LIMIT 2049""",
+                   ) SELECT coalesce(jsonb_agg(jsonb_build_array(
+                              fixture_id,team_id,canonical_stat_key,numeric_value,
+                              methodology_version) ORDER BY fixture_id,team_id,
+                              canonical_stat_key,model_available_at DESC,id DESC),
+                              '[]'::jsonb) AS evidence_rows
+                     FROM (SELECT fixture_id,team_id,canonical_stat_key,numeric_value,
+                                  methodology_version,model_available_at,id
+                           FROM latest ORDER BY fixture_id,team_id,canonical_stat_key,
+                             model_available_at DESC,id DESC LIMIT 2049) bounded LIMIT 1""",
                 (list(fixture_ids), cutoff),
             )
-            rows = cursor.fetchall()
+            # Lossless packing avoids per-row JSON key/framing admission overhead.
+            # Retain the overflow sentinel and every provider conflict candidate.
+            packed = cursor.fetchone()["evidence_rows"]
+            rows = [
+                dict(
+                    zip(
+                        (
+                            "fixture_id",
+                            "team_id",
+                            "canonical_stat_key",
+                            "numeric_value",
+                            "methodology_version",
+                        ),
+                        (UUID(r[0]), UUID(r[1]), r[2], r[3], r[4]),
+                    )
+                )
+                for r in packed
+            ]
         if len(rows) > MAX_STATISTICS:
             raise EvidenceBoundExceeded("EVIDENCE_STATISTICS_BOUND")
         grouped: dict[tuple, list] = {}

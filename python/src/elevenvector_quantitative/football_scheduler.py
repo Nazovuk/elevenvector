@@ -51,7 +51,7 @@ from .shadow import (
 )
 from .weekly_bulletin import acquire_weekly_bulletin
 
-POLICY_VERSION = "football-scheduler-v1.11.0-intelligence-throughput"
+POLICY_VERSION = "football-scheduler-v1.12.0-feature-admission"
 B3_HASH = "6a30f3881b638257b79874dfbca6b575fce87ae4cde7d43d93250b36bf4abf10"
 DISCOVERY_CALLS = 2
 LIFECYCLE_CALLS = 2
@@ -446,20 +446,100 @@ def due_fixtures(connection, now):
            ORDER BY EXISTS (
                SELECT 1 FROM fixture_feature_readiness r
                WHERE r.fixture_id=f.id AND r.kickoff_at=f.kickoff_at
-                 AND r.prediction_stage='EARLY'),
-             f.kickoff_at,s.competition_id,f.id LIMIT 8""",
+                 AND r.prediction_stage='EARLY')
+             OR EXISTS (SELECT 1 FROM football_materialization_attempts a
+               WHERE a.fixture_id=f.id AND a.kickoff_at=f.kickoff_at AND a.artifact_hash=%s),
+             f.kickoff_at,f.id LIMIT 8""",
         (
             now + StageSchedulePolicy().safety_buffer,
             now + StageSchedulePolicy().early_offset,
             B3_HASH,
             now,
+            B3_HASH,
         ),
     ).fetchall()
 
 
+def feature_selection_counts(connection, now):
+    """One projected aggregate; snapshot service is distinct from model admission."""
+    row = connection.execute(
+        """WITH candidates AS (
+             SELECT f.id, f.kickoff_at>%s stage_eligible,
+               EXISTS(SELECT 1 FROM canonical_competition_registry g
+                 WHERE g.competition_id=s.competition_id AND g.product_enabled
+                   AND g.registry_status='ACTIVE' AND g.registry_version=(
+                     SELECT registry_version FROM canonical_country_registry
+                     ORDER BY created_at DESC,registry_version DESC LIMIT 1)) governed,
+               EXISTS(SELECT 1 FROM fixture_feature_readiness r
+                 WHERE r.fixture_id=f.id AND r.kickoff_at=f.kickoff_at
+                   AND r.prediction_stage='EARLY') existing_feature,
+               a.state attempt_state, a.retry_after=f.kickoff_at immutable_context,
+               coalesce(a.retry_after>%s AND a.state<>'EVIDENCE_READ_BUDGET_EXCEEDED',false)
+                 retry_suppressed
+             FROM fixtures f JOIN competition_seasons s ON s.id=f.competition_season_id
+             LEFT JOIN football_materialization_attempts a ON a.fixture_id=f.id
+               AND a.kickoff_at=f.kickoff_at AND a.artifact_hash=%s
+             WHERE f.fixture_status='SCHEDULED' AND f.kickoff_at>%s AND f.kickoff_at<=%s
+           ) SELECT count(*),count(*) FILTER(WHERE governed AND stage_eligible),
+               count(*) FILTER(WHERE governed AND stage_eligible AND existing_feature),
+               count(*) FILTER(WHERE governed AND stage_eligible AND retry_suppressed),
+               count(*) FILTER(WHERE governed AND stage_eligible AND NOT retry_suppressed
+                 AND NOT existing_feature AND attempt_state IS NULL),
+               count(*) FILTER(WHERE governed AND stage_eligible AND NOT retry_suppressed
+                 AND (existing_feature OR attempt_state IS NOT NULL)),
+               count(*) FILTER(WHERE governed AND NOT stage_eligible),
+               count(*) FILTER(WHERE governed AND stage_eligible AND retry_suppressed
+                 AND immutable_context AND attempt_state='ARTIFACT_OR_FEATURE_INCOMPATIBLE'),
+               count(*) FILTER(WHERE governed AND stage_eligible AND attempt_state IS NOT NULL)
+             FROM candidates LIMIT 1""",
+        (
+            now + StageSchedulePolicy().safety_buffer,
+            now,
+            B3_HASH,
+            now,
+            now + StageSchedulePolicy().early_offset,
+        ),
+    ).fetchone()
+    return {
+        "input_candidates": row[0],
+        "window_eligible": row[0],
+        "policy_eligible": row[1],
+        "existing_feature": row[2],
+        "rejected_retry_policy": row[3],
+        "serviceable_first_service": row[4],
+        "retry_candidates": row[5],
+        "immutable_incompatible_skips": row[7],
+        "existing_attempts": row[8],
+        "rejected_other": row[0] - row[1] - row[6],
+        # These are model-output gates, never first-feature selection filters.
+        "rejected_stage": row[6],
+        "rejected_history": 0,
+        "rejected_scope": 0,
+        "rejected_data_class": 0,
+        "selected": 0,
+        "started": 0,
+        "executed": 0,
+        "inserted": 0,
+        "first_feature_services": 0,
+        "shadow_inserts": 0,
+        "prospective_inserts": 0,
+        "defer_reasons": {},
+        "outcome_reasons": {},
+        "status": "FEATURE_SERVICE_NO_PROGRESS",
+    }
+
+
 def materialize(connection, now, commit, deadline):
+    receipt = feature_selection_counts(connection, now)
+    connection.football_feature_receipt = receipt
     rows = due_fixtures(connection, now)
+    receipt["selected"] = len(rows)
     if not rows:
+        receipt["status"] = (
+            "FEATURE_SERVICE_NO_PROGRESS"
+            if receipt["serviceable_first_service"] > 0
+            else "NO_SERVICEABLE_FEATURE_WORK"
+        )
         return []
     artifact_row = connection.execute(
         "SELECT id FROM model_artifacts WHERE artifact_hash=%s "
@@ -474,20 +554,39 @@ def materialize(connection, now, commit, deadline):
     outcomes = []
     for fixture_id, kickoff, competition, home, away in rows:
         if time.monotonic() >= deadline:
+            receipt["defer_reasons"]["RUNTIME_BUDGET_CONTINUATION"] = len(rows) - len(outcomes)
             connection.football_next_fixture = str(fixture_id)
             break
         cutoff = now
         if not StageSchedulePolicy().due(PredictionStage.EARLY, kickoff, cutoff):
+            receipt["rejected_stage"] += 1
             continue
+        first_service = not connection.execute(
+            "SELECT EXISTS(SELECT 1 FROM fixture_feature_readiness WHERE fixture_id=%s "
+            "AND kickoff_at=%s AND prediction_stage='EARLY') LIMIT 1",
+            (fixture_id, kickoff),
+        ).fetchone()[0]
         feature = None
+        feature_inserted = False
+        prospective_inserted = False
         prediction = None
         scope_incompatible = False
         state = "FEATURE_READY"
         try:
-            preflight(connection, FEATURE_ESTIMATE)
-        except SchedulerYield:
+            cached_component = engine.evidence.components.get((cutoff, competition))
+            # A reused complete component avoids the input-read allowance.
+            # Every actual statement still enforces the unchanged byte ceiling.
+            estimate = (
+                FEATURE_ESTIMATE // 2
+                if cached_component and {home, away} <= cached_component[0]
+                else FEATURE_ESTIMATE
+            )
+            preflight(connection, estimate)
+        except SchedulerYield as error:
+            receipt["defer_reasons"][str(error)] = len(rows) - len(outcomes)
             connection.football_next_fixture = str(fixture_id)
             break
+        receipt["started"] += 1
         # Each fixture is atomic; a failed fixture does not roll back preceding fixtures.
         try:
             with connection.transaction():
@@ -510,6 +609,11 @@ def materialize(connection, now, commit, deadline):
                         prediction_timestamp=cutoff,
                         prediction_stage=PredictionStage.EARLY,
                     )
+                    feature_inserted = not connection.execute(
+                        "SELECT EXISTS(SELECT 1 FROM feature_snapshots WHERE fixture_id=%s "
+                        "AND content_hash=%s) LIMIT 1",
+                        (fixture_id, feature.content_hash),
+                    ).fetchone()[0]
                     engine.persist(feature)  # Unavailable fixtures retain actual evidence too.
                     try:
                         result = infer_with_artifact(
@@ -560,7 +664,7 @@ def materialize(connection, now, commit, deadline):
                         digest = hashlib.sha256(
                             f"{snapshot.id}:football-only:{kickoff.isoformat()}".encode()
                         ).hexdigest()
-                        connection.execute(
+                        prospective_rows = connection.execute(
                             """INSERT INTO prospective_observations
                                (fixture_id,stage,prediction_snapshot_id,model_artifact_id,registry_role,
                                 data_class,created_at,prediction_cutoff,kickoff_at,eligibility_state,
@@ -587,10 +691,12 @@ def materialize(connection, now, commit, deadline):
                                 digest,
                             ),
                         )
+                        prospective_inserted = prospective_rows.rowcount == 1
                         state = "B3_SHADOW_CAPTURED"
         except EvidenceBoundExceeded as error:
             state = str(error)
-        except SchedulerYield:
+        except SchedulerYield as error:
+            receipt["defer_reasons"][str(error)] = len(rows) - len(outcomes)
             # Transaction rollback affects only this uncommitted fixture. Do not
             # install a six-hour retry penalty for ordinary resource deferral.
             connection.football_next_fixture = str(fixture_id)
@@ -613,6 +719,12 @@ def materialize(connection, now, commit, deadline):
                 prediction,
             ),
         )
+        receipt["executed"] += 1
+        receipt["inserted"] += int(feature_inserted)
+        receipt["first_feature_services"] += int(feature_inserted and first_service)
+        receipt["shadow_inserts"] += int(state == "B3_SHADOW_CAPTURED")
+        receipt["prospective_inserts"] += int(prospective_inserted)
+        receipt["outcome_reasons"][state] = receipt["outcome_reasons"].get(state, 0) + 1
         outcomes.append(
             {
                 "fixture_id": str(fixture_id),
@@ -621,6 +733,13 @@ def materialize(connection, now, commit, deadline):
                 "prediction_id": str(prediction) if prediction else None,
             }
         )
+    receipt["status"] = (
+        "FEATURE_FORWARD_PROGRESS"
+        if outcomes
+        else "FEATURE_BOUNDED_CONTINUATION"
+        if receipt["defer_reasons"]
+        else "FEATURE_SERVICE_NO_PROGRESS"
+    )
     return outcomes
 
 
@@ -693,6 +812,7 @@ def run_football_scheduler(
         connection,
         deadline - NETWORK_DEADLINE_RESERVE_SECONDS,
     )
+    connection.football_feature_receipt = None
     detail = {"provider_calls": network.calls, "phases": {}, "monetary_cost_gbp": "0.00"}
     all_phases = list(CANONICAL_PHASES)
     phases = list(all_phases)
@@ -798,6 +918,7 @@ def run_football_scheduler(
                 if phase == "debt":
                     result = service_retained_debt(connection, phases, owed_phases)
                 elif phase == "features":
+                    connection.football_feature_receipt = None
                     connection.football_next_fixture = None
                     result = materialize(connection, datetime.now(UTC), commit, deadline)
                 elif phase == "decision":
@@ -828,6 +949,20 @@ def run_football_scheduler(
                     )
             except SchedulerYield as error:
                 reason = str(error)
+                if phase == "features":
+                    receipt = getattr(connection, "football_feature_receipt", None) or {
+                        "selected": 0,
+                        "executed": 0,
+                        "inserted": 0,
+                        "serviceable_first_service": None,
+                        "retry_candidates": None,
+                        "defer_reasons": {},
+                    }
+                    receipt["defer_reasons"][reason] = max(
+                        1, receipt["selected"] - receipt["executed"]
+                    )
+                    receipt["status"] = "FEATURE_BOUNDED_CONTINUATION"
+                    connection.football_feature_receipt = receipt
                 if (
                     phase in NETWORK_CAPABLE_PHASES
                     and len(network.calls) == provider_calls_before
@@ -852,6 +987,8 @@ def run_football_scheduler(
                 detail.setdefault("deferred", {})[phase] = reason
                 continue
             finally:
+                if phase == "features" and getattr(connection, "football_feature_receipt", None):
+                    detail["feature_service"] = connection.football_feature_receipt
                 admitted = False
             detail["phases"][phase] = result
             if phase in owed_phases:
@@ -907,7 +1044,10 @@ def run_football_scheduler(
             for v in detail["phases"].values()
         )
         state = "COMPLETE" if not phases and not network.stopped and not blocked else "PARTIAL"
-        if state == "PARTIAL":
+        if detail.get("feature_service", {}).get("status") == "FEATURE_SERVICE_NO_PROGRESS":
+            state = "PARTIAL"
+            detail["result"] = "FEATURE_SERVICE_NO_PROGRESS"
+        elif state == "PARTIAL":
             detail["result"] = (
                 "PARTIAL_FORWARD_PROGRESS" if useful_progress else "PARTIAL_BUDGET_DEFERRED"
             )
