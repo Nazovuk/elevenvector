@@ -569,8 +569,8 @@ class ShadowService:
         now = _aware(as_of)
         if not 1 <= horizon_days <= 7:
             raise ValueError("product evidence horizon must be between one and seven days")
-        if fixture_limit is not None and not 1 <= fixture_limit <= 8:
-            raise ValueError("product evidence fixture limit must be between one and eight")
+        if fixture_limit is not None and not 1 <= fixture_limit <= 16:
+            raise ValueError("product evidence fixture limit must be between one and sixteen")
         bounded_limit = fixture_limit + 1 if fixture_limit is not None else None
         decision_filter = ""
         limit_clause = ""
@@ -593,7 +593,7 @@ class ShadowService:
                          )
                      )"""
             parameters.append(exclude_decided_on)
-        parameters.extend((model_artifact_id, model_artifact_id))
+        parameters.extend((now, now, now, now, model_artifact_id, model_artifact_id))
         if bounded_limit is not None:
             limit_clause = " LIMIT %s"
             parameters.append(bounded_limit)
@@ -611,7 +611,13 @@ class ShadowService:
                      AND competition.competition_type = 'DOMESTIC_LEAGUE'
                      {decision_filter}
                )
-               SELECT upcoming.id, upcoming.kickoff_at, prediction.id
+               SELECT upcoming.id, upcoming.kickoff_at, prediction.id,
+                      EXISTS (SELECT 1 FROM market_snapshots market
+                              WHERE market.fixture_id=upcoming.id
+                                AND (market.provider_updated_at IS NULL
+                                     OR market.provider_updated_at<=%s)
+                                AND market.observed_at<=%s AND market.retrieved_at<=%s
+                                AND market.created_at<=%s) AS has_market
                FROM upcoming
                LEFT JOIN LATERAL (
                  SELECT value.id
@@ -625,7 +631,20 @@ class ShadowService:
                           value.prediction_timestamp DESC, value.created_at DESC, value.id DESC
                  LIMIT 1
                ) AS prediction ON TRUE
-               ORDER BY upcoming.kickoff_at, upcoming.id{limit_clause}""",
+               LEFT JOIN LATERAL (
+                 SELECT decided_at FROM decision_snapshots prior
+                 WHERE prior.fixture_id=upcoming.id AND prior.mode='SHADOW'
+                 ORDER BY decided_at DESC,id DESC LIMIT 1
+               ) prior ON TRUE
+               ORDER BY CASE
+                 WHEN EXISTS (SELECT 1 FROM prediction_snapshots newer
+                              WHERE newer.fixture_id=upcoming.id
+                                AND newer.created_at>prior.decided_at)
+                   OR EXISTS (SELECT 1 FROM market_snapshots newer
+                              WHERE newer.fixture_id=upcoming.id
+                                AND newer.created_at>prior.decided_at) THEN 0
+                 WHEN prior.decided_at IS NULL THEN 1 ELSE 2 END,
+                 upcoming.kickoff_at, upcoming.id{limit_clause}""",
             tuple(parameters),
         ).fetchall()
         continuation_required = fixture_limit is not None and len(prediction_rows) > fixture_limit
@@ -653,7 +672,7 @@ class ShadowService:
         comparison_count = 0
         compared_fixtures: set[UUID] = set()
         forecast_count = 0
-        for fixture_id, kickoff, prediction_id in prediction_rows:
+        for fixture_id, kickoff, prediction_id, has_market in prediction_rows:
             prediction = (
                 registry.get_prediction_snapshot(prediction_id)
                 if prediction_id is not None
@@ -665,8 +684,10 @@ class ShadowService:
             # Decisions use quotes known at decision time. Forecast features remain
             # frozen at prediction_timestamp; a later quote is independent evidence.
             market_cutoff = now
-            snapshots = market_service.latest_snapshots_for_fixture(
-                fixture_id, available_by=market_cutoff
+            snapshots = (
+                market_service.latest_snapshots_for_fixture(fixture_id, available_by=market_cutoff)
+                if has_market
+                else ()
             )
             if not snapshots:
                 unavailable_baq = assess_baq(
@@ -811,10 +832,13 @@ class ShadowService:
             production_status="NON_PRODUCTION",
         )
         _, run_inserted = decision_service.persist_run_with_status(run)
-        snapshots_inserted = 0
-        for decision in decisions:
-            _, inserted = decision_service.persist_decision_with_status(run.id, decision)
-            snapshots_inserted += int(inserted)
+        if fixture_limit is not None:
+            snapshots_inserted = decision_service.persist_decisions_with_status(run.id, decisions)
+        else:
+            snapshots_inserted = 0
+            for decision in decisions:
+                _, inserted = decision_service.persist_decision_with_status(run.id, decision)
+                snapshots_inserted += int(inserted)
         return {
             "status": "SHADOW_PRODUCT_EVIDENCE_READY",
             "fixture_universe": len(prediction_rows),

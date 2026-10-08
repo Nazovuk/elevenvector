@@ -190,8 +190,8 @@ def test_empty_horizon_is_bounded_noop_without_daily_run_or_provider_call(databa
             "component_aware_inserts": 0,
             "continuation_required": False,
             "provider_calls": 0,
-            "max_fixtures": 1,
-            "max_snapshots": 7,
+            "max_fixtures": 16,
+            "max_snapshots": 112,
         }
         assert connection.execute("SELECT count(*) FROM daily_decision_runs").fetchone() == (0,)
         assert connection.execute("SELECT count(*) FROM decision_snapshots").fetchone() == (0,)
@@ -313,22 +313,47 @@ def test_multi_fixture_progress_survives_connection_restart(database):
     with psycopg.connect(database, autocommit=True) as connection:
         fixtures = [
             seed_fixture(connection, kickoff=now + timedelta(days=2, minutes=index))
-            for index in range(3)
+            for index in range(17)
         ]
     results = []
-    for _ in range(4):
+    measured_bytes = []
+    for _ in range(3):
         with psycopg.connect(
             database, autocommit=True, cursor_factory=SchedulerCursor
         ) as connection:
-            results.append(run_decision_unit(connection, now)[0])
-    assert [item["fixtures_attempted"] for item in results] == [1, 1, 1, 0]
-    assert [item["continuation_required"] for item in results] == [True, True, False, False]
+            result, application_bytes = run_decision_unit(connection, now)
+            results.append(result)
+            measured_bytes.append(application_bytes)
+    assert [item["fixtures_attempted"] for item in results] == [16, 1, 0]
+    assert [item["continuation_required"] for item in results] == [True, False, False]
+    assert max(measured_bytes) <= scheduler.PHASE_ESTIMATES["decision"]
+    print({"case": "sixteen_fixture_batch", "application_bytes": measured_bytes})
     with psycopg.connect(database, autocommit=True) as connection:
         assert connection.execute(
             "SELECT count(*),count(DISTINCT fixture_id) FROM decision_snapshots "
             "WHERE fixture_id=ANY(%s)",
             (fixtures,),
-        ).fetchone() == (9, 3)
+        ).fetchone() == (51, 17)
+
+
+def test_never_serviced_decision_precedes_previous_day_refresh(database):
+    now = datetime.now(UTC).replace(microsecond=0)
+    with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
+        earlier = seed_fixture(connection, kickoff=now + timedelta(days=2))
+        run_decision_unit(connection, now - timedelta(days=1))
+        later = seed_fixture(connection, kickoff=now + timedelta(days=3))
+        from elevenvector_quantitative.shadow import ShadowService
+
+        result = ShadowService(connection).materialize_product_evidence(
+            as_of=now, fixture_limit=1, exclude_decided_on=now.date()
+        )
+        assert result["fixture_universe"] == 1
+        assert connection.execute(
+            "SELECT count(*) FROM decision_snapshots WHERE fixture_id=%s", (later,)
+        ).fetchone() == (3,)
+        assert connection.execute(
+            "SELECT count(*) FROM decision_snapshots WHERE fixture_id=%s", (earlier,)
+        ).fetchone() == (3,)
 
 
 def test_budget_and_runtime_refuse_before_decision_transaction(database, monkeypatch):

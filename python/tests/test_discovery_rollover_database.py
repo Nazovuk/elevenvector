@@ -1192,7 +1192,10 @@ def test_current_debt_survives_expired_lifecycle_operation_and_history_runs_next
     assert first["phases"]["debt"]["rows_processed"] >= 68
     assert committed[0] >= 68 and committed[2] == 7
     assert visible == 7
-    assert first["deferred"]["decision"] == "RUNTIME_BUDGET_CONTINUATION"
+    # The qualified 16-fixture decision reservation now refuses this already
+    # byte-heavy run before its runtime admission check. Lifecycle still proves
+    # the original expired-runtime behavior below.
+    assert first["deferred"]["decision"] == "APPLICATION_BUDGET_CONTINUATION"
     assert first["deferred"]["lifecycle"] == "RUNTIME_BUDGET_CONTINUATION"
     assert {row["phase"] for row in first["fairness"]["owed_after"]} >= {"lifecycle"}
     assert attempted == [0]

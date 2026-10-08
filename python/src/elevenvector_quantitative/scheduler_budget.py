@@ -22,7 +22,7 @@ PHASE_ESTIMATES = {
     "near": 180_000,
     "features": 220_000,
     "market": 180_000,
-    "decision": 64_000,
+    "decision": 300_000,
     "lifecycle": 180_000,
     "far": 180_000,
 }

@@ -1199,6 +1199,53 @@ class DecisionService:
         self, run_id: UUID, decision: DecisionSnapshot
     ) -> tuple[DecisionSnapshot, bool]:
         """Persist one immutable decision and report whether this call inserted it."""
+        query, parameters = self._decision_insert(run_id, decision)
+        inserted = self.connection.execute(query, parameters).fetchone()
+        if inserted is None:
+            stored = self.connection.execute(
+                """SELECT id, baq, baq_policy_version, baq_component_schema_version,
+                          baq_components, baq_weighted_score, baq_reason_codes,
+                          baq_cap_reason_codes
+                   FROM decision_snapshots WHERE content_hash=%s""",
+                (decision.content_hash,),
+            ).fetchone()
+            expected = (
+                decision.id,
+                Decimal(str(decision.baq)),
+                decision.baq_policy_version,
+                decision.baq_component_schema_version,
+                decision.baq_components,
+                Decimal(str(decision.baq_weighted_score)),
+                [reason.value for reason in decision.baq_reason_codes],
+                [reason.value for reason in decision.baq_cap_reason_codes],
+            )
+            if stored != expected:
+                raise DecisionError("conflicting BAQ evidence for immutable decision snapshot")
+        return decision, inserted is not None
+
+    def persist_decisions_with_status(
+        self, run_id: UUID, decisions: Iterable[DecisionSnapshot]
+    ) -> int:
+        """Bounded bulk insert using the same BAQ validation and immutable hashes."""
+        batch = tuple(decisions)
+        if not batch:
+            return 0
+        if len(batch) > 112:
+            raise DecisionError("decision batch exceeds 16 fixtures x 7 outcomes")
+        statements = [self._decision_insert(run_id, decision) for decision in batch]
+        prefix, values = statements[0][0].split("VALUES", 1)
+        row, conflict = values.split("ON CONFLICT", 1)
+        query = prefix + "VALUES " + ",".join([row.strip()] * len(batch))
+        query += " ON CONFLICT " + conflict
+        parameters = tuple(value for _, values in statements for value in values)
+        inserted = {value[0] for value in self.connection.execute(query, parameters).fetchall()}
+        for decision in batch:
+            if decision.id not in inserted:
+                # Preserve the existing conflict/legacy BAQ reconciliation check.
+                self.persist_decision_with_status(run_id, decision)
+        return len(inserted)
+
+    def _decision_insert(self, run_id: UUID, decision: DecisionSnapshot) -> tuple[str, tuple]:
         if decision.baq_policy_version != BAQ_POLICY_VERSION:
             raise DecisionError("unsupported BAQ policy version")
         if decision.baq_component_schema_version != BAQ_COMPONENT_SCHEMA_VERSION:
@@ -1214,7 +1261,7 @@ class DecisionService:
             raise DecisionError("persisted BAQ aggregate does not reconcile")
         if decision.baq_cap_reason_codes != cap_reasons:
             raise DecisionError("persisted BAQ cap metadata does not reconcile")
-        inserted = self.connection.execute(
+        return (
             """INSERT INTO decision_snapshots (
                 id, run_id, schema_version, fixture_id, market, outcome,
                 prediction_snapshot_id, market_intelligence_snapshot_id,
@@ -1272,28 +1319,7 @@ class DecisionService:
                 Jsonb([reason.value for reason in decision.baq_reason_codes]),
                 Jsonb([reason.value for reason in decision.baq_cap_reason_codes]),
             ),
-        ).fetchone()
-        if inserted is None:
-            stored = self.connection.execute(
-                """SELECT id, baq, baq_policy_version, baq_component_schema_version,
-                          baq_components, baq_weighted_score, baq_reason_codes,
-                          baq_cap_reason_codes
-                   FROM decision_snapshots WHERE content_hash=%s""",
-                (decision.content_hash,),
-            ).fetchone()
-            expected = (
-                decision.id,
-                Decimal(str(decision.baq)),
-                decision.baq_policy_version,
-                decision.baq_component_schema_version,
-                decision.baq_components,
-                Decimal(str(decision.baq_weighted_score)),
-                [reason.value for reason in decision.baq_reason_codes],
-                [reason.value for reason in decision.baq_cap_reason_codes],
-            )
-            if stored != expected:
-                raise DecisionError("conflicting BAQ evidence for immutable decision snapshot")
-        return decision, inserted is not None
+        )
 
     def persist_cost_summary(self, run_id: UUID, summary: ProviderCostSummary) -> None:
         digest = _hash({"run": str(run_id), "provider": summary.provider.value, "summary": summary})

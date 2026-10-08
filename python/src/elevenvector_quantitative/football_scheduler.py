@@ -51,13 +51,13 @@ from .shadow import (
 )
 from .weekly_bulletin import acquire_weekly_bulletin
 
-POLICY_VERSION = "football-scheduler-v1.10.0-weekly-bulletin"
+POLICY_VERSION = "football-scheduler-v1.11.0-intelligence-throughput"
 B3_HASH = "6a30f3881b638257b79874dfbca6b575fce87ae4cde7d43d93250b36bf4abf10"
 DISCOVERY_CALLS = 2
 LIFECYCLE_CALLS = 2
 FEATURE_LIMIT = 8
-DECISION_FIXTURE_LIMIT = 1
-DECISION_MAX_SNAPSHOTS = 7
+DECISION_FIXTURE_LIMIT = 16
+DECISION_MAX_SNAPSHOTS = DECISION_FIXTURE_LIMIT * 7
 DECISION_PHASE_RUNTIME_SECONDS = 10
 GLOBAL_CALLS = 4
 RUN_SECONDS = 45
@@ -443,7 +443,11 @@ def due_fixtures(connection, now):
              AND NOT EXISTS(SELECT 1 FROM football_materialization_attempts a
                WHERE a.fixture_id=f.id AND a.kickoff_at=f.kickoff_at AND a.artifact_hash=%s
                  AND a.retry_after>%s AND a.state<>'EVIDENCE_READ_BUDGET_EXCEEDED')
-           ORDER BY f.kickoff_at,f.id LIMIT 8""",
+           ORDER BY EXISTS (
+               SELECT 1 FROM fixture_feature_readiness r
+               WHERE r.fixture_id=f.id AND r.kickoff_at=f.kickoff_at
+                 AND r.prediction_stage='EARLY'),
+             f.kickoff_at,s.competition_id,f.id LIMIT 8""",
         (
             now + StageSchedulePolicy().safety_buffer,
             now + StageSchedulePolicy().early_offset,
@@ -477,6 +481,7 @@ def materialize(connection, now, commit, deadline):
             continue
         feature = None
         prediction = None
+        scope_incompatible = False
         state = "FEATURE_READY"
         try:
             preflight(connection, FEATURE_ESTIMATE)
@@ -514,8 +519,15 @@ def materialize(connection, now, commit, deadline):
                             home_team_id=home,
                             away_team_id=away,
                         )
-                    except CompatibilityError:
+                    except CompatibilityError as error:
                         state = "ARTIFACT_OR_FEATURE_INCOMPATIBLE"
+                        # Immutable scope cannot improve on a six-hour retry.
+                        # History/quality failures retain their existing retry.
+                        scope_incompatible = str(error) in {
+                            "fixture is outside immutable finite competition/team scope",
+                            "model artifact has no parameters for both fixture teams",
+                            "model artifact has no parameters for the fixture competition",
+                        }
                     else:
                         feature_id = connection.execute(
                             "SELECT id FROM feature_snapshots "
@@ -583,7 +595,7 @@ def materialize(connection, now, commit, deadline):
             # install a six-hour retry penalty for ordinary resource deferral.
             connection.football_next_fixture = str(fixture_id)
             break
-        retry = kickoff if prediction else cutoff + timedelta(hours=6)
+        retry = kickoff if prediction or scope_incompatible else cutoff + timedelta(hours=6)
         connection.execute(
             """INSERT INTO football_materialization_attempts
                (fixture_id,kickoff_at,artifact_hash,retry_after,state,feature_hash,prediction_id)
@@ -613,7 +625,7 @@ def materialize(connection, now, commit, deadline):
 
 
 def materialize_decisions(connection, now):
-    """Persist one zero-acquisition, daily-idempotent decision work unit."""
+    """Persist one bounded zero-acquisition, daily-idempotent decision batch."""
     with runtime_atomic_section(connection, DECISION_PHASE_RUNTIME_SECONDS):
         with connection.transaction():
             result = ShadowService(connection).materialize_product_evidence(
