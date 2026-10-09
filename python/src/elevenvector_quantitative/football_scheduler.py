@@ -20,6 +20,7 @@ from .operational_features import EvidenceBoundExceeded, operational_engine
 from .product_refresh import (
     acquire_scheduled_shadow_markets,
     ingest_next_discovery_debt,
+    scheduled_shadow_market_due_rows,
 )
 from .registry import (
     CalibrationBundle,
@@ -51,7 +52,7 @@ from .shadow import (
 )
 from .weekly_bulletin import acquire_weekly_bulletin
 
-POLICY_VERSION = "football-scheduler-v1.12.0-feature-admission"
+POLICY_VERSION = "football-scheduler-v1.13.0-market-admission"
 B3_HASH = "6a30f3881b638257b79874dfbca6b575fce87ae4cde7d43d93250b36bf4abf10"
 DISCOVERY_CALLS = 2
 LIFECYCLE_CALLS = 2
@@ -845,7 +846,7 @@ def run_football_scheduler(
                 or any(p not in all_phases for p in queue)
             ):
                 raise ValueError("INVALID_SCHEDULER_CONTINUATION")
-            phases = queue
+            phases = list(queue)
             detail["resumed_from"] = previous[1]
         elif previous and previous[0] in ("near", "features"):
             # Retain the original legacy-failure fairness policy, including E's Run 1.
@@ -853,6 +854,10 @@ def run_football_scheduler(
         # Preserve historical retained-evidence cleanup as background work.
         if "debt" in phases and retained_debt_selection_policy(connection)["mode"] == "HISTORICAL":
             phases = [phase for phase in phases if phase != "debt"] + ["debt"]
+        # A continuation contains unfinished work, not the complete live opportunity
+        # universe. Features can create market eligibility while that queue repeats.
+        if "market" not in phases:
+            phases.append("market")
         phases = prioritize_owed_phases(phases, owed_before)
         detail["fairness"]["starting_phase"] = phases[0] if phases else None
         owed_phases = {row["phase"] for row in owed_before}
@@ -871,14 +876,22 @@ def run_football_scheduler(
                 (phase, Jsonb(detail), run_id),
             )
             try:
+                market_due = None
+                if phase == "market":
+                    market_due = scheduled_shadow_market_due_rows(
+                        connection, datetime.now(UTC), B3_HASH
+                    )
                 next_owed = _next_owed_phase(phases, owed_phases)
                 downstream_application_reserve = (
                     PHASE_ESTIMATES[next_owed] if phase == "decision" and next_owed else 0
                 )
                 preflight(
                     connection,
-                    PHASE_ESTIMATES[phase] + downstream_application_reserve,
+                    (0 if phase == "market" and not market_due else PHASE_ESTIMATES[phase])
+                    + downstream_application_reserve,
                 )
+                if phase == "market" and market_due:
+                    runtime_preflight(connection, NETWORK_PHASE_RUNTIME_HEADROOM_SECONDS)
                 if phase == "decision":
                     downstream_runtime_reserve = (
                         NETWORK_PHASE_RUNTIME_HEADROOM_SECONDS
@@ -934,6 +947,7 @@ def run_football_scheduler(
                         as_of=datetime.now(UTC),
                         artifact_hash=B3_HASH,
                         transport=network,
+                        due_rows=market_due,
                     )
                 elif phase == "lifecycle":
                     result = refresh_results(

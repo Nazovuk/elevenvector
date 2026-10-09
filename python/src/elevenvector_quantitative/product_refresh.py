@@ -336,15 +336,10 @@ def _market_due_rows(
     return [(item[1], item[2], item[3]) for item in sorted(due, key=lambda item: item[0])]
 
 
-def acquire_scheduled_shadow_markets(
-    connection: psycopg.Connection[Any],
-    environment: dict[str, str],
-    *,
-    as_of: datetime,
-    artifact_hash: str,
-    transport: Any,
-) -> dict[str, object]:
-    """One bounded, durable opportunity using the existing market acquisition engine."""
+def scheduled_shadow_market_due_rows(
+    connection: psycopg.Connection[Any], as_of: datetime, artifact_hash: str
+) -> list[tuple[object, ...]]:
+    """Shared bounded selector; admission never depends on a decision snapshot."""
 
     rows = connection.execute(
         """SELECT fixture.id,fixture.kickoff_at,competition.canonical_name,
@@ -389,7 +384,7 @@ def acquire_scheduled_shadow_markets(
         ),
     ).fetchall()
     freshness = FreshnessPolicy()
-    due = [
+    return [
         row
         for row in rows
         if (row[3] is None and row[4] is None)
@@ -400,6 +395,24 @@ def acquire_scheduled_shadow_markets(
             is not FreshnessState.FRESH
         )
     ]
+
+
+def acquire_scheduled_shadow_markets(
+    connection: psycopg.Connection[Any],
+    environment: dict[str, str],
+    *,
+    as_of: datetime,
+    artifact_hash: str,
+    transport: Any,
+    due_rows: list[tuple[object, ...]] | None = None,
+) -> dict[str, object]:
+    """One bounded, durable opportunity using the existing market acquisition engine."""
+
+    due = (
+        scheduled_shadow_market_due_rows(connection, as_of, artifact_hash)
+        if due_rows is None
+        else due_rows
+    )
     selected = due[:2]
     if not selected:
         return {
