@@ -52,7 +52,7 @@ from .shadow import (
 )
 from .weekly_bulletin import acquire_weekly_bulletin
 
-POLICY_VERSION = "football-scheduler-v1.13.0-market-admission"
+POLICY_VERSION = "football-scheduler-v1.13.1-call-continuation"
 B3_HASH = "6a30f3881b638257b79874dfbca6b575fce87ae4cde7d43d93250b36bf4abf10"
 DISCOVERY_CALLS = 2
 LIFECYCLE_CALLS = 2
@@ -362,6 +362,13 @@ def network_phase_preflight(connection, network_deadline):
         raise SchedulerYield("RUNTIME_BUDGET_CONTINUATION")
 
 
+class ProviderCallBudgetYield(SchedulerYield):
+    """No call slot remains in this execution; persist the existing runtime debt."""
+
+    def __init__(self):
+        super().__init__("RUNTIME_BUDGET_CONTINUATION")
+
+
 class GovernedTransport:
     """One shared hard ceiling across all football phases, including retries."""
 
@@ -380,8 +387,10 @@ class GovernedTransport:
         market = url.hostname == "api.odds-api.io" and url.path in ("/v3/events", "/v3/odds/multi")
         if url.scheme != "https" or not (football or market):
             raise RuntimeError("FOOTBALL_ENDPOINT_NOT_ALLOWED")
-        if self.stopped or len(self.calls) >= GLOBAL_CALLS:
+        if self.stopped:
             raise RuntimeError("FOOTBALL_NETWORK_BUDGET_EXHAUSTED")
+        if len(self.calls) >= GLOBAL_CALLS:
+            raise ProviderCallBudgetYield()
         # The request's 3s connect + 7s read allowance must fit before the
         # existing network deadline. That deadline still leaves three seconds
         # before the scheduler's 43s internal boundary for bounded persistence
@@ -963,6 +972,15 @@ def run_football_scheduler(
                     )
             except SchedulerYield as error:
                 reason = str(error)
+                if isinstance(error, ProviderCallBudgetYield):
+                    # Retain the schema's existing continuation/debt category while
+                    # distinguishing call capacity from monotonic deadline refusal.
+                    detail.setdefault("resource_deferrals", {})[phase] = {
+                        "resource": "PROVIDER_CALLS",
+                        "reason": "FOOTBALL_NETWORK_BUDGET_EXHAUSTED",
+                        "used": len(network.calls),
+                        "limit": GLOBAL_CALLS,
+                    }
                 if phase == "features":
                     receipt = getattr(connection, "football_feature_receipt", None) or {
                         "selected": 0,

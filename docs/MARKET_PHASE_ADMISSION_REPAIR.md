@@ -88,7 +88,7 @@ persisted none. Repeating either case made no additional fake provider requests
 and did not duplicate snapshots. The four-call, 750,000-byte, 45-second limits
 and minimum 20-call daily Highlightly reserve remain unchanged.
 
-## Verification and limitations
+## Initial verification at 6da7b00 and limitations
 
 Tests cover dense ongoing backlogs; no serviceable market; real low-byte and
 low-runtime admission refusal; provider reserve exhaustion; no quote; valid
@@ -116,3 +116,64 @@ repository sanity, secret guard and `git diff --check`: PASS.
 Local commit identity is recorded in the final response. No push, deployment, Production mutation, manual
 scheduler/provider call, QStash operation, model/research work or protected-script
 change. External cost is $0 / £0.
+
+## Final local release qualification
+
+Authority: starting HEAD `6da7b00a3a69ccf1302ed393ff3b6d6f3a8180a6`, branch
+`main`, descendant of Production `c7419693dc43bfb0b66a69e13b69f28a53448bc4`.
+No unexpected tracked changes were present. Existing untracked tooling is
+preserved; the three protected audit scripts were not read or executed. For
+`make verify`, a command-scoped Git exclusion file prevents the untracked secret
+scanner from reading those three protected files; no release source is excluded.
+
+Exact failure: `python/tests/test_football_scheduler_database.py::
+test_two_canonical_runs_progress_discovery_features_and_lifecycle`, assertion
+`result["state"] != "FAILED"`. Source path:
+`run_football_scheduler -> refresh_results -> AcquisitionService ->
+GovernedTransport.send`. The guard raised `FOOTBALL_NETWORK_BUDGET_EXHAUSTED`
+when four prior successful calls exhausted the run allowance. It did so before
+the network deadline check, misclassifying an expected admission refusal as a
+fatal error. Classification: **LIFECYCLE_RUNTIME_DEFECT**, a pre-existing shared
+call-budget classification defect, not a market regression or defective safety
+assertion.
+
+The exact original test fails on both unchanged c741 source and 6da7b00 source.
+A separate deterministic reproduction fixes the clock at zero, network deadline
+at 40 seconds, with either four discovery calls or three discovery calls plus
+one lifecycle call. Both sources fail both continuation cases; the deliberately
+fatal lifecycle invariant case passes. Runtime headroom is available, provider
+responses are successful, and application usage is under 12,000 bytes. Thus
+elapsed wall-clock timing is not the cause. The observed discovery calendar
+exposes the path; the fixed-clock call sequence establishes it independently.
+
+Minimal correction: `ProviderCallBudgetYield`, a typed `SchedulerYield`, replaces
+only the exhausted-call-slot branch. The existing schema category
+`RUNTIME_BUDGET_CONTINUATION` persists cross-run fairness debt without migration.
+The receipt additionally records `resource_deferrals` with `PROVIDER_CALLS`,
+exact `FOOTBALL_NETWORK_BUDGET_EXHAUSTED`, used=4 and limit=4, distinguishing this
+refusal from monotonic deadline exhaustion. A provider-stopped transport remains
+fatal; no broad RuntimeError catch is added. Runtime, deadline, application,
+quota, acquisition, weekly bulletin, feature, eligibility and model behavior
+are unchanged. Execution version: football-scheduler-v1.13.1-call-continuation.
+
+After refusal, the lifecycle debt persists at wait_cycles=0. A restarted
+connection services lifecycle first on the next execution and clears debt.
+The real original lifecycle test still verifies fixture-result persistence,
+prediction uniqueness, weekly completion and zero completed-bulletin refetches.
+
+Final qualification on clean disposable PostgreSQL **17.11**:
+
+- Focused lifecycle/call-budget/runtime/market/fairness: **24 passed**.
+- Complete PostgreSQL suite: **214 passed, 1 intentional skip**, no failures.
+  The established skip requires an exact retained Production capture; its
+  synthetic CI case runs. Feature/Shadow, decision bulk throughput, closed weekly
+  bulletin and market/William Hill/no-quote/crash regressions all pass.
+- `make verify`: **PASS**, including **527 non-database tests**.
+- Ruff lint and formatting, standalone TypeScript typecheck, Production build,
+  repository sanity, scoped secret guard and `git diff --check`: **PASS**.
+
+The existing market repair is retained. Only one additional local correction
+commit is created; its exact SHA is reported separately. No migration is needed.
+No push, deployment, Production mutation, manual scheduler/provider call,
+QStash operation or research/model change. Production activation remains a
+separately authorized operation. External cost remains $0 / £0.

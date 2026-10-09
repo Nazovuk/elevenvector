@@ -81,7 +81,7 @@ def test_global_cap_and_market_endpoint_allowlist(monkeypatch):
     guard = scheduler.GovernedTransport(transport, None, float("inf"))
     for _ in range(4):
         guard.send(SimpleNamespace(url="https://soccer.highlightly.net/matches"))
-    with pytest.raises(RuntimeError):
+    with pytest.raises(scheduler.ProviderCallBudgetYield, match="RUNTIME_BUDGET_CONTINUATION"):
         guard.send(SimpleNamespace(url="https://soccer.highlightly.net/matches"))
     with pytest.raises(RuntimeError, match="ENDPOINT"):
         guard.send(SimpleNamespace(url="https://soccer.highlightly.net/odds"))
@@ -99,8 +99,9 @@ def test_provider_error_stops_later_phases(monkeypatch):
     transport = Transport(429)
     guard = scheduler.GovernedTransport(transport, None, float("inf"))
     guard.send(SimpleNamespace(url="https://soccer.highlightly.net/matches"))
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match="FOOTBALL_NETWORK_BUDGET_EXHAUSTED") as refusal:
         guard.send(SimpleNamespace(url="https://soccer.highlightly.net/matches/1"))
+    assert not isinstance(refusal.value, scheduler.SchedulerYield)
     assert transport.calls == 1
 
 
