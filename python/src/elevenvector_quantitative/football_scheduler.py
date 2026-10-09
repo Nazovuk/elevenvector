@@ -798,6 +798,7 @@ def run_football_scheduler(
         "AND to_regclass('fixture_discovery_ingestion_row_outcomes') IS NOT NULL "
         "AND to_regclass('football_scheduler_phase_service_debts') IS NOT NULL "
         "AND to_regclass('football_market_attempts') IS NOT NULL "
+        "AND to_regclass('football_market_attempt_outcomes') IS NOT NULL "
         "AND to_regclass('weekly_fixture_bulletins') IS NOT NULL "
         "AND to_regclass('weekly_fixture_bulletin_pages') IS NOT NULL LIMIT 1"
     ).fetchone()[0]
@@ -1023,10 +1024,17 @@ def run_football_scheduler(
                     detail["feature_service"] = connection.football_feature_receipt
                 admitted = False
             detail["phases"][phase] = result
-            if phase in owed_phases:
+            if phase in owed_phases and not (
+                phase == "market" and result.get("service_obligation_satisfied") is False
+            ):
                 if satisfy_service_debt(connection, phase):
                     detail["fairness"]["service_satisfied"].append(
-                        {"phase": phase, "result": "BOUNDED_RESULT_OR_NOOP"}
+                        {
+                            "phase": phase,
+                            "result": "DURABLE_RETRY_TRANSFER"
+                            if isinstance(result, dict) and result.get("durable_retry_obligation")
+                            else "BOUNDED_RESULT_OR_NOOP",
+                        }
                     )
                 owed_phases.discard(phase)
             if phase == "features":

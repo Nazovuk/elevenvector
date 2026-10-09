@@ -300,6 +300,7 @@ class AcquisitionResult:
     error: ProviderError | None = None
     provider_updated_at: datetime | None = None
     response_hash: str | None = None
+    response_diagnostics: Mapping[str, Any] = field(default_factory=dict)
 
 
 def canonicalise_value(value: Any) -> Any:
@@ -519,9 +520,11 @@ class AcquisitionService:
             )
             self._record_network(request, result, quota_before, policy, CacheState.MISS)
             return result
+        parser_status = "JSON_PARSED" if response.body else "EMPTY_BODY"
         try:
             payload = json.loads(response.body.decode("utf-8")) if response.body else None
         except (UnicodeDecodeError, json.JSONDecodeError):
+            parser_status = "PARSE_ERROR"
             payload = None
             status = (
                 AcquisitionStatus.PARSE_ERROR
@@ -567,6 +570,23 @@ class AcquisitionService:
                 status is AcquisitionStatus.TRANSIENT_ERROR,
             ),
             response_hash=digest,
+            response_diagnostics={
+                "schema_version": ENVELOPE_SCHEMA_VERSION,
+                "response_bytes": len(response.body),
+                "content_type": next(
+                    (
+                        value.split(";", 1)[0].lower()
+                        if value.split(";", 1)[0].lower()
+                        in {"application/json", "text/html", "text/plain"}
+                        else "OTHER"
+                        for key, value in response.headers.items()
+                        if key.lower() == "content-type"
+                    ),
+                    None,
+                ),
+                "parser_status": parser_status,
+                "provider_status": status.value,
+            },
         )
         self._record_network(request, result, quota_before, policy, CacheState.MISS)
         if status in (AcquisitionStatus.SUCCESS_DATA, AcquisitionStatus.SUCCESS_EMPTY):
@@ -617,7 +637,10 @@ class AcquisitionService:
                 request.operation,
                 request.path,
                 result.fingerprint,
-                request.safe_metadata(),
+                {
+                    **request.safe_metadata(),
+                    "response_diagnostics": dict(result.response_diagnostics),
+                },
                 result.observed_at,
                 result.observed_at,
                 result.http_status,

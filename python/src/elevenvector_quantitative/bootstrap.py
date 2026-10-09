@@ -70,6 +70,7 @@ from .market import (
     normalize_the_odds_api_markets,
     reconcile_provider_event,
 )
+from .market_attempts import capture, validated_rows
 from .persistence import PostgresAcquisitionStore, ProviderMappingWrite, write_provider_mapping
 from .research import ResearchDatasetBuilder, ResearchStatus
 
@@ -1040,7 +1041,14 @@ class BootstrapExecutor:
             "provider_calls": 0,
         }
 
-    def _markets(self, fixture_ids: Sequence[UUID], start: date, window_days: int) -> int:
+    def _markets(
+        self,
+        fixture_ids: Sequence[UUID],
+        start: date,
+        window_days: int,
+        *,
+        outcomes: dict | None = None,
+    ) -> int:
         if not fixture_ids:
             return 0
         fixtures = self.connection.execute(
@@ -1065,6 +1073,12 @@ class BootstrapExecutor:
             fixture_identity = CanonicalFixtureIdentity(*fixture[:7])
             expected_league = ODDS_API_IO_COMPETITION_ALIASES.get(fixture[7])
             if expected_league is None:
+                capture(
+                    outcomes,
+                    fixture_identity.fixture_id,
+                    "TERMINAL_PROVIDER_FAILURE",
+                    "UNSUPPORTED_COMPETITION",
+                )
                 continue
             durable_mapping = durable_mappings.get(fixture_identity.fixture_id)
             if durable_mapping is not None:
@@ -1096,15 +1110,25 @@ class BootstrapExecutor:
                 .replace("+00:00", "Z"),
                 mode=AcquisitionMode.FREE_ONLY,
             )
-            if _success(discovery):
+            if outcomes is not None:
+                events, failure = validated_rows(discovery, discovery=True)
+                if failure:
+                    for fixture, _, _ in discovery_candidates:
+                        capture(outcomes, fixture[0], *failure, discovery)
+                    discovery_candidates = []
+                events = events or []
+            elif _success(discovery):
                 events = _rows(discovery.payload)
 
         for fixture, fixture_identity, expected_league in discovery_candidates:
+            matching_reason = "PROVIDER_LEAGUE_MISMATCH"
+            matched = False
             for event in events:
                 home, away = _name_from_event(event, "home"), _name_from_event(event, "away")
                 provider_league = _league_name_from_event(event)
                 if provider_league != expected_league:
                     continue
+                matching_reason = "PROVIDER_TEAM_ORIENTATION_MISMATCH"
                 if not _exact_odds_api_io_alias(
                     canonical_name=fixture_identity.home_team_name,
                     provider_name=home,
@@ -1115,10 +1139,12 @@ class BootstrapExecutor:
                     provider_league_name=provider_league,
                 ):
                     continue
+                matching_reason = "PROVIDER_KICKOFF_INVALID"
                 try:
                     event_kickoff = _aware_datetime(event.get("date") or event.get("commence_time"))
                 except ValueError:
                     continue
+                matching_reason = "PROVIDER_KICKOFF_MISMATCH"
                 if abs(event_kickoff - fixture_identity.kickoff_at.astimezone(UTC)) > timedelta(
                     minutes=10
                 ):
@@ -1156,7 +1182,16 @@ class BootstrapExecutor:
                     event_kickoff,
                 )
                 contexts.append(reconcile_provider_event(fixture_identity, mapping, event_identity))
+                matched = True
                 break
+            if not matched:
+                capture(
+                    outcomes,
+                    fixture_identity.fixture_id,
+                    "MATCHING_FAILED" if events else "NO_QUOTE",
+                    matching_reason if events else "PROVIDER_EVENT_CATALOGUE_EMPTY",
+                    discovery,
+                )
         contexts.sort(key=lambda context: fixture_order[context.fixture.fixture_id])
         service = MarketService(self.connection)
         persisted = 0
@@ -1166,7 +1201,13 @@ class BootstrapExecutor:
                 tuple(context.mapping.provider_event_id for context in batch),
                 mode=AcquisitionMode.FREE_ONLY,
             )
-            if not _success(result):
+            if outcomes is not None:
+                _, failure = validated_rows(result, discovery=False)
+                if failure:
+                    for context in batch:
+                        capture(outcomes, context.fixture.fixture_id, *failure, result)
+                    continue
+            elif not _success(result):
                 continue
             for context in batch:
                 fixture_evidence = WilliamHillEvidenceObservation.create(
@@ -1188,7 +1229,7 @@ class BootstrapExecutor:
                 for quote in normalized.quotes:
                     service.persist_quote(quote)
                 if normalized.quotes:
-                    service.persist_market_snapshot(
+                    snapshot = service.persist_market_snapshot(
                         MarketSnapshot.create(
                             fixture=context.fixture,
                             market=Market.MATCH_RESULT_1X2,
@@ -1197,6 +1238,26 @@ class BootstrapExecutor:
                         )
                     )
                     persisted += 1
+                    capture(
+                        outcomes,
+                        context.fixture.fixture_id,
+                        "SUCCESS",
+                        "WILLIAM_HILL_SNAPSHOT_PERSISTED",
+                        result,
+                    )
+                    if outcomes is not None:
+                        outcomes[context.fixture.fixture_id]["snapshot_id"] = str(snapshot.id)
+                        outcomes[context.fixture.fixture_id]["completion_state"] = (
+                            snapshot.completion_state.value
+                        )
+                else:
+                    capture(
+                        outcomes,
+                        context.fixture.fixture_id,
+                        "NO_QUOTE",
+                        normalized.evidence[0].reason_code,
+                        result,
+                    )
         return persisted
 
     def _the_odds_api_markets(self, fixture_ids: Sequence[UUID]) -> int:

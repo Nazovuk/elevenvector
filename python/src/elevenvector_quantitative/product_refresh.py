@@ -73,6 +73,7 @@ from .market import (
     FreshnessState,
     WilliamHillEvidenceState,
 )
+from .market_attempts import persist as persist_market_outcome
 from .registry import (
     CalibrationBundle,
     CompatibilityError,
@@ -374,6 +375,15 @@ def scheduled_shadow_market_due_rows(
                SELECT 1 FROM football_market_attempts attempt
                WHERE attempt.fixture_id=fixture.id AND attempt.attempt_date=%s
              )
+             AND NOT EXISTS (
+               SELECT 1 FROM football_market_attempt_outcomes retry
+               WHERE retry.fixture_id=fixture.id AND
+                 (retry.outcome='TERMINAL_PROVIDER_FAILURE' OR
+                  (retry.outcome='RETRYABLE_FAILURE' AND retry.retry_after>%s))
+                 AND NOT EXISTS (SELECT 1 FROM football_market_attempt_outcomes newer
+                   WHERE newer.fixture_id=retry.fixture_id AND
+                     (newer.attempt_date,newer.attempt_number)>(retry.attempt_date,retry.attempt_number))
+             )
            ORDER BY fixture.kickoff_at,fixture.id LIMIT 24""",
         (
             as_of,
@@ -381,6 +391,7 @@ def scheduled_shadow_market_due_rows(
             list(ODDS_API_IO_COMPETITION_ALIASES),
             artifact_hash,
             as_of.date(),
+            as_of,
         ),
     ).fetchall()
     freshness = FreshnessPolicy()
@@ -424,6 +435,7 @@ def acquire_scheduled_shadow_markets(
     if not environment.get("ODDS_API_IO_KEY", "").strip():
         return {
             "status": "BLOCKED_MARKET_PROVIDER_NOT_CONFIGURED",
+            "service_obligation_satisfied": False,
             "fixtures_attempted": 0,
             "snapshots_persisted": 0,
             "continuation_required": True,
@@ -431,20 +443,28 @@ def acquire_scheduled_shadow_markets(
     before = len(transport.calls)
     executor = BootstrapExecutor(connection, environment, transport=transport)
     ids = [row[0] for row in selected]
-    snapshots = executor._markets(ids, as_of.date(), 2)
+    outcomes = {}
+    # Cache retention, mappings, immutable quotes, outcomes and completion commit together.
+    # A refused resource admission or persistence failure leaves no false marker.
+    with connection.transaction():
+        snapshots = executor._markets(ids, as_of.date(), 2, outcomes=outcomes)
+        if set(outcomes) != set(ids):
+            raise ValueError("MARKET_OUTCOME_INCOMPLETE")
+        persisted_outcomes = [
+            persist_market_outcome(connection, fid, as_of, outcomes[fid]) for fid in ids
+        ]
     calls = len(transport.calls) - before
-    for fixture_id in ids:
-        connection.execute(
-            """INSERT INTO football_market_attempts(fixture_id,attempt_date)
-               VALUES (%s,%s) ON CONFLICT DO NOTHING""",
-            (fixture_id, as_of.date()),
-        )
+    retry_pending = any(item["outcome"] == "RETRYABLE_FAILURE" for item in persisted_outcomes)
     return {
-        "status": "BOUNDED_MARKET_ATTEMPT" if calls else "CACHE_ONLY_MARKET_ATTEMPT",
+        "status": "MARKET_RETRY_CONTINUATION"
+        if retry_pending
+        else ("BOUNDED_MARKET_ATTEMPT" if calls else "CACHE_ONLY_MARKET_ATTEMPT"),
         "fixtures_attempted": len(ids),
         "snapshots_persisted": snapshots,
         "provider_calls": calls,
-        "continuation_required": len(due) > len(selected),
+        "outcomes": persisted_outcomes,
+        "durable_retry_obligation": retry_pending,
+        "continuation_required": retry_pending or len(due) > len(selected),
     }
 
 

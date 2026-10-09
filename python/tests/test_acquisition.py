@@ -341,3 +341,19 @@ def test_missing_credentials_raise_a_safe_configuration_error() -> None:
     with pytest.raises(ProviderConfigurationError, match="THE_ODDS_API_KEY is missing") as error:
         TheOddsApiAdapter(service(FakeTransport()), None).sports()
     assert "None" not in str(error.value)
+
+
+@pytest.mark.parametrize("http_status", [200, 500])
+def test_response_diagnostics_separate_parser_from_http_status(http_status):
+    transport = FakeTransport(
+        [TransportResponse(http_status, {"Content-Type": "text/html"}, b"<html>")]
+    )
+    result = service(transport, max_attempts=1).acquire(request())
+    assert result.response_diagnostics["parser_status"] == "PARSE_ERROR"
+    assert result.response_diagnostics["response_bytes"] == 6
+    assert result.response_diagnostics["content_type"] == "text/html"
+    expected = (
+        AcquisitionStatus.PARSE_ERROR if http_status == 200 else AcquisitionStatus.TRANSIENT_ERROR
+    )
+    assert result.status is expected
+    assert "test-secret-never-log" not in json.dumps(dict(result.response_diagnostics))
