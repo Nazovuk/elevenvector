@@ -521,10 +521,23 @@ class AcquisitionService:
             self._record_network(request, result, quota_before, policy, CacheState.MISS)
             return result
         parser_status = "JSON_PARSED" if response.body else "EMPTY_BODY"
+        parser_failure: dict[str, Any] = {}
         try:
             payload = json.loads(response.body.decode("utf-8")) if response.body else None
-        except (UnicodeDecodeError, json.JSONDecodeError):
+        except (UnicodeDecodeError, json.JSONDecodeError) as error:
             parser_status = "PARSE_ERROR"
+            # Never persist exception text or body fragments: either may contain credentials.
+            parser_failure = {
+                "failure_category": (
+                    "INVALID_UTF8" if isinstance(error, UnicodeDecodeError) else "INVALID_JSON"
+                ),
+                "failure_offset": error.start
+                if isinstance(error, UnicodeDecodeError)
+                else error.pos,
+                "failure_offset_unit": (
+                    "BYTE" if isinstance(error, UnicodeDecodeError) else "CHARACTER"
+                ),
+            }
             payload = None
             status = (
                 AcquisitionStatus.PARSE_ERROR
@@ -586,6 +599,17 @@ class AcquisitionService:
                 ),
                 "parser_status": parser_status,
                 "provider_status": status.value,
+                "content_encoding": next(
+                    (
+                        value.strip().lower()
+                        if value.strip().lower() in {"identity", "gzip", "deflate", "br"}
+                        else "OTHER"
+                        for key, value in response.headers.items()
+                        if key.lower() == "content-encoding"
+                    ),
+                    None,
+                ),
+                **parser_failure,
             },
         )
         self._record_network(request, result, quota_before, policy, CacheState.MISS)

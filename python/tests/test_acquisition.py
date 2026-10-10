@@ -357,3 +357,38 @@ def test_response_diagnostics_separate_parser_from_http_status(http_status):
     )
     assert result.status is expected
     assert "test-secret-never-log" not in json.dumps(dict(result.response_diagnostics))
+
+
+@pytest.mark.parametrize(
+    "body,category,offset,unit",
+    [
+        (b"\xfftest-secret-never-log", "INVALID_UTF8", 0, "BYTE"),
+        (b'{"secret":"test-secret-never-log",', "INVALID_JSON", 34, "CHARACTER"),
+    ],
+)
+def test_parser_failure_diagnostics_preserve_category_without_payload(body, category, offset, unit):
+    transport = FakeTransport(
+        [
+            TransportResponse(
+                200, {"Content-Type": "application/json", "Content-Encoding": "gzip"}, body
+            )
+        ]
+    )
+    result = service(transport, max_attempts=1).acquire(request())
+    assert result.status is AcquisitionStatus.PARSE_ERROR
+    diag = result.response_diagnostics
+    assert diag["failure_category"] == category
+    assert diag["failure_offset"] == offset
+    assert diag["failure_offset_unit"] == unit
+    assert diag["content_encoding"] == "gzip"
+    assert result.payload is None and result.response_hash is None
+    assert "test-secret-never-log" not in json.dumps(dict(diag))
+
+
+def test_untrusted_content_encoding_is_not_persisted():
+    transport = FakeTransport(
+        [TransportResponse(200, {"Content-Encoding": "test-secret-never-log"}, b"{")]
+    )
+    result = service(transport, max_attempts=1).acquire(request())
+    assert result.response_diagnostics["content_encoding"] == "OTHER"
+    assert "test-secret-never-log" not in json.dumps(dict(result.response_diagnostics))
