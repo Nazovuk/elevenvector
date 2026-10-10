@@ -42,11 +42,11 @@ def connection():
             yield c
 
 
-def match():
+def match(*, kickoff=None):
     suffix = uuid4().hex
     return {
         "id": suffix,
-        "date": datetime.now(UTC).replace(hour=12).isoformat(),
+        "date": (kickoff or datetime.now(UTC).replace(hour=12)).isoformat(),
         "league": {"id": "34824", "name": "Championship", "season": 2026},
         "homeTeam": {"id": "h" + suffix, "name": "Home " + suffix},
         "awayTeam": {"id": "a" + suffix, "name": "Away " + suffix},
@@ -63,7 +63,7 @@ def bind_registry(c, fixture):
     )
 
 
-def owned(c, rows, day, offset=0):
+def owned(c, rows, day, offset=0, *, observed_at=None):
     # Each test resets only its disposable date checkpoint and synthetic cache slot.
     fp = AcquisitionRequest(
         "highlightly",
@@ -76,7 +76,7 @@ def owned(c, rows, day, offset=0):
         "data": rows,
         "pagination": {"limit": 100, "offset": offset, "totalCount": offset + len(rows)},
     }
-    when = datetime.now(UTC) - timedelta(hours=2)
+    when = observed_at or datetime.now(UTC) - timedelta(hours=2)
     PostgresAcquisitionStore(c).put_cache(
         CacheEntry(
             fp,
@@ -245,9 +245,10 @@ def test_failed_page_rolls_back_fixtures_receipt_checkpoint_and_reuses_expired_c
 
 def test_checkpoint_adoption_does_not_equate_fetched_with_ingested(connection):
     c = connection
-    row = match()
+    as_of = datetime(2026, 10, 10, 12, tzinfo=UTC)
+    row = match(kickoff=as_of)
     day = datetime.fromisoformat(row["date"]).date()
-    result = owned(c, [row], day)
+    result = owned(c, [row], day, observed_at=as_of - timedelta(hours=2))
     c.execute("DELETE FROM fixture_discovery_checkpoints WHERE discovery_date=%s", (day,))
     c.execute(
         "INSERT INTO provider_requests(provider,endpoint,operation,request_fingerprint,"
@@ -260,11 +261,56 @@ def test_checkpoint_adoption_does_not_equate_fetched_with_ingested(connection):
             ),
         ),
     )
-    adopt_retained_fixture_checkpoints(c, as_of=datetime.now(UTC))
+    adopt_retained_fixture_checkpoints(c, as_of=as_of)
     assert c.execute(
         "SELECT state,next_offset FROM fixture_discovery_checkpoints WHERE discovery_date=%s",
         (day,),
     ).fetchone() == ("PARTIAL_RESUMABLE", 0)
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        datetime(2026, 10, 10, 22, 59, 59, tzinfo=UTC),  # BST midnight is 23:00 UTC.
+        datetime(2026, 1, 15, 23, 59, 59, tzinfo=UTC),  # GMT midnight is UTC midnight.
+    ],
+)
+def test_checkpoint_adoption_excludes_previous_london_day_after_rollover(connection, before):
+    from elevenvector_quantitative.universe_population import london_horizon
+
+    c = connection
+    day = london_horizon(before)[0]
+    row = match(kickoff=before)
+    result = owned(c, [row], day, observed_at=before - timedelta(hours=2))
+    c.execute("DELETE FROM fixture_discovery_checkpoints WHERE discovery_date=%s", (day,))
+    c.execute(
+        "INSERT INTO provider_requests(provider,endpoint,operation,request_fingerprint,"
+        "result_state,request_metadata) VALUES "
+        "('highlightly','/matches','matches',%s,'SUCCEEDED',%s::jsonb)",
+        (
+            result.fingerprint,
+            __import__("json").dumps(
+                {"path": "/matches", "query": {"date": str(day), "limit": 100, "offset": 0}}
+            ),
+        ),
+    )
+    assert adopt_retained_fixture_checkpoints(c, as_of=before) == 1
+    assert c.execute(
+        "SELECT state,next_offset FROM fixture_discovery_checkpoints WHERE discovery_date=%s",
+        (day,),
+    ).fetchone() == ("PARTIAL_RESUMABLE", 0)
+    # Rollover changes horizon membership, never evidence identity or completion.
+    c.execute("DELETE FROM fixture_discovery_checkpoints WHERE discovery_date=%s", (day,))
+    after = before + timedelta(seconds=1)
+    assert london_horizon(after)[0] == day + timedelta(days=1)
+    assert adopt_retained_fixture_checkpoints(c, as_of=after) == 0
+    assert c.execute(
+        "SELECT count(*) FROM fixture_discovery_checkpoints WHERE discovery_date=%s", (day,)
+    ).fetchone() == (0,)
+    assert c.execute(
+        "SELECT response_hash FROM provider_response_cache WHERE request_fingerprint=%s LIMIT 1",
+        (result.fingerprint,),
+    ).fetchone() == (result.response_hash,)
 
 
 def test_checkpoint_failure_rolls_back_ingestion_receipt_and_canonical_rows(

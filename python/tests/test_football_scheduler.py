@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from elevenvector_quantitative import football_scheduler as scheduler
-from elevenvector_quantitative.acquisition import TransportResponse
+from elevenvector_quantitative.acquisition import TransportRequest, TransportResponse
 
 
 def work(day, offset=0, missing=False):
@@ -88,7 +88,9 @@ def test_global_cap_and_market_endpoint_allowlist(monkeypatch):
     assert transport.calls == 4
 
     market_guard = scheduler.GovernedTransport(transport, None, float("inf"))
-    market_guard.send(SimpleNamespace(url="https://api.odds-api.io/v3/events?apiKey=secret"))
+    market_guard.send(
+        TransportRequest("GET", "https://api.odds-api.io/v3/events?apiKey=secret", {}, None)
+    )
     assert market_guard.calls[0]["query"] == "REDACTED"
     with pytest.raises(RuntimeError, match="ENDPOINT"):
         market_guard.send(SimpleNamespace(url="http://api.odds-api.io/v3/events"))

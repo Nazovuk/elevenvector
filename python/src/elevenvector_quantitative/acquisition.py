@@ -12,8 +12,9 @@ import hashlib
 import json
 import random
 import time
+import zlib
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from threading import Event, Lock
@@ -21,8 +22,13 @@ from typing import Any, Protocol
 from urllib.parse import urlencode, urlsplit
 
 FINGERPRINT_VERSION = "acquisition-fingerprint-v1.0.0"
-ENVELOPE_SCHEMA_VERSION = "acquisition-envelope-v1.1.0"
+ENVELOPE_SCHEMA_VERSION = "acquisition-envelope-v1.2.0"
 DEFAULT_USER_AGENT = "ElevenVector/0.1 acquisition"
+MAX_ENTITY_BYTES = 750_000
+
+
+class ContentDecodingError(Exception):
+    """Only allowlisted categories cross the persistence boundary."""
 
 
 class AcquisitionMode(StrEnum):
@@ -152,6 +158,7 @@ class TransportRequest:
     url: str
     headers: Mapping[str, str]
     body: bytes | None
+    response_byte_limit: int = MAX_ENTITY_BYTES
 
 
 @dataclass(frozen=True)
@@ -159,6 +166,69 @@ class TransportResponse:
     status_code: int
     headers: Mapping[str, str]
     body: bytes
+    # Clients which decode HTTP entities must explicitly declare it. Headers
+    # alone cannot tell whether entity bytes have already been decoded.
+    content_decoded: bool = False
+    raw_bytes: int | None = None
+    decoded_bytes: int = 0
+    decoding_failure: str | None = None
+
+
+def decode_http_entity(response: TransportResponse, limit: int = MAX_ENTITY_BYTES):
+    """Bound allocation before UTF-8/JSON; never retain failed entity bytes."""
+    raw_bytes = response.raw_bytes if response.raw_bytes is not None else len(response.body)
+    encoding = next(
+        (v.strip().lower() for k, v in response.headers.items() if k.lower() == "content-encoding"),
+        "identity",
+    )
+    failure = response.decoding_failure
+    body = response.body
+    decoded_bytes = response.decoded_bytes
+    if failure:
+        return replace(response, body=b"", raw_bytes=raw_bytes)
+    if len(body) > MAX_ENTITY_BYTES:
+        return replace(
+            response, body=b"", raw_bytes=raw_bytes, decoding_failure="RAW_RESPONSE_LIMIT_EXCEEDED"
+        )
+    if encoding not in {"identity", "gzip"}:
+        failure = "UNSUPPORTED_CONTENT_ENCODING"
+    elif response.content_decoded or encoding == "identity":
+        decoded_bytes = len(body)
+        if decoded_bytes > limit:
+            failure = "DECOMPRESSION_LIMIT_EXCEEDED"
+    else:
+        # zlib's max_length bounds output allocation even for a gzip bomb.
+        # Support concatenated gzip members, validating every CRC/trailer.
+        pieces = []
+        pending = body
+        decoded_bytes = 0
+        while pending:
+            decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            try:
+                piece = decoder.decompress(pending, max(1, limit - decoded_bytes + 1))
+            except zlib.error:
+                failure = "INVALID_GZIP"
+                break
+            decoded_bytes += len(piece)
+            if decoded_bytes > limit:
+                failure = "DECOMPRESSION_LIMIT_EXCEEDED"
+                break
+            if not decoder.eof:
+                failure = "TRUNCATED_GZIP"
+                break
+            pieces.append(piece)
+            pending = decoder.unused_data
+        if not body:
+            failure = "TRUNCATED_GZIP"
+        body = b"".join(pieces) if not failure else b""
+    return replace(
+        response,
+        body=b"" if failure else body,
+        content_decoded=True,
+        raw_bytes=raw_bytes,
+        decoded_bytes=decoded_bytes,
+        decoding_failure=failure,
+    )
 
 
 class HttpTransport(Protocol):
@@ -194,7 +264,17 @@ class UrllibTransport:
                 request.method, target, body=request.body, headers=dict(request.headers)
             )
             response = connection.getresponse()
-            return TransportResponse(response.status, dict(response.getheaders()), response.read())
+            body = response.read(request.response_byte_limit + 1)
+            return TransportResponse(
+                response.status,
+                dict(response.getheaders()),
+                body,
+                decoding_failure=(
+                    "RAW_RESPONSE_LIMIT_EXCEEDED"
+                    if len(body) > request.response_byte_limit
+                    else None
+                ),
+            )
         finally:
             connection.close()
 
@@ -520,24 +600,31 @@ class AcquisitionService:
             )
             self._record_network(request, result, quota_before, policy, CacheState.MISS)
             return result
+        response = decode_http_entity(response)
         parser_status = "JSON_PARSED" if response.body else "EMPTY_BODY"
         parser_failure: dict[str, Any] = {}
         try:
+            if response.decoding_failure:
+                raise ContentDecodingError(response.decoding_failure)
             payload = json.loads(response.body.decode("utf-8")) if response.body else None
-        except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        except (UnicodeDecodeError, json.JSONDecodeError, ContentDecodingError) as error:
             parser_status = "PARSE_ERROR"
             # Never persist exception text or body fragments: either may contain credentials.
-            parser_failure = {
-                "failure_category": (
-                    "INVALID_UTF8" if isinstance(error, UnicodeDecodeError) else "INVALID_JSON"
-                ),
-                "failure_offset": error.start
-                if isinstance(error, UnicodeDecodeError)
-                else error.pos,
-                "failure_offset_unit": (
-                    "BYTE" if isinstance(error, UnicodeDecodeError) else "CHARACTER"
-                ),
-            }
+            parser_failure = (
+                {"failure_category": response.decoding_failure}
+                if response.decoding_failure
+                else {
+                    "failure_category": (
+                        "INVALID_UTF8" if isinstance(error, UnicodeDecodeError) else "INVALID_JSON"
+                    ),
+                    "failure_offset": error.start
+                    if isinstance(error, UnicodeDecodeError)
+                    else error.pos,
+                    "failure_offset_unit": (
+                        "BYTE" if isinstance(error, UnicodeDecodeError) else "CHARACTER"
+                    ),
+                }
+            )
             payload = None
             status = (
                 AcquisitionStatus.PARSE_ERROR
@@ -585,7 +672,9 @@ class AcquisitionService:
             response_hash=digest,
             response_diagnostics={
                 "schema_version": ENVELOPE_SCHEMA_VERSION,
-                "response_bytes": len(response.body),
+                "response_bytes": response.raw_bytes,
+                "decoded_response_bytes": response.decoded_bytes,
+                "content_decoding": "FAILED" if response.decoding_failure else "DECODED",
                 "content_type": next(
                     (
                         value.split(";", 1)[0].lower()

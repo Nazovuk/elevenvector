@@ -4,6 +4,7 @@ Schema authority: https://docs.odds-api.io/api-reference/openapi.json
 and https://docs.odds-api.io/guides/fetching-odds (audited 2026-10-10).
 """
 
+import gzip
 import json
 import time
 from datetime import UTC, datetime, timedelta
@@ -25,6 +26,7 @@ class DocumentedResponses(LocalQuotes):
     def __init__(self, c, target, mode):
         super().__init__(c, target)
         self.mode = mode
+        self.gzip = False
 
     def send(self, request):
         self.calls.append(request.url)
@@ -50,18 +52,26 @@ class DocumentedResponses(LocalQuotes):
                 ]
             }
             data = [event]
+        body = json.dumps(data).encode()
         return TransportResponse(
-            200, {"Content-Type": "application/json"}, json.dumps(data).encode()
+            200,
+            {
+                "Content-Type": "application/json",
+                "Content-Encoding": "gzip" if self.gzip else "identity",
+            },
+            gzip.compress(body) if self.gzip else body,
         )
 
 
 @pytest.mark.parametrize("mode", ["valid", "missing_wh"])
+@pytest.mark.parametrize("compressed", [False, True])
 def test_documented_arrays_preserve_wh_identity_and_downstream(
-    market_connection, monkeypatch, mode
+    market_connection, monkeypatch, mode, compressed
 ):
     c = market_connection
     target = prepare(c, monkeypatch)
     transport = DocumentedResponses(c, target, mode)
+    transport.gzip = compressed
     result = run(c, transport)
     assert result["state"] != "FAILED", result
     assert len(transport.calls) == 2

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import time
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlsplit
@@ -11,7 +12,7 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
-from .acquisition import UrllibTransport
+from .acquisition import UrllibTransport, decode_http_entity
 from .discovery_pages import (
     DISCOVERY_DEBT_ATOMIC_RUNTIME_SECONDS,
 )
@@ -38,6 +39,8 @@ from .scheduler_budget import (
     RUNTIME_SAFETY_SECONDS,
     SchedulerYield,
     preflight,
+    record,
+    remaining,
     runtime_atomic_section,
     runtime_preflight,
     runtime_remaining,
@@ -406,12 +409,39 @@ class GovernedTransport:
             "http_status": None,
         }
         self.calls.append(item)
+        if market:
+            # Keep the existing retention allowance for immutable outcome writes.
+            request = replace(
+                request, response_byte_limit=max(1, remaining(self.connection) - 180_001)
+            )
         try:
             response = self.transport.send(request)
         except Exception:
             self.stopped = True
             raise
         item["http_status"] = response.status_code
+        if market:
+            raw_size = len(response.body)
+            allowance = max(0, remaining(self.connection) - raw_size - 180_000)
+            decoded = decode_http_entity(response, min(750_000, allowance))
+            # Identity/already-decoded bodies occupy one allocation; gzip wire
+            # bytes and decoded entity bytes are both counted. No secret ledger.
+            extra = (
+                decoded.decoded_bytes
+                if not response.content_decoded
+                and next(
+                    (
+                        v.strip().lower()
+                        for k, v in response.headers.items()
+                        if k.lower() == "content-encoding"
+                    ),
+                    "identity",
+                )
+                == "gzip"
+                else 0
+            )
+            record(self.connection, "MARKET_HTTP_ENTITY", 0, raw_size + extra, 0)
+            response = decoded
         if not 200 <= response.status_code < 300:
             self.stopped = True
         return response

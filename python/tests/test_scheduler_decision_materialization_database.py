@@ -203,7 +203,7 @@ def test_empty_horizon_is_bounded_noop_without_daily_run_or_provider_call(databa
 
 
 def test_missing_evidence_fixture_inserts_components_and_daily_repeat_is_noop(database):
-    now = datetime.now(UTC).replace(microsecond=0)
+    now = datetime(2026, 10, 10, 12, tzinfo=UTC)
     with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
         fixture = seed_fixture(connection, kickoff=now + timedelta(days=3))
         first, application_bytes = run_decision_unit(connection, now)
@@ -242,6 +242,46 @@ def test_missing_evidence_fixture_inserts_components_and_daily_repeat_is_noop(da
                 "repeat_bytes": repeat_bytes,
             }
         )
+
+
+@pytest.mark.parametrize(
+    "now",
+    [
+        datetime(2026, 10, 10, 23, 59, 58, tzinfo=UTC),
+        datetime(2026, 1, 15, 23, 59, 58, tzinfo=UTC),
+    ],
+)
+def test_decision_retry_uses_utc_day_and_preserves_prior_snapshots(database, now):
+    with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
+        fixture = seed_fixture(connection, kickoff=now + timedelta(days=3))
+        first, _ = run_decision_unit(connection, now)
+        assert first["snapshots_inserted"] == 3
+        original = connection.execute(
+            "SELECT id,decided_at,content_hash,state,baq_components FROM decision_snapshots "
+            "WHERE fixture_id=%s ORDER BY id LIMIT 3",
+            (fixture,),
+        ).fetchall()
+        before_midnight, _ = run_decision_unit(connection, now + timedelta(seconds=1))
+        assert before_midnight["status"] == "NO_ELIGIBLE_FIXTURES"
+        assert before_midnight["snapshots_inserted"] == 0
+        after_midnight, _ = run_decision_unit(connection, now + timedelta(seconds=2))
+        assert after_midnight["fixtures_attempted"] == 1
+        assert after_midnight["snapshots_inserted"] == 3
+        assert (
+            connection.execute(
+                "SELECT id,decided_at,content_hash,state,baq_components FROM decision_snapshots "
+                "WHERE id=ANY(%s) ORDER BY id LIMIT 3",
+                ([row[0] for row in original],),
+            ).fetchall()
+            == original
+        )
+        assert connection.execute(
+            "SELECT count(*) FROM decision_snapshots WHERE fixture_id=%s",
+            (fixture,),
+        ).fetchone() == (6,)
+        next_day_repeat, _ = run_decision_unit(connection, now + timedelta(hours=1))
+        assert next_day_repeat["status"] == "NO_ELIGIBLE_FIXTURES"
+        assert next_day_repeat["snapshots_inserted"] == 0
 
 
 def test_full_evidence_scheduler_path_persists_coherent_components(database, monkeypatch):

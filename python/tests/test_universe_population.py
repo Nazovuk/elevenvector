@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -19,6 +20,25 @@ from elevenvector_quantitative.universe_population import (
 )
 
 NOW = datetime(2026, 8, 14, 12, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    "stamp,day,offset",
+    [
+        ("2026-03-29T00:59:59+00:00", date(2026, 3, 29), 0),
+        ("2026-03-29T01:00:00+00:00", date(2026, 3, 29), 1),
+        ("2026-03-29T22:59:59+00:00", date(2026, 3, 29), 1),
+        ("2026-03-29T23:00:00+00:00", date(2026, 3, 30), 1),
+        ("2026-10-25T00:59:59+00:00", date(2026, 10, 25), 1),
+        ("2026-10-25T01:00:00+00:00", date(2026, 10, 25), 0),
+        ("2026-10-25T23:59:59+00:00", date(2026, 10, 25), 0),
+        ("2026-10-26T00:00:00+00:00", date(2026, 10, 26), 0),
+    ],
+)
+def test_london_horizon_tracks_dst_and_local_midnight(stamp, day, offset):
+    instant = datetime.fromisoformat(stamp)
+    assert instant.astimezone(ZoneInfo("Europe/London")).utcoffset() == timedelta(hours=offset)
+    assert london_horizon(instant) == tuple(day + timedelta(days=n) for n in range(8))
 
 
 def _complete(day: date, *, refresh_after: datetime, total: int = 250) -> FixtureCheckpoint:

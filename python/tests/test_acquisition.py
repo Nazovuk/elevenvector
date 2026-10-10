@@ -370,7 +370,10 @@ def test_parser_failure_diagnostics_preserve_category_without_payload(body, cate
     transport = FakeTransport(
         [
             TransportResponse(
-                200, {"Content-Type": "application/json", "Content-Encoding": "gzip"}, body
+                200,
+                {"Content-Type": "application/json", "Content-Encoding": "gzip"},
+                body,
+                content_decoded=True,
             )
         ]
     )
