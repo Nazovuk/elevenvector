@@ -371,7 +371,10 @@ class CutoffSafeEvidenceStore:
                     LEFT JOIN historical_evidence_availability AS availability
                       ON availability.source_domain = 'TEAM_STATS'
                      AND availability.source_record_id = statistic.id
-                    WHERE statistic.fixture_id = ANY(%s)
+                    LEFT JOIN process_statistics_observations AS publication
+                      ON publication.statistic_id = statistic.id
+                    WHERE (publication.statistic_id IS NULL OR availability.id IS NOT NULL)
+                      AND statistic.fixture_id = ANY(%s)
                       AND COALESCE(availability.model_available_at, statistic.observed_at) <= %s
                       AND canonical_stat_key IS NOT NULL AND numeric_value IS NOT NULL
                 ), latest_provider_name AS (

@@ -24,6 +24,7 @@ PHASE_ESTIMATES = {
     "market": 180_000,
     "decision": 300_000,
     "lifecycle": 180_000,
+    "statistics": 420_000,
     "far": 180_000,
 }
 FEATURE_ESTIMATE = 160_000

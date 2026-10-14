@@ -293,7 +293,7 @@ def test_six_phase_fifo_bound_and_concurrent_claim_exclusion(database, monkeypat
             seed_service_debt(connection, origin, phase, order)
         debts = scheduler.fairness_debts(connection)
         assert scheduler.prioritize_owed_phases([], debts) == list(scheduler.CANONICAL_PHASES)
-        assert len(debts) == scheduler.MAX_ELIGIBLE_PHASE_WAIT_CYCLES == 7
+        assert len(debts) == scheduler.MAX_ELIGIBLE_PHASE_WAIT_CYCLES == 8
 
     calls = []
     install_noop_phases(monkeypatch, calls, debt_remaining=False)
@@ -306,7 +306,7 @@ def test_six_phase_fifo_bound_and_concurrent_claim_exclusion(database, monkeypat
                 assert run(contender)["state"] == "SKIPPED_RUN_IN_PROGRESS"
                 assert contender.execute(
                     "SELECT count(*) FROM football_scheduler_phase_service_debts"
-                ).fetchone() == (7,)
+                ).fetchone() == (8,)
         finally:
             locked.execute("SELECT pg_advisory_unlock(hashtext(%s))", (scheduler.LOCK,))
 

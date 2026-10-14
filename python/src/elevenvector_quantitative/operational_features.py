@@ -140,7 +140,9 @@ class OperationalEvidence(CutoffSafeEvidenceStore):
                             coalesce(a.model_available_at,t.observed_at) AS model_available_at
                      FROM team_match_statistics t LEFT JOIN historical_evidence_availability a
                        ON a.source_domain='TEAM_STATS' AND a.source_record_id=t.id
-                     WHERE t.fixture_id=ANY(%s) AND t.canonical_stat_key IS NOT NULL
+                     LEFT JOIN process_statistics_observations p ON p.statistic_id=t.id
+                     WHERE (p.statistic_id IS NULL OR a.id IS NOT NULL)
+                       AND t.fixture_id=ANY(%s) AND t.canonical_stat_key IS NOT NULL
                        AND t.numeric_value IS NOT NULL
                        AND coalesce(a.model_available_at,t.observed_at)<=%s
                    ), latest AS (

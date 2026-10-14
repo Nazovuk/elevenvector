@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import time
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -18,6 +19,7 @@ from .discovery_pages import (
 )
 from .features import PredictionStage
 from .operational_features import EvidenceBoundExceeded, operational_engine
+from .process_statistics import acquire_process_statistics
 from .product_refresh import (
     acquire_scheduled_shadow_markets,
     ingest_next_discovery_debt,
@@ -55,7 +57,7 @@ from .shadow import (
 )
 from .weekly_bulletin import acquire_weekly_bulletin
 
-POLICY_VERSION = "football-scheduler-v1.13.1-call-continuation"
+POLICY_VERSION = "football-scheduler-v1.14.2-process-statistics"
 B3_HASH = "6a30f3881b638257b79874dfbca6b575fce87ae4cde7d43d93250b36bf4abf10"
 DISCOVERY_CALLS = 2
 LIFECYCLE_CALLS = 2
@@ -80,9 +82,18 @@ FAIRNESS_DEFER_REASONS = frozenset(
     {"APPLICATION_BUDGET_CONTINUATION", "RUNTIME_BUDGET_CONTINUATION"}
 )
 FAIRNESS_RUNTIME_RESERVE_SECONDS = 10
-CANONICAL_PHASES = ("debt", "near", "features", "market", "decision", "lifecycle", "far")
+CANONICAL_PHASES = (
+    "debt",
+    "near",
+    "features",
+    "market",
+    "decision",
+    "lifecycle",
+    "statistics",
+    "far",
+)
 MAX_ELIGIBLE_PHASE_WAIT_CYCLES = len(CANONICAL_PHASES)
-NETWORK_CAPABLE_PHASES = frozenset({"near", "market", "lifecycle", "far"})
+NETWORK_CAPABLE_PHASES = frozenset({"near", "market", "lifecycle", "statistics", "far"})
 DEBT_PHASE_PROVIDER_ROW_LIMIT = 100
 DEBT_PHASE_CHUNK_LIMIT = 12
 DEBT_SUBCHUNK_APPLICATION_ESTIMATE = 100_000
@@ -95,9 +106,9 @@ def fairness_debts(connection):
            WHERE scheduler_key=%s
            ORDER BY deferred_at,
              array_position(
-               ARRAY['debt','near','features','market','decision','lifecycle','far']::text[],phase
+               ARRAY['debt','near','features','market','decision','lifecycle','statistics','far']::text[],phase
              )
-           LIMIT 8""",
+           LIMIT 9""",
         (SCHEDULER_KEY,),
     ).fetchall()
     if len(rows) > len(CANONICAL_PHASES):
@@ -337,8 +348,8 @@ def usage(connection, now):
     )
 
 
-def shared_daily_usage(connection, now):
-    return int(
+def shared_daily_usage(connection, now, *, statistics_reservation=None):
+    recorded = int(
         connection.execute(
             """SELECT GREATEST(
                  (SELECT coalesce(sum(actual_units),0) FROM usage_ledger
@@ -350,6 +361,29 @@ def shared_daily_usage(connection, now):
                     AND requested_at>=date_trunc('day',%s::timestamptz))
                ) LIMIT 1""",
             (now, now),
+        ).fetchone()[0]
+    )
+
+    return recorded + unaccounted_statistics_calls(connection, now, statistics_reservation)
+
+
+def unaccounted_statistics_calls(connection, now, reservation=None):
+    """Uncertain sent intent costs one unit until a matching HTTP audit exists."""
+    return int(
+        connection.execute(
+            "SELECT count(*) FROM process_statistics_attempts a "
+            "WHERE a.started_at<(date_trunc('day',%s::timestamptz AT TIME ZONE 'UTC') "
+            "AT TIME ZONE 'UTC')+interval '1 day' "
+            "AND COALESCE(a.finished_at,clock_timestamp())>=date_trunc('day',%s::timestamptz "
+            "AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' "
+            "AND a.id IS DISTINCT FROM %s::uuid "
+            "AND COALESCE((a.detail->>'conservative_quota_debit')::int,1)>0 "
+            "AND NOT EXISTS(SELECT 1 FROM provider_requests r "
+            "WHERE r.provider='highlightly' AND r.operation='statistics' "
+            "AND r.result_state IN ('SUCCEEDED','FAILED','RATE_LIMITED') "
+            "AND r.request_fingerprint=a.request_identity AND r.created_at>=a.started_at "
+            "AND r.created_at<=COALESCE(a.finished_at,'infinity'::timestamptz)) LIMIT 1",
+            (now, now, reservation),
         ).fetchone()[0]
     )
 
@@ -384,11 +418,14 @@ class GovernedTransport:
 
     def send(self, request):
         url = urlsplit(request.url)
+        statistics = url.hostname == "soccer.highlightly.net" and bool(
+            re.fullmatch(r"/statistics/[0-9]+", url.path)
+        )
         football = url.hostname == "soccer.highlightly.net" and (
             url.path == "/matches" or url.path.startswith("/matches/")
         )
         market = url.hostname == "api.odds-api.io" and url.path in ("/v3/events", "/v3/odds/multi")
-        if url.scheme != "https" or not (football or market):
+        if url.scheme != "https" or not (football or market or statistics):
             raise RuntimeError("FOOTBALL_ENDPOINT_NOT_ALLOWED")
         if self.stopped:
             raise RuntimeError("FOOTBALL_NETWORK_BUDGET_EXHAUSTED")
@@ -399,7 +436,16 @@ class GovernedTransport:
         # before the scheduler's 43s internal boundary for bounded persistence
         # and finalization.
         network_phase_preflight(self.connection, self.deadline)
-        if shared_daily_usage(self.connection, datetime.now(UTC)) >= 80:
+        used = (
+            shared_daily_usage(
+                self.connection,
+                datetime.now(UTC),
+                statistics_reservation=getattr(self, "statistics_attempt_id", None),
+            )
+            if statistics and getattr(self, "statistics_attempt_id", None)
+            else shared_daily_usage(self.connection, datetime.now(UTC))
+        )
+        if used >= 80:
             self.stopped = True
             raise RuntimeError("FOOTBALL_RESERVE_STOP")
         preflight(self.connection, 180_000)  # Retention/ingestion room before any live request.
@@ -409,6 +455,8 @@ class GovernedTransport:
             "http_status": None,
         }
         self.calls.append(item)
+        if statistics:
+            request = replace(request, response_byte_limit=16_384)
         if market:
             # Keep the existing retention allowance for immutable outcome writes.
             request = replace(
@@ -420,10 +468,12 @@ class GovernedTransport:
             self.stopped = True
             raise
         item["http_status"] = response.status_code
-        if market:
+        if market or statistics:
             raw_size = len(response.body)
             allowance = max(0, remaining(self.connection) - raw_size - 180_000)
-            decoded = decode_http_entity(response, min(750_000, allowance))
+            decoded = decode_http_entity(
+                response, min(16_384 if statistics else 750_000, allowance)
+            )
             # Identity/already-decoded bodies occupy one allocation; gzip wire
             # bytes and decoded entity bytes are both counted. No secret ledger.
             extra = (
@@ -440,9 +490,17 @@ class GovernedTransport:
                 == "gzip"
                 else 0
             )
-            record(self.connection, "MARKET_HTTP_ENTITY", 0, raw_size + extra, 0)
+            record(
+                self.connection,
+                "STATISTICS_HTTP_ENTITY" if statistics else "MARKET_HTTP_ENTITY",
+                0,
+                raw_size + extra,
+                0,
+            )
             response = decoded
-        if not 200 <= response.status_code < 300:
+        if not 200 <= response.status_code < 300 and not (
+            statistics and response.status_code == 404
+        ):
             self.stopped = True
         return response
 
@@ -829,6 +887,7 @@ def run_football_scheduler(
         "AND to_regclass('football_scheduler_phase_service_debts') IS NOT NULL "
         "AND to_regclass('football_market_attempts') IS NOT NULL "
         "AND to_regclass('football_market_attempt_outcomes') IS NOT NULL "
+        "AND to_regclass('process_statistics_work') IS NOT NULL "
         "AND to_regclass('weekly_fixture_bulletins') IS NOT NULL "
         "AND to_regclass('weekly_fixture_bulletin_pages') IS NOT NULL LIMIT 1"
     ).fetchone()[0]
@@ -854,6 +913,7 @@ def run_football_scheduler(
         deadline - NETWORK_DEADLINE_RESERVE_SECONDS,
     )
     connection.football_feature_receipt = None
+    connection.football_statistics_receipt = None
     detail = {"provider_calls": network.calls, "phases": {}, "monetary_cost_gbp": "0.00"}
     all_phases = list(CANONICAL_PHASES)
     phases = list(all_phases)
@@ -896,8 +956,15 @@ def run_football_scheduler(
             phases = [phase for phase in phases if phase != "debt"] + ["debt"]
         # A continuation contains unfinished work, not the complete live opportunity
         # universe. Features can create market eligibility while that queue repeats.
-        if "market" not in phases:
-            phases.append("market")
+        statistics_pending = connection.execute(
+            "SELECT fixture_id FROM process_statistics_work "
+            "WHERE state IN ('PENDING','RETRY','IN_FLIGHT') "
+            "ORDER BY eligible_at,fixture_id LIMIT 1"
+        ).fetchone()
+        live_phases = CANONICAL_PHASES if statistics_pending else ("market", "statistics")
+        for live_phase in live_phases:
+            if live_phase not in phases:
+                phases.append(live_phase)
         phases = prioritize_owed_phases(phases, owed_before)
         detail["fairness"]["starting_phase"] = phases[0] if phases else None
         owed_phases = {row["phase"] for row in owed_before}
@@ -921,13 +988,29 @@ def run_football_scheduler(
                     market_due = scheduled_shadow_market_due_rows(
                         connection, datetime.now(UTC), B3_HASH
                     )
+                statistics_due = False
+                if phase == "statistics":
+                    statistics_due = bool(
+                        connection.execute(
+                            "SELECT fixture_id FROM process_statistics_work "
+                            "WHERE state='IN_FLIGHT' OR (state IN ('PENDING','RETRY') "
+                            "AND attempts<3 AND (retry_after IS NULL "
+                            "OR retry_after<=clock_timestamp())) "
+                            "ORDER BY eligible_at,fixture_id LIMIT 1"
+                        ).fetchone()
+                    )
                 next_owed = _next_owed_phase(phases, owed_phases)
                 downstream_application_reserve = (
                     PHASE_ESTIMATES[next_owed] if phase == "decision" and next_owed else 0
                 )
                 preflight(
                     connection,
-                    (0 if phase == "market" and not market_due else PHASE_ESTIMATES[phase])
+                    (
+                        0
+                        if (phase == "market" and not market_due)
+                        or (phase == "statistics" and not statistics_due)
+                        else PHASE_ESTIMATES[phase]
+                    )
                     + downstream_application_reserve,
                 )
                 if phase == "market" and market_due:
@@ -989,6 +1072,8 @@ def run_football_scheduler(
                         transport=network,
                         due_rows=market_due,
                     )
+                elif phase == "statistics":
+                    result = acquire_process_statistics(connection, environment, transport=network)
                 elif phase == "lifecycle":
                     result = refresh_results(
                         connection,
@@ -1052,10 +1137,37 @@ def run_football_scheduler(
             finally:
                 if phase == "features" and getattr(connection, "football_feature_receipt", None):
                     detail["feature_service"] = connection.football_feature_receipt
+                if phase == "statistics" and getattr(
+                    connection, "football_statistics_receipt", None
+                ):
+                    detail["statistics_service"] = connection.football_statistics_receipt
                 admitted = False
             detail["phases"][phase] = result
-            if phase in owed_phases and not (
-                phase == "market" and result.get("service_obligation_satisfied") is False
+            feature_receipt = getattr(connection, "football_feature_receipt", None) or {}
+            feature_refusal = (
+                next(
+                    (
+                        reason
+                        for reason in sorted(feature_receipt.get("defer_reasons", {}))
+                        if reason in FAIRNESS_DEFER_REASONS
+                    ),
+                    None,
+                )
+                if phase == "features" and not feature_receipt.get("executed", 0)
+                else None
+            )
+            if feature_refusal:
+                # A feature-local yield is a resource refusal, not a serviced noop.
+                record_service_debt(connection, phase, feature_refusal, run_id)
+                detail["fairness"]["deferred"].append({"phase": phase, "reason": feature_refusal})
+                detail.setdefault("deferred", {})[phase] = feature_refusal
+            if (
+                phase in owed_phases
+                and not feature_refusal
+                and not (
+                    phase in {"market", "statistics"}
+                    and result.get("service_obligation_satisfied") is False
+                )
             ):
                 if satisfy_service_debt(connection, phase):
                     detail["fairness"]["service_satisfied"].append(
@@ -1093,7 +1205,7 @@ def run_football_scheduler(
                 deferred.append("features")
             if phase == "decision" and result.get("continuation_required"):
                 deferred.append("decision")
-            if phase in {"near", "market"} and result.get("continuation_required"):
+            if phase in {"near", "market", "statistics"} and result.get("continuation_required"):
                 deferred.append(phase)
             if phase == "debt" and result.get("remaining_pages", 0):
                 deferred.append("debt")

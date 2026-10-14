@@ -171,7 +171,7 @@ def test_network_phase_runtime_admission_boundary(monkeypatch, now, admitted, ph
 
 
 def test_network_phase_classification_and_derived_headroom_are_exact():
-    assert scheduler.NETWORK_CAPABLE_PHASES == {"near", "market", "lifecycle", "far"}
+    assert scheduler.NETWORK_CAPABLE_PHASES == {"near", "market", "lifecycle", "statistics", "far"}
     assert set(scheduler.CANONICAL_PHASES) - scheduler.NETWORK_CAPABLE_PHASES == {
         "debt",
         "features",

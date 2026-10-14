@@ -320,7 +320,16 @@ def test_weekend_committed_continuation_resumes_without_duplicate_materializatio
                 counts == (len(targets), len(targets))
                 and result["state"] == "COMPLETE"
                 and {p for r in runs for p in r["phases"]}
-                == {"debt", "near", "far", "features", "market", "decision", "lifecycle"}
+                == {
+                    "debt",
+                    "near",
+                    "far",
+                    "features",
+                    "market",
+                    "decision",
+                    "lifecycle",
+                    "statistics",
+                }
             ):
                 break
     assert counts == (len(targets), len(targets))
@@ -334,6 +343,7 @@ def test_weekend_committed_continuation_resumes_without_duplicate_materializatio
         "market",
         "decision",
         "lifecycle",
+        "statistics",
     }
     from elevenvector_quantitative.weekly_bulletin import football_week, provider_dates
 
@@ -463,6 +473,7 @@ def test_deferral_before_any_work_does_not_claim_forward_progress(database, monk
             "market",
             "decision",
             "lifecycle",
+            "statistics",
             "far",
         ]
         assert result["provider_calls"] == []

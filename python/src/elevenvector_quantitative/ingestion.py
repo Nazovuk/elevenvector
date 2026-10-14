@@ -645,6 +645,7 @@ class HistoricalIngestionService:
         provider_fixture_id: str,
         statistics_payload: object,
         observed_at: datetime,
+        durable_availability: bool = False,
     ) -> int:
         """Append real team statistics for an already reconciled completed fixture.
 
@@ -658,13 +659,13 @@ class HistoricalIngestionService:
         with self.connection.transaction():
             self._require_fixture_mapping(fixture_id, provider, provider_fixture_id)
             status = self.connection.execute(
-                "SELECT fixture_status FROM fixtures WHERE id = %s", (fixture_id,)
+                "SELECT fixture_status FROM fixtures WHERE id = %s LIMIT 1", (fixture_id,)
             ).fetchone()
             if status is None or status[0] != "COMPLETED":
                 raise ValueError("team-statistics enrichment requires a completed fixture")
             teams = self._fixture_team_mappings(fixture_id, provider)
             before = self.connection.execute(
-                "SELECT count(*) FROM team_match_statistics WHERE fixture_id = %s",
+                "SELECT count(*) FROM team_match_statistics WHERE fixture_id = %s LIMIT 1",
                 (fixture_id,),
             ).fetchone()[0]
             self._persist_statistics(
@@ -674,9 +675,10 @@ class HistoricalIngestionService:
                 statistics,
                 teams,
                 observed_at,
+                durable_availability=durable_availability,
             )
             after = self.connection.execute(
-                "SELECT count(*) FROM team_match_statistics WHERE fixture_id = %s",
+                "SELECT count(*) FROM team_match_statistics WHERE fixture_id = %s LIMIT 1",
                 (fixture_id,),
             ).fetchone()[0]
             self._write_state(
@@ -711,6 +713,7 @@ class HistoricalIngestionService:
             """
             SELECT fixture_id, mapping_state FROM provider_entity_mappings
             WHERE provider = %s AND entity_type = 'FIXTURE' AND provider_entity_id = %s AND valid_to IS NULL
+            LIMIT 1
             """,
             (provider, provider_fixture_id),
         ).fetchone()
@@ -732,9 +735,14 @@ class HistoricalIngestionService:
             WHERE fixture.id = %s AND mapping.provider = %s AND mapping.entity_type = 'TEAM'
               AND mapping.valid_to IS NULL
               AND mapping.mapping_state IN ('VERIFIED', 'AUTO_HIGH_CONFIDENCE', 'AUTO_PROVISIONAL')
+            ORDER BY mapping.provider_entity_id LIMIT 129
             """,
             (fixture_id, provider),
         ).fetchall()
+        if len(rows) > 128:
+            from .scheduler_budget import SchedulerYield
+
+            raise SchedulerYield("APPLICATION_BUDGET_CONTINUATION")
         return {str(provider_id): team_id for provider_id, team_id in rows}
 
     def _persist_result(
@@ -803,12 +811,20 @@ class HistoricalIngestionService:
         source_observed_at: datetime | None,
         correction: bool,
         recorded_at: datetime | None = None,
+        durable_availability: bool = False,
+        first_available_at: datetime | None = None,
     ) -> None:
         kickoff = self.connection.execute(
-            "SELECT kickoff_at FROM fixtures WHERE id = %s", (fixture_id,)
+            "SELECT kickoff_at FROM fixtures WHERE id = %s LIMIT 1", (fixture_id,)
         ).fetchone()[0]
         settlement_at = kickoff + HISTORICAL_SETTLEMENT_DELAY
-        if correction:
+        if durable_availability:
+            if first_available_at is None:
+                raise ValueError("POST_COMMIT_AVAILABILITY_REQUIRED")
+            effective_at = first_available_at
+            basis = "DURABLE_STATISTICS_ACQUISITION"
+            detail = {"derivation": "post_commit_durable_observation", "exact": True}
+        elif correction:
             effective_at = source_observed_at or ingested_at
             basis = (
                 "SOURCE_OBSERVED_CORRECTION"
@@ -847,7 +863,9 @@ class HistoricalIngestionService:
                 effective_at,
                 model_available_at,
                 basis,
-                HISTORICAL_AVAILABILITY_POLICY_VERSION,
+                "process-statistics-availability-v1"
+                if durable_availability
+                else HISTORICAL_AVAILABILITY_POLICY_VERSION,
                 json.dumps(detail, sort_keys=True),
             ),
         )
@@ -860,6 +878,8 @@ class HistoricalIngestionService:
         statistics: tuple[NormalizedTeamStatistic, ...],
         teams: dict[str, UUID],
         observed_at: datetime,
+        *,
+        durable_availability: bool = False,
     ) -> None:
         for stat in statistics:
             team_id = teams.get(stat.provider_team_id)
@@ -902,7 +922,12 @@ class HistoricalIngestionService:
                     content_hash,
                 ),
             ).fetchone()
-            if row is not None:
+            if row is not None and durable_availability:
+                self.connection.execute(
+                    "INSERT INTO process_statistics_observations(statistic_id) VALUES(%s)",
+                    (row[0],),
+                )
+            elif row is not None:
                 self._persist_historical_availability(
                     source_domain="TEAM_STATS",
                     source_record_id=row[0],
@@ -911,6 +936,41 @@ class HistoricalIngestionService:
                     source_observed_at=None,
                     correction=predecessor is not None,
                 )
+
+    def publish_completed_statistics(self, fixture_id: UUID) -> datetime | None:
+        """Publish only AFTER canonical observation commit; never backdate a cutoff."""
+        if self.connection.info.transaction_status.value != 0:
+            raise ValueError("STATISTICS_PUBLICATION_REQUIRES_COMMITTED_OBSERVATIONS")
+        available_at = self.connection.execute("SELECT clock_timestamp() LIMIT 1").fetchone()[0]
+        with self.connection.transaction():
+            rows = self.connection.execute(
+                "SELECT t.id,t.observed_at FROM process_statistics_observations p "
+                "JOIN team_match_statistics t ON t.id=p.statistic_id "
+                "WHERE t.fixture_id=%s AND NOT EXISTS(SELECT 1 "
+                "FROM historical_evidence_availability a WHERE a.source_domain='TEAM_STATS' "
+                "AND a.source_record_id=t.id) ORDER BY t.id LIMIT 65",
+                (fixture_id,),
+            ).fetchall()
+            if not rows:
+                return self.connection.execute(
+                    "SELECT min(a.model_available_at) FROM historical_evidence_availability a "
+                    "WHERE a.fixture_id=%s AND a.source_domain='TEAM_STATS' LIMIT 1",
+                    (fixture_id,),
+                ).fetchone()[0]
+            if len(rows) > 64:
+                raise ValueError("STATISTICS_PUBLICATION_BOUND_EXCEEDED")
+            for statistic_id, observed_at in rows:
+                self._persist_historical_availability(
+                    source_domain="TEAM_STATS",
+                    source_record_id=statistic_id,
+                    fixture_id=fixture_id,
+                    ingested_at=observed_at,
+                    source_observed_at=None,
+                    correction=False,
+                    durable_availability=True,
+                    first_available_at=available_at,
+                )
+        return available_at
 
     def _resolve_player(self, provider: str, provider_player_id: str, name: str) -> UUID | None:
         row = self.connection.execute(
