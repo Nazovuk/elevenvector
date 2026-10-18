@@ -18,6 +18,8 @@ from uuid import UUID
 
 import psycopg
 
+from .statistics_contract import MAX_UNPUBLISHED_STATISTICS_ROWS
+
 HIGHLIGHTLY_NORMALIZER_VERSION = "highlightly-normalizer-v1.1.0"
 PLAYER_MAPPING_VERSION = "provider-player-mapping-v1.0.0"
 HISTORICAL_AVAILABILITY_POLICY_VERSION = "historical-availability-v1.0.0"
@@ -948,8 +950,8 @@ class HistoricalIngestionService:
                 "JOIN team_match_statistics t ON t.id=p.statistic_id "
                 "WHERE t.fixture_id=%s AND NOT EXISTS(SELECT 1 "
                 "FROM historical_evidence_availability a WHERE a.source_domain='TEAM_STATS' "
-                "AND a.source_record_id=t.id) ORDER BY t.id LIMIT 65",
-                (fixture_id,),
+                "AND a.source_record_id=t.id) ORDER BY t.id LIMIT %s",
+                (fixture_id, MAX_UNPUBLISHED_STATISTICS_ROWS + 1),
             ).fetchall()
             if not rows:
                 return self.connection.execute(
@@ -957,7 +959,7 @@ class HistoricalIngestionService:
                     "WHERE a.fixture_id=%s AND a.source_domain='TEAM_STATS' LIMIT 1",
                     (fixture_id,),
                 ).fetchone()[0]
-            if len(rows) > 64:
+            if len(rows) > MAX_UNPUBLISHED_STATISTICS_ROWS:
                 raise ValueError("STATISTICS_PUBLICATION_BOUND_EXCEEDED")
             for statistic_id, observed_at in rows:
                 self._persist_historical_availability(

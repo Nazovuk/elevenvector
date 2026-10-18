@@ -19,6 +19,7 @@ from .adapters import HighlightlyAdapter
 from .ingestion import HistoricalIngestionService, normalize_highlightly_statistics
 from .persistence import PostgresAcquisitionStore
 from .scheduler_budget import SchedulerYield, preflight, runtime_preflight
+from .statistics_contract import MAX_STATISTICS_PER_TEAM
 
 WORK_LIMIT = 3
 MAX_ATTEMPTS = 3
@@ -47,7 +48,7 @@ def validate_statistics(payload, teams):
             or not isinstance(row.get("team"), dict)
             or str(row["team"].get("id")) not in teams
             or not isinstance(row.get("statistics"), list)
-            or len(row["statistics"]) > 32
+            or len(row["statistics"]) > MAX_STATISTICS_PER_TEAM
             or any(
                 not isinstance(stat, dict)
                 or not isinstance(stat.get("displayName") or stat.get("name"), str)

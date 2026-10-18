@@ -1,0 +1,177 @@
+{
+  "schema_version": "m14.5-terminal-statistics-reconciliation-v1",
+  "execution_authorized": false,
+  "base_production_sha": "87fa21f41c7f3f9b360774830af1a9e87ed36da6",
+  "provider_calls_allowed": 0,
+  "automatic_retry_authorized": false,
+  "fixtures": [
+    {
+      "fixture_id": "da575d47-a08e-4aa9-9b96-0bc4a0666380",
+      "provider_match_id": "1348349012",
+      "request_fingerprint": "c61eb8d02440d297ae3aa208e20ec544adabd1b8611cc716197a3dd718f8110e",
+      "response_hash": "7ae9e7569772185317f16af805ec1eb8e2d056fec3f14f10b07aba506f213a99",
+      "observed_at": "2026-10-15 18:23:08.032822+00",
+      "competition": "Super Lig",
+      "home": "Rizespor",
+      "away": "Fenerbahce",
+      "original_attempt_number": 1,
+      "expected_original_attempt_state": "INVALID_SCHEMA",
+      "expected_work_state": "TERMINAL",
+      "expected_statistics_rows": 80,
+      "expected_team_ids": [
+        {
+          "team_id": "9d5ee6b1-17be-4d27-8a79-1b279970044c",
+          "provider_team_id": "520745"
+        },
+        {
+          "team_id": "b945c1f8-bebf-4922-aaa1-8890e0fdfc82",
+          "provider_team_id": "857741"
+        }
+      ]
+    },
+    {
+      "fixture_id": "6c3503e8-46e8-4939-8d8d-037bcd6ab6fa",
+      "provider_match_id": "1319170775",
+      "request_fingerprint": "be6cc3e3798e105a66bb560260b900bcbae83a9bf12b361a58bb960f8af1a630",
+      "response_hash": "345935cc6e01537e2ef00372c48843333b801fa73787261e8b6462c3362fa5e6",
+      "observed_at": "2026-10-15 18:23:11.452691+00",
+      "competition": "Serie A",
+      "home": "Inter",
+      "away": "Parma",
+      "original_attempt_number": 1,
+      "expected_original_attempt_state": "INVALID_SCHEMA",
+      "expected_work_state": "TERMINAL",
+      "expected_statistics_rows": 78,
+      "expected_team_ids": [
+        {
+          "team_id": "7dc6943c-c532-4b78-92c6-b0790469cddf",
+          "provider_team_id": "430539"
+        },
+        {
+          "team_id": "477c79db-45ea-48ba-9965-f587b8024017",
+          "provider_team_id": "445857"
+        }
+      ]
+    },
+    {
+      "fixture_id": "f028367c-659c-4559-9645-f585a21ecdf3",
+      "provider_match_id": "1272056862",
+      "request_fingerprint": "2afa23ce006968e636bf236e68c8f3388093f100ebca1b7b69eed8271dac575c",
+      "response_hash": "579b1656589fa5305a0b3fc35951aaca4394b4ba5dae86443fd6819d38a93540",
+      "observed_at": "2026-10-15 23:23:07.357916+00",
+      "competition": "Eliteserien",
+      "home": "Rosenborg BK",
+      "away": "Sandefjord",
+      "original_attempt_number": 1,
+      "expected_original_attempt_state": "INVALID_SCHEMA",
+      "expected_work_state": "TERMINAL",
+      "expected_statistics_rows": 76,
+      "expected_team_ids": [
+        {
+          "team_id": "415aca22-e5d0-4c3a-9c36-f6ac13538716",
+          "provider_team_id": "282465"
+        },
+        {
+          "team_id": "76f4b0d3-ac1b-4b95-a32b-45c3b0d372eb",
+          "provider_team_id": "283316"
+        }
+      ]
+    },
+    {
+      "fixture_id": "46488250-b676-4f31-a7f4-6920589cf5f7",
+      "provider_match_id": "1321764623",
+      "request_fingerprint": "4270545407dae7c6d7772f3ef24af237750f1ba48cb8f56da94cc12920847433",
+      "response_hash": "6b12c8f26165d72f8bb4eda2dfbd552ce2c2ef6c02bd99ab0936b107b7b170c0",
+      "observed_at": "2026-10-15 23:23:10.391971+00",
+      "competition": "Ekstraklasa",
+      "home": "\u015al\u0105sk Wroc\u0142aw",
+      "away": "Lech Poznan",
+      "original_attempt_number": 1,
+      "expected_original_attempt_state": "INVALID_SCHEMA",
+      "expected_work_state": "TERMINAL",
+      "expected_statistics_rows": 76,
+      "expected_team_ids": [
+        {
+          "team_id": "ac6f61fe-80ed-4c86-81c0-7c989055e0d8",
+          "provider_team_id": "287571"
+        },
+        {
+          "team_id": "d6327719-8047-4554-bd0e-cc7241441889",
+          "provider_team_id": "296081"
+        }
+      ]
+    },
+    {
+      "fixture_id": "adb409ac-146a-48fd-a358-43f4e148ac01",
+      "provider_match_id": "1271646680",
+      "request_fingerprint": "b8fb552c9223f40277706b9f932894106e9e22e92c82c464486a5ece5bf73e5f",
+      "response_hash": "60e9724c7895bd98cbb0cc13b8fff58ffab9efba5661b3085afc202bdc8b5e8b",
+      "observed_at": "2026-10-15 23:23:13.704178+00",
+      "competition": "Allsvenskan",
+      "home": "Mj\u00e4llby AIF",
+      "away": "Degerfors IF",
+      "original_attempt_number": 1,
+      "expected_original_attempt_state": "INVALID_SCHEMA",
+      "expected_work_state": "TERMINAL",
+      "expected_statistics_rows": 76,
+      "expected_team_ids": [
+        {
+          "team_id": "df7cc49d-8402-4dbb-91aa-09c09df3f4f6",
+          "provider_team_id": "1907024"
+        },
+        {
+          "team_id": "7f123ba5-8152-4dbe-98ab-75e352f4bfad",
+          "provider_team_id": "1849156"
+        }
+      ]
+    },
+    {
+      "fixture_id": "9ca83f07-b442-4456-ab31-55bafa066718",
+      "provider_match_id": "1362918983",
+      "request_fingerprint": "5a668ab2954faa64e943d3d526d6a76fd3d06a24454f9c9392dc79c05265057f",
+      "response_hash": "9b26bb759f8bbcbf876a897795191edf680f4c8e6ade53108a3a2f170f9d4da3",
+      "observed_at": "2026-10-16 03:23:10.234912+00",
+      "competition": "Serie B",
+      "home": "Vicenza Virtus",
+      "away": "Pisa",
+      "original_attempt_number": 1,
+      "expected_original_attempt_state": "INVALID_SCHEMA",
+      "expected_work_state": "TERMINAL",
+      "expected_statistics_rows": 76,
+      "expected_team_ids": [
+        {
+          "team_id": "a32fe648-6cf7-4b9b-9883-8a47494fcab3",
+          "provider_team_id": "1348768"
+        },
+        {
+          "team_id": "2131de8d-169e-4b13-93d7-133c60f60e70",
+          "provider_team_id": "682435"
+        }
+      ]
+    },
+    {
+      "fixture_id": "f0327000-9da6-4bd7-9b90-eafc058daad2",
+      "provider_match_id": "1321413160",
+      "request_fingerprint": "144928d01de4080c600e63aa4575eb47e0cda8efa7b68fe23bf9de73f34622a6",
+      "response_hash": "33f8d409fa94335197da715c03f5cc490ed28ea022cb5c26a91061bba29ac6b1",
+      "observed_at": "2026-10-16 03:23:13.226886+00",
+      "competition": "Ligue 1",
+      "home": "Lille",
+      "away": "LE Havre AC",
+      "original_attempt_number": 1,
+      "expected_original_attempt_state": "INVALID_SCHEMA",
+      "expected_work_state": "TERMINAL",
+      "expected_statistics_rows": 78,
+      "expected_team_ids": [
+        {
+          "team_id": "75745e3f-5db5-4c60-8716-58c4dacc88c2",
+          "provider_team_id": "68013"
+        },
+        {
+          "team_id": "2a21d0b9-d2ef-46c4-8a19-c8e866cc0e02",
+          "provider_team_id": "95245"
+        }
+      ]
+    }
+  ]
+}
