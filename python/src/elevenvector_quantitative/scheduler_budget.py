@@ -223,6 +223,7 @@ class SchedulerCursor(psycopg.Cursor):
             name in sql.lower()
             for name in (
                 "pg_try_advisory_lock(",
+                "pg_try_advisory_xact_lock(",
                 "pg_advisory_unlock(",
                 "to_regclass(",
             )
