@@ -3,7 +3,8 @@
 One fixture is one transaction: observations, availability and receipt either all
 commit or all roll back. Availability uses the new recovery clock, never an old
 retention timestamp. The retained version itself was durably committed earlier.
-This entry point is restricted to local databases pending Production authority.
+Nonlocal execution is denied unless the private administrator verifies an exact
+signed recovery grant. Ordinary callers retain the original local-only guard.
 """
 
 from __future__ import annotations
@@ -54,15 +55,17 @@ def recovery_identity(unit, original_attempt_id):
     return hashlib.sha256(json.dumps(data, separators=(",", ":")).encode()).hexdigest()
 
 
-def recover_fixture(connection, fixture_id):
-    """Own an idle local connection and account all SQL/parameters/result bytes."""
+def recover_fixture(connection, fixture_id, *, authorization=None, dry_run=False):
+    """Own one idle connection; a dry run uses a database READ ONLY transaction."""
     if getattr(connection, "football_budget", None) is not None:
         raise ValueError("RECOVERY_REQUIRES_DEDICATED_CONNECTION")
     old_factory = connection.cursor_factory
     connection.cursor_factory = SchedulerCursor
     start_budget(connection, time.monotonic() + MAX_RUNTIME)
     try:
-        result = _recover_fixture(connection, fixture_id)
+        result = _recover_fixture(
+            connection, fixture_id, authorization=authorization, dry_run=dry_run
+        )
         result["application_bytes"] = connection.football_budget["bytes"]
         return result
     finally:
@@ -70,9 +73,9 @@ def recover_fixture(connection, fixture_id):
         del connection.football_budget
 
 
-def _recover_fixture(connection, fixture_id):
+def _recover_fixture(connection, fixture_id, *, authorization=None, dry_run=False):
     """Recover one exact allowlisted terminal fixture; no network fallback exists."""
-    if connection.info.host not in LOCAL_HOSTS:
+    if authorization is None and connection.info.host not in LOCAL_HOSTS:
         raise DatabaseSafetyError("M14.6 Production recovery is not authorized")
     if connection.info.transaction_status.value != 0:
         raise ValueError("RECOVERY_REQUIRES_IDLE_CONNECTION")
@@ -82,20 +85,28 @@ def _recover_fixture(connection, fixture_id):
     fid = UUID(unit["fixture_id"])
     started = time.monotonic()
     with connection.transaction():
+        if dry_run:
+            connection.execute("SET TRANSACTION READ ONLY")
         connection.execute("SET LOCAL statement_timeout = '40s'")
         connection.execute("SET LOCAL lock_timeout = '1s'")
-        locked = connection.execute(
-            "SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) LIMIT 1",
-            (f"{EXECUTOR_VERSION}:{fid}",),
-        ).fetchone()[0]
-        if not locked:
-            raise ValueError("RECOVERY_FIXTURE_BUSY")
+        authorized_unit = None
+        if authorization is not None:
+            from .recovery_admin import authorize_unit
+
+            authorized_unit = authorize_unit(connection, str(fid), authorization)
+        if not dry_run:
+            locked = connection.execute(
+                "SELECT pg_try_advisory_xact_lock(hashtextextended(%s,0)) LIMIT 1",
+                (f"{EXECUTOR_VERSION}:{fid}",),
+            ).fetchone()[0]
+            if not locked:
+                raise ValueError("RECOVERY_FIXTURE_BUSY")
         work = connection.execute(
-            "SELECT state,attempts FROM process_statistics_work WHERE fixture_id=%s "
-            "LIMIT 1 FOR UPDATE NOWAIT",
+            "SELECT state,attempts,reason FROM process_statistics_work WHERE fixture_id=%s "
+            "LIMIT 1" + ("" if dry_run else " FOR UPDATE NOWAIT"),
             (fid,),
         ).fetchone()
-        if work != ("TERMINAL", unit["original_attempt_number"]):
+        if work != ("TERMINAL", unit["original_attempt_number"], "INVALID_SCHEMA"):
             raise ValueError("RECOVERY_TERMINAL_PRECONDITION")
         attempt = connection.execute(
             "SELECT id,state,request_identity,provider_match_id,started_at,detail "
@@ -109,9 +120,12 @@ def _recover_fixture(connection, fixture_id):
             or attempt[3] != unit["provider_match_id"]
             or attempt[5].get("response_hash") != unit["response_hash"]
             or attempt[5].get("request_fingerprint") != unit["request_fingerprint"]
+            or (authorized_unit and str(attempt[0]) != authorized_unit["original_attempt_id"])
         ):
             raise ValueError("RECOVERY_ORIGINAL_ATTEMPT_MISMATCH")
         rid = recovery_identity(unit, attempt[0])
+        if authorized_unit and rid != authorized_unit["recovery_identity"]:
+            raise ValueError("RECOVERY_AUTHORIZED_IDENTITY_MISMATCH")
         previous = connection.execute(
             "SELECT inserted_rows,first_available_at,observation_ids FROM "
             "process_statistics_recovery_receipts WHERE recovery_identity=%s LIMIT 1",
@@ -196,11 +210,14 @@ def _recover_fixture(connection, fixture_id):
         existing = _observations(connection, fid)
         if previous:
             if (
-                {(r[1], r[2], r[3]) for r in existing} != expected
+                previous[0] != len(expected)
+                or {(r[1], r[2], r[3]) for r in existing} != expected
                 or {r[0] for r in existing} != set(previous[2])
                 or any(r[4] != previous[1] for r in existing)
             ):
                 raise ValueError("RECOVERY_RECEIPT_EVIDENCE_CONFLICT")
+            if time.monotonic() - started > MAX_RUNTIME:
+                raise ValueError("RECOVERY_RUNTIME_BUDGET")
             return {
                 "recovery_identity": rid,
                 "inserted_rows": 0,
@@ -214,6 +231,21 @@ def _recover_fixture(connection, fixture_id):
         recovered_at = connection.execute("SELECT clock_timestamp() LIMIT 1").fetchone()[0]
         if recovered_at < max(observed_at, attempt[4]):
             raise ValueError("RECOVERY_CLOCK_BEFORE_ACQUISITION")
+        if dry_run:
+            if time.monotonic() - started > MAX_RUNTIME:
+                raise ValueError("RECOVERY_RUNTIME_BUDGET")
+            return {
+                "recovery_identity": rid,
+                "outcome": "READY",
+                "expected_rows": len(expected),
+                "inserted_rows": 0,
+                "provider_calls": 0,
+                "retained_payload_bytes": application_bytes,
+            }
+        if authorization is not None:
+            # Recheck time, independent signer and database authority immediately
+            # before the first write, after all retained-evidence validation.
+            authorize_unit(connection, str(fid), authorization)
         inserted = ingester.ingest_completed_statistics(
             fixture_id=fid,
             provider="highlightly",
