@@ -103,7 +103,7 @@ def test_signed_dry_run_then_exact_execution_and_repeat(administrative_database,
             f"CREATE TRIGGER no_admin_writes BEFORE INSERT OR UPDATE OR DELETE ON {table} "
             "FOR EACH ROW EXECUTE FUNCTION forbid_admin_snapshot_write()"
         )
-    planned = admin.administer(c, authorization)
+    planned = admin.administer(c)
     assert planned["mode"] == "DRY_RUN" and planned["expected_statistics_rows"] == 540
     assert planned["inserted_rows"] == 0 and replay.counts(c) == (0, 0, 0)
     assert (
@@ -156,8 +156,9 @@ def test_signed_dry_run_then_exact_execution_and_repeat(administrative_database,
 @pytest.mark.parametrize(
     "failure", ["database", "migration", "sha", "terminal", "retained", "attempt_id"]
 )
+@pytest.mark.parametrize("execute", [False, True])
 def test_all_seven_preflight_before_any_writes(
-    administrative_database, signing_owner, monkeypatch, failure
+    administrative_database, signing_owner, monkeypatch, failure, execute
 ):
     c, rows, _, _ = administrative_database
     grant = signing_owner()
@@ -190,7 +191,7 @@ def test_all_seven_preflight_before_any_writes(
             (uuid4(), last["fixture_id"]),
         )
     with pytest.raises(ValueError):
-        admin.administer(c, grant, execute=True)
+        admin.administer(c, grant if execute else None, execute=execute)
     assert replay.counts(c) == (0, 0, 0)
 
 
@@ -285,7 +286,7 @@ def test_private_cli_dry_run_and_execute_on_disposable_database(
     monkeypatch.setenv("ELEVENVECTOR_RECOVERY_DATABASE_URL", "disposable-connection-only")
     monkeypatch.setattr(admin.psycopg, "connect", local_connect)
     argv = ["--authorization", str(document), "--signature", str(signature)]
-    assert admin.main(argv) == 0
+    assert admin.main([]) == 0
     assert json.loads(capsys.readouterr().out)["mode"] == "DRY_RUN"
     assert replay.counts(c) == (0, 0, 0)
     assert admin.main([*argv, "--execute"]) == 0
@@ -307,4 +308,16 @@ def test_dry_run_cannot_report_success_after_runtime_limit(
     monkeypatch.setattr(recovery, "_observations", elapsed)
     with pytest.raises(ValueError, match="RECOVERY_RUNTIME_BUDGET"):
         admin.administer(c, signing_owner())
+    assert replay.counts(c) == (0, 0, 0)
+
+
+def test_inspection_cannot_write(administrative_database):
+    c, rows, _, _ = administrative_database
+    from elevenvector_quantitative.db_safety import DatabaseSafetyError
+
+    inspection = admin.ReadOnlyInspection()
+    with pytest.raises(DatabaseSafetyError, match="cannot execute"):
+        recovery.recover_fixture(c, rows[0]["fixture_id"], authorization=inspection)
+    with pytest.raises(admin.AuthorizationError, match="READ_ONLY_REQUIRED"):
+        admin.authorize_unit(c, rows[0]["fixture_id"], inspection)
     assert replay.counts(c) == (0, 0, 0)

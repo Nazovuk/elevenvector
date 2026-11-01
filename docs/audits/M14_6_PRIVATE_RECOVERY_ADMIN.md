@@ -10,13 +10,12 @@ Use the existing Python administrative-command pattern:
 
 ```sh
 cd python
-../.venv/bin/python -m elevenvector_quantitative.recovery_admin \
-  --authorization /private/owner-approved-grant.json \
-  --signature /private/owner-approved-grant.json.sig
+../.venv/bin/python -m elevenvector_quantitative.recovery_admin
 ```
 
-Default mode is `DRY_RUN`. An absent/invalid authorization is denied before a
-database connection is opened. There is no public endpoint, recurring task,
+Default mode is `DRY_RUN` and requires no signed grant. Omit both grant arguments
+for inspection; supplying either is rejected. EXECUTE requires valid signed
+authorization before a database connection is opened. There is no public endpoint, recurring task,
 scheduler integration, migration, general SQL facility or environment override.
 This command does not read `.env` files or silently choose a database. A future
 operator supplies the already authorized direct connection through
@@ -46,7 +45,7 @@ are deleted automatically. The implementation never signs an operational grant.
 
 A grant is the exact dictionary returned by `recovery_admin.grant_scope()`, plus
 UTC ISO timestamps `not_before` and `expires_at` (maximum elapsed lifetime24h).
-It binds Production SHA `2131dbfc21d3fec80473690996ad676a1047ff3c`, execution-manifest
+It binds Production SHA `e4674f983d93a2e6edd59cf8c2ecdf17d0941270`, execution-manifest
 SHA256 `bb6da7c4648783034982638ad3e9f84f5c407bdf52e49b3f0d330f9a48113e2f`,
 the full seven pinned fixture/attempt/request/response/team/row/recovery identities,
 540 maximum statistics rows, zero provider calls and this executor version.
@@ -61,7 +60,7 @@ ssh-keygen -Y sign -f /private/owner-signing-key \
 ```
 
 Changing the public trust key is a separate owner action, not a command feature.
-Removing the trusted signer revokes subsequent unit admission. Each unit verifies
+Removing the trusted signer revokes subsequent unit admission. Each EXECUTE unit verifies
 the signature, local and database clocks, fixed manifest, database and current
 Production receipt; verification repeats immediately before the first write.
 
@@ -139,3 +138,26 @@ Expected first execution:540 statistics,540 observation markers,540 availability
 provider requests, historical snapshot writes or QStash changes. Postflight must
 reconcile these counts and original fingerprints. Stop on any deviation; do not
 delete immutable evidence as a rollback strategy after a committed fixture.
+
+## Administrative authorization repair
+
+The approved target release is e4674f983d93a2e6edd59cf8c2ecdf17d0941270,
+independently verified as READY deployment dpl_FE26kCQ5h8Vjg1yas59DVUTECh6N.
+This is a reviewed exact authority binding, never a CLI/env SHA override.
+A later release requires separately reviewed authority qualification; old grants
+cannot authorize a changed binding. Deployment READY must be reconfirmed by the
+operator, independently of the database's latest claimed scheduler receipt.
+
+Grant-free inspection command (not executed against Production in qualification):
+
+```sh
+cd python
+../.venv/bin/python -m elevenvector_quantitative.recovery_admin
+```
+
+Inspection validates the unchanged pinned manifest before connecting, then each
+fixture begins READ ONLY before any authority/evidence query. The internal
+ReadOnlyInspection scope is refused on every execution path. Both read and write
+paths verify the canonical TLS endpoint, database/branch identity, migration0036
+checksum and latest24h claimed scheduler SHA. Only EXECUTE verifies/consumes the
+signed authority. No trust or operational grant is provisioned by this repair.

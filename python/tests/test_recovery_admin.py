@@ -57,7 +57,7 @@ def test_default_deny_before_database_or_trust(capsys, monkeypatch):
         pytest.fail("database must not be opened without independent authorization")
 
     monkeypatch.setattr(admin.psycopg, "connect", forbidden)
-    assert admin.main([]) == 1
+    assert admin.main(["--execute"]) == 1
     assert "SIGNED_AUTHORIZATION_REQUIRED" in capsys.readouterr().out
     with pytest.raises(admin.AuthorizationError):
         admin.verify_authorization(None)
@@ -201,8 +201,26 @@ def test_cli_defaults_dry_run_and_never_prints_driver_secrets(
         raise psycopg.OperationalError("sensitive-driver-detail")
 
     monkeypatch.setattr(admin.psycopg, "connect", connect)
-    assert admin.main(["--authorization", str(document), "--signature", str(signature)]) == 1
+    assert (
+        admin.main(["--execute", "--authorization", str(document), "--signature", str(signature)])
+        == 1
+    )
     out = capsys.readouterr().out
     assert "OperationalError" in out
     assert "sensitive-driver-detail" not in out
     assert "not-a-real-credential" not in out
+
+
+def test_grant_free_cli_validates_manifest_before_connection(monkeypatch, capsys):
+    monkeypatch.delenv("ELEVENVECTOR_RECOVERY_DATABASE_URL", raising=False)
+    monkeypatch.setattr(admin, "verify_authorization", lambda *_: pytest.fail("grant accessed"))
+    assert admin.main([]) == 1
+    assert "DATABASE_NOT_CONFIGURED" in capsys.readouterr().out
+
+
+def test_previous_release_grant_denied(signing_owner):
+    old = signing_owner(
+        lambda g: g.update(production_sha="2131dbfc21d3fec80473690996ad676a1047ff3c")
+    )
+    with pytest.raises(admin.AuthorizationError, match="SCOPE"):
+        admin.verify_authorization(old)
