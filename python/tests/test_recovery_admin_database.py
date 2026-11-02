@@ -18,6 +18,7 @@ from elevenvector_quantitative.operational_features import operational_engine
 
 pytestmark = pytest.mark.database
 signing_owner = policy_tests.signing_owner
+verified_test_release = policy_tests.verified_test_release
 recovered_database = replay.recovered_database
 
 
@@ -42,7 +43,7 @@ def administrative_database(recovered_database, monkeypatch):
         "INSERT INTO football_scheduler_runs(id,trigger_source,code_commit,policy_version,"
         "state,phase,ended_at) VALUES(%s,'QSTASH_SCHEDULE_CLAIMED',%s,'disposable',"
         "'COMPLETE','statistics',clock_timestamp())",
-        (uuid4(), admin.PRODUCTION_SHA),
+        (uuid4(), policy_tests.TEST_SHA),
     )
     calls = []
 

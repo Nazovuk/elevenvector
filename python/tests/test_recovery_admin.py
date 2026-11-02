@@ -9,6 +9,15 @@ import pytest
 
 from elevenvector_quantitative import recovery_admin as admin
 
+TEST_SHA = "e4674f983d93a2e6edd59cf8c2ecdf17d0941270"
+
+
+@pytest.fixture(autouse=True)
+def verified_test_release(monkeypatch):
+    from elevenvector_quantitative.recovery_authority import Release
+
+    monkeypatch.setattr(admin, "resolve_release", lambda: Release("dpl_testA", TEST_SHA))
+
 
 @pytest.fixture
 def signing_owner(tmp_path, monkeypatch):
