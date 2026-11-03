@@ -115,8 +115,8 @@ const REASON_LABELS: Record<string, string> = {
   TEAM_HISTORY_UNAVAILABLE_HOME: "History unavailable · Home team",
   TEAM_HISTORY_UNAVAILABLE_AWAY: "History unavailable · Away team",
   TEAM_HISTORY_INSUFFICIENT: "History insufficient",
-  ARTIFACT_COMPETITION_SCOPE_INCOMPATIBLE: "Model scope unavailable",
-  ARTIFACT_TEAM_SCOPE_INCOMPATIBLE: "Model scope unavailable",
+  ARTIFACT_COMPETITION_SCOPE_INCOMPATIBLE: "Competition outside certified model scope",
+  ARTIFACT_TEAM_SCOPE_INCOMPATIBLE: "Team outside certified model scope",
   FINITE_SUPPORT_COMPETITION_EXCLUDED: "Competition evidence insufficient",
   HISTORY_STATE_UNAVAILABLE: "History assessment unavailable",
   STAGE_WINDOW_CLOSED: "Pre-match window closed",
@@ -125,8 +125,8 @@ const REASON_LABELS: Record<string, string> = {
   FEATURE_SNAPSHOT_UNAVAILABLE: "Football feature snapshot is unavailable",
   NO_COMPATIBLE_SHADOW_ARTIFACT: "No compatible shadow model route",
   FORECAST_NOT_CAPTURED: "Shadow forecast has not been captured",
-  PREDICTION_INCOMPATIBLE: "Insufficient compatible history",
-  ARTIFACT_SCOPE_INCOMPATIBLE: "Insufficient compatible history",
+  PREDICTION_INCOMPATIBLE: "Prediction incompatible with decision policy",
+  ARTIFACT_SCOPE_INCOMPATIBLE: "Fixture outside certified artifact scope",
   SHADOW_OBSERVATIONAL_ONLY: "Shadow opportunity is observational only",
 };
 

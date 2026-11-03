@@ -17,6 +17,7 @@ export function ShellNavigation({ degraded }: { degraded: boolean }) {
   return <div className="shell-navigation">
     <nav className="primary-navigation" aria-label="Primary navigation">
       <Link href="/" aria-current={pathname === "/" ? "page" : undefined}>Today</Link>
+      <Link href="/weekly" aria-current={pathname === "/weekly" ? "page" : undefined}>Weekly</Link>
       <Link href="/performance" aria-current={pathname === "/performance" ? "page" : undefined}>Performance</Link>
     </nav>
     <details className="secondary-menu">

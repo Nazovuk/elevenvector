@@ -16,7 +16,9 @@ def test_today_is_real_data_filtered_product_screen() -> None:
     assert "getDailyFixtures" in source
     assert all(name in source for name in ("competition", "wh", "decision", "prediction", "market"))
     assert "No production model is approved yet." in source
-    assert "William Hill prices remain available." in source
+    assert "William Hill prices remain available." not in source
+    assert "No persisted market prices for this view." in source
+    assert "whCount ?" in source
     assert "FixtureIntelligenceCard" in source
     assert 'decisionState: row.decision_state ?? "NO_DECISION"' in db
 

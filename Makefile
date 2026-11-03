@@ -6,7 +6,7 @@ DB_URL ?= postgresql://postgres@127.0.0.1:54329/elevenvector
 .PHONY: verify repository-sanity secret-guard python-test acquisition-test ingestion-test feature-test model-test player-test context-test research-test registry-test market-test decision-test shadow-test bootstrap-test python-lint python-format-check typecheck \
 	db-up db-wait db-migrate db-reset db-test db-down
 
-verify: repository-sanity secret-guard python-lint python-format-check python-test typecheck
+verify: repository-sanity secret-guard python-lint python-format-check python-test weekly-test typecheck
 
 repository-sanity:
 	$(PYTHON_EXEC) tools/repository_sanity.py
@@ -88,3 +88,10 @@ db-test: db-reset
 
 db-down:
 	$(COMPOSE) down --remove-orphans
+
+.PHONY: weekly-test weekly-db-test
+weekly-test:
+	node --experimental-strip-types --test apps/web/src/lib/weekly.test.ts tools/tests/weekly-ui.cjs
+
+weekly-db-test:
+	node --experimental-strip-types --test tools/tests/weekly-read-model.mjs
