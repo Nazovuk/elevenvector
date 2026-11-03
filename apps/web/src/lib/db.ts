@@ -28,6 +28,7 @@ import type {
   WatchlistMutationResult,
 } from "@/lib/types";
 import { nextCanonicalSchedule } from "@/lib/format";
+import { projectBulletin, projectWeeklyFixture, WEEKLY_BULLETIN_SQL, type WeeklyBoard, type WeeklyEvidenceRow } from "@/lib/weekly";
 
 declare global {
   var elevenVectorPool: Pool | undefined;
@@ -468,7 +469,7 @@ function unavailableReasonSql(mode: string): string {
     END`;
 }
 
-function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
+function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH", weekly = false): string {
   const role = mode === "PRODUCTION" ? "CHAMPION" : mode === "SHADOW" ? "CHALLENGER" : "RESEARCH";
   return `
   SELECT fixture.id, fixture.kickoff_at, fixture.fixture_status,
@@ -497,6 +498,26 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
          , xi.confirmation_state AS xi_state
          , context.context_state AS context_state
          , ${unavailableReasonSql(mode)} AS forecast_unavailable_reason
+         ${weekly ? `, feature.id IS NOT NULL AS feature_present,
+           product_registry.market_eligible,
+           prediction.artifact_id, prediction.artifact_hash,
+           prediction.prediction_timestamp AS forecast_at,
+           decision.decided_at, decision.decision_policy_version,
+           market.source_provider, market.provider_event_id, market.retrieved_at,
+           market.completion_state,
+           attempt.outcome AS market_outcome, attempt.reason_code AS market_reason,
+           attempt.recorded_at AS attempt_at, attempt.retry_after,
+           legacy.attempted_at AS legacy_attempt_at,
+           EXISTS (
+             SELECT 1 FROM market_intelligence_snapshots aligned
+             JOIN decision_snapshots assessed
+               ON assessed.market_intelligence_snapshot_id=aligned.id
+              AND assessed.prediction_snapshot_id=prediction.id
+              AND assessed.fixture_id=fixture.id AND assessed.mode='SHADOW'
+             WHERE aligned.fixture_id=fixture.id AND aligned.prediction_snapshot_id=prediction.id
+               AND aligned.market_snapshot_id=market.id AND aligned.comparison_scope='SHADOW'
+               AND aligned.comparison_state='COMPARISON_AVAILABLE' LIMIT 1
+           ) AS aligned_intelligence` : ""}
   FROM fixtures AS fixture
   JOIN competition_seasons AS season ON season.id = fixture.competition_season_id
   JOIN competitions AS competition ON competition.id = season.competition_id
@@ -520,7 +541,7 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
                  THEN ' · Broad evidence' ELSE '' END) AS route_label,
            CASE WHEN calibrated_probabilities IS NULL THEN 'RAW' ELSE 'CALIBRATED' END AS probability_source,
            COALESCE(calibrated_probabilities, raw_probabilities) AS probabilities,
-           raw_lambdas
+           raw_lambdas, artifact.id AS artifact_id, artifact.artifact_hash
     FROM prediction_snapshots AS prediction
     JOIN model_artifacts AS artifact ON artifact.id = prediction.model_artifact_id
     WHERE prediction.fixture_id = fixture.id AND prediction.registry_role = '${role}'
@@ -561,7 +582,8 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
                     ELSE INTERVAL '30 minutes' END THEN 'AGING'
              ELSE 'STALE'
            END AS freshness_state,
-           snapshot.fair_probabilities, snapshot.observed_at,
+           snapshot.id, snapshot.fair_probabilities, snapshot.observed_at, snapshot.retrieved_at,
+           snapshot.completion_state, home_quote.source_provider, home_quote.provider_event_id,
            jsonb_strip_nulls(jsonb_build_object(
              'HOME', home_quote.decimal_odds,
              'DRAW', draw_quote.decimal_odds,
@@ -582,7 +604,7 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
              snapshot.observed_at DESC, snapshot.created_at DESC LIMIT 1
   ) AS market ON TRUE
   LEFT JOIN LATERAL (
-    SELECT market, outcome, edge_pp, expected_value
+    SELECT id, market, outcome, edge_pp, expected_value, market_snapshot_id
     FROM market_intelligence_snapshots
     WHERE fixture_id = fixture.id AND comparison_state = 'COMPARISON_AVAILABLE'
       AND comparison_scope = '${mode}'
@@ -602,13 +624,26 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH"): string {
     ORDER BY prediction_timestamp DESC, created_at DESC LIMIT 1
   ) AS context ON TRUE
   LEFT JOIN LATERAL (
-    SELECT id, state, mode, reason_codes, feq, baq
+    SELECT id, state, mode, reason_codes, feq, baq, decided_at, decision_policy_version, market_intelligence_snapshot_id
     FROM decision_snapshots
     WHERE fixture_id = fixture.id AND mode = '${mode}'
       AND ((prediction.id IS NOT NULL AND prediction_snapshot_id = prediction.id)
         OR (prediction.id IS NULL AND prediction_snapshot_id IS NULL))
     ORDER BY decided_at DESC, created_at DESC LIMIT 1
-  ) AS decision ON TRUE`;
+  ) AS decision ON TRUE
+  ${weekly ? `LEFT JOIN LATERAL (
+    SELECT outcome, reason_code, recorded_at, retry_after
+    FROM football_market_attempt_outcomes WHERE fixture_id=fixture.id
+      AND recorded_at<=CURRENT_TIMESTAMP
+      AND recorded_at>=fixture.kickoff_at-INTERVAL '7 days'
+    ORDER BY recorded_at DESC, attempt_number DESC LIMIT 1
+  ) attempt ON TRUE
+  LEFT JOIN LATERAL (
+    SELECT attempted_at FROM football_market_attempts WHERE fixture_id=fixture.id
+      AND attempted_at>=fixture.kickoff_at-INTERVAL '7 days'
+      AND attempted_at<=CURRENT_TIMESTAMP
+    ORDER BY attempted_at DESC LIMIT 1
+  ) legacy ON TRUE` : ""}`;
 }
 
 export async function getDailyFixtures(
@@ -1844,3 +1879,22 @@ export const getProductShellStatus = cache(async function getProductShellStatus(
   const result = await query<{ ready: number }>("SELECT 1 AS ready LIMIT 1");
   return { databaseState: result.databaseState };
 });
+
+// Production/local: once per Weekly request. Two bounded READ ONLY reads; no per-card query.
+export async function getWeeklyBoard(): Promise<DataEnvelope<WeeklyBoard | null>> {
+  const bulletin = await query(WEEKLY_BULLETIN_SQL);
+  if (bulletin.databaseState !== "CONNECTED" || !bulletin.data[0]) {
+    return { ...bulletin, data: null };
+  }
+  const meta = projectBulletin(bulletin.data[0]);
+  const fixtures = await query<FixtureRow & WeeklyEvidenceRow>(
+    `${fixtureSelect("SHADOW", true)}
+     WHERE fixture.kickoff_at>=($1::date::timestamp AT TIME ZONE 'Europe/London')
+       AND fixture.kickoff_at<(($1::date+7)::timestamp AT TIME ZONE 'Europe/London')
+     ORDER BY fixture.kickoff_at, competition.canonical_name, home.canonical_name, fixture.id
+     LIMIT 1001`, [meta.weekStart]);
+  if (fixtures.databaseState !== "CONNECTED" || fixtures.data.length > 1000) {
+    return { data: null, databaseState: "UNAVAILABLE", message: "Weekly fixtures could not be loaded within the read bound. Try again later." };
+  }
+  return { data: { ...meta, fixtures: fixtures.data.map(row => projectWeeklyFixture(mapFixture(row), row, meta.now)) }, databaseState: "CONNECTED", message: null };
+}
