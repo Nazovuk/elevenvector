@@ -961,17 +961,26 @@ class HistoricalIngestionService:
                 ).fetchone()[0]
             if len(rows) > MAX_UNPUBLISHED_STATISTICS_ROWS:
                 raise ValueError("STATISTICS_PUBLICATION_BOUND_EXCEEDED")
-            for statistic_id, observed_at in rows:
-                self._persist_historical_availability(
-                    source_domain="TEAM_STATS",
-                    source_record_id=statistic_id,
-                    fixture_id=fixture_id,
-                    ingested_at=observed_at,
-                    source_observed_at=None,
-                    correction=False,
-                    durable_availability=True,
-                    first_available_at=available_at,
-                )
+            # One bounded fixture transaction, not two network round trips per row.
+            # Missing immutable availability rows are the durable publication cursor.
+            self.connection.execute(
+                "INSERT INTO historical_evidence_availability ("
+                "source_domain,source_record_id,fixture_id,ingested_at,source_observed_at,"
+                "event_effective_at,model_available_at,availability_basis,"
+                "temporal_policy_version,derivation_detail) "
+                "SELECT 'TEAM_STATS',t.id,t.fixture_id,t.observed_at,NULL,%s,%s,"
+                "'DURABLE_STATISTICS_ACQUISITION','process-statistics-availability-v1',"
+                '\'{"derivation":"post_commit_durable_observation","exact":true}\'::jsonb '
+                "FROM team_match_statistics t WHERE t.id=ANY(%s) "
+                "ORDER BY t.id LIMIT %s "
+                "ON CONFLICT (source_domain,source_record_id) DO NOTHING",
+                (
+                    available_at,
+                    available_at,
+                    [row[0] for row in rows],
+                    MAX_UNPUBLISHED_STATISTICS_ROWS,
+                ),
+            )
         return available_at
 
     def _resolve_player(self, provider: str, provider_player_id: str, name: str) -> UUID | None:
