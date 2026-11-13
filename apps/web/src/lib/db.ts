@@ -508,6 +508,9 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH", weekly = fals
            attempt.outcome AS market_outcome, attempt.reason_code AS market_reason,
            attempt.recorded_at AS attempt_at, attempt.retry_after,
            legacy.attempted_at AS legacy_attempt_at,
+           materialization.state AS feature_attempt_state,
+           materialization.attempted_at AS feature_attempt_at,
+           materialization.retry_after AS feature_retry_after,
            EXISTS (
              SELECT 1 FROM market_intelligence_snapshots aligned
              JOIN decision_snapshots assessed
@@ -632,6 +635,13 @@ function fixtureSelect(mode: "PRODUCTION" | "SHADOW" | "RESEARCH", weekly = fals
     ORDER BY decided_at DESC, created_at DESC LIMIT 1
   ) AS decision ON TRUE
   ${weekly ? `LEFT JOIN LATERAL (
+    SELECT state, attempted_at, retry_after FROM football_materialization_attempts
+    WHERE fixture_id=fixture.id AND kickoff_at=fixture.kickoff_at
+      AND artifact_hash='6a30f3881b638257b79874dfbca6b575fce87ae4cde7d43d93250b36bf4abf10'
+      AND attempted_at<=CURRENT_TIMESTAMP
+    ORDER BY attempted_at DESC LIMIT 1
+  ) materialization ON TRUE
+  LEFT JOIN LATERAL (
     SELECT outcome, reason_code, recorded_at, retry_after
     FROM football_market_attempt_outcomes WHERE fixture_id=fixture.id
       AND recorded_at<=CURRENT_TIMESTAMP

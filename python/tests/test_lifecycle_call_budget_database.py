@@ -65,6 +65,8 @@ def test_lifecycle_call_cap_continues_with_durable_debt_and_recovers(
     assert debt["wait_cycles"] == 0
     if prior_calls == 4:
         assert first["fairness"]["service_satisfied"] == []
+    # Discovery completed on the first run; reconsideration is now a no-op.
+    setup_phases(monkeypatch, 0)
     with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as c:
         second = scheduler.run_football_scheduler(
             c, {"ELEVENVECTOR_CODE_COMMIT": COMMIT}, clock=Clock(), transport=Transport()

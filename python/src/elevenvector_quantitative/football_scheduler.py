@@ -956,13 +956,9 @@ def run_football_scheduler(
             phases = [phase for phase in phases if phase != "debt"] + ["debt"]
         # A continuation contains unfinished work, not the complete live opportunity
         # universe. Features can create market eligibility while that queue repeats.
-        statistics_pending = connection.execute(
-            "SELECT fixture_id FROM process_statistics_work "
-            "WHERE state IN ('PENDING','RETRY','IN_FLIGHT') "
-            "ORDER BY eligible_at,fixture_id LIMIT 1"
-        ).fetchone()
-        live_phases = CANONICAL_PHASES if statistics_pending else ("market", "statistics")
-        for live_phase in live_phases:
+        # Every clock tick can create new eligible work independently of the
+        # statistics queue. Resumption must not permanently omit a live stage.
+        for live_phase in CANONICAL_PHASES:
             if live_phase not in phases:
                 phases.append(live_phase)
         phases = prioritize_owed_phases(phases, owed_before)
@@ -1003,6 +999,13 @@ def run_football_scheduler(
                 downstream_application_reserve = (
                     PHASE_ESTIMATES[next_owed] if phase == "decision" and next_owed else 0
                 )
+                # The oldest owed phase must fit on its own. A downstream
+                # reservation larger than the remaining capacity must not veto
+                # it forever (decision 300k + statistics 420k > usable 718k).
+                if phase in owed_phases and PHASE_ESTIMATES[
+                    phase
+                ] + downstream_application_reserve > remaining(connection):
+                    downstream_application_reserve = 0
                 preflight(
                     connection,
                     (
@@ -1235,7 +1238,19 @@ def run_football_scheduler(
             )
         elif not useful_progress:
             detail["result"] = "NO_WORK"
-    except SchedulerYield:
+    except SchedulerYield as error:
+        # The checkpoint write itself can yield before a phase's admission try.
+        # Preserve those unvisited opportunities as debt, not only a queue that
+        # the same expensive leading phase can consume forever after restart.
+        pending = (detail.get("continuation") or {}).get("phases", phases)
+        already_deferred = detail.get("deferred", {})
+        for pending_phase in dict.fromkeys(pending):
+            if pending_phase not in already_deferred:
+                record_service_debt(connection, pending_phase, str(error), run_id)
+                detail.setdefault("deferred", {})[pending_phase] = str(error)
+                detail.setdefault("fairness", {}).setdefault("deferred", []).append(
+                    {"phase": pending_phase, "reason": str(error)}
+                )
         detail["result"] = (
             "PARTIAL_FORWARD_PROGRESS" if detail["phases"] else "PARTIAL_BUDGET_DEFERRED"
         )

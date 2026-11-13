@@ -1,5 +1,6 @@
 import type { DailyFixture } from "./types.ts";
 
+export type FeatureEvidenceState = "NOT_ELIGIBLE" | "WAITING" | "ATTEMPTED" | "UNAVAILABLE" | "FAILED" | "COMPLETED";
 export type BulletinState = "COMPLETE" | "PARTIAL" | "ACQUIRING" | "BLOCKED";
 export type MarketEvidenceState = "NOT_ATTEMPTED" | "NOT_YET_ASSESSED" | "NO_QUOTE" | "RETRYABLE_FAILURE" | "TERMINAL_FAILURE" | "MATCHING_FAILED" | "STALE" | "AVAILABLE";
 export interface WeeklyDay { date: string; acquired: boolean }
@@ -9,6 +10,7 @@ export interface WeeklyBulletin {
   days: WeeklyDay[]; pendingPartitions: string[]; acquisitionReason: string | null;
 }
 export interface WeeklyEvidenceRow {
+  feature_attempt_state?: string | null; feature_attempt_at?: unknown; feature_retry_after?: unknown;
   feature_present: boolean; market_eligible: boolean; artifact_id: string | null;
   artifact_hash: string | null; forecast_at: unknown; decided_at: unknown;
   decision_policy_version: string | null; source_provider: string | null;
@@ -22,6 +24,7 @@ export interface WeeklyFixture {
   decisionAt: string | null; decisionPolicy: string | null; marketState: MarketEvidenceState;
   marketReason: string | null; attemptAt: string | null; retryAfter: string | null;
   provider: string | null; providerEventId: string | null; retrievedAt: string | null;
+  featureState: FeatureEvidenceState; featureReason: string; featureAttemptAt: string | null; featureRetryAfter: string | null;
   forecastReason: string | null; complete: boolean;
 }
 export interface WeeklyBoard extends WeeklyBulletin { fixtures: WeeklyFixture[] }
@@ -105,7 +108,13 @@ export function projectWeeklyFixture(fixture: DailyFixture, r: WeeklyEvidenceRow
   const marketState = marketEvidenceState(fixture, r);
   const forecastReason = fixture.predictionStage ? null :
     new Date(fixture.kickoffAt).valueOf() > new Date(now).valueOf()+48*3600_000 ? "EARLY_WINDOW_NOT_OPEN" : fixture.forecastUnavailableReason;
-  return { fixture, featurePresent: r.feature_present, marketEligible: r.market_eligible,
+  const outside = new Date(fixture.kickoffAt).valueOf() > new Date(now).valueOf()+48*3600_000;
+  const closed = fixture.fixtureStatus !== "SCHEDULED" || new Date(fixture.kickoffAt).valueOf() <= new Date(now).valueOf()+10*60_000;
+  const rejected = ["CANCELLED", "POSTPONED", "ABANDONED"].includes(fixture.fixtureStatus);
+  const boundedFailure = r.feature_attempt_state?.startsWith("EVIDENCE_") ?? false;
+  const featureState: FeatureEvidenceState = r.feature_present ? "COMPLETED" : boundedFailure ? "FAILED" : rejected ? "NOT_ELIGIBLE" : outside ? "WAITING" : closed ? "UNAVAILABLE" : r.feature_attempt_state ? "ATTEMPTED" : "WAITING";
+  const featureReason = r.feature_present ? "Snapshot persisted" : r.feature_attempt_state ?? (rejected ? `Fixture status: ${fixture.fixtureStatus}` : outside ? "Forecast window not open" : (closed ? "Forecast window closed without a feature snapshot" : "Awaiting scheduled feature processing"));
+  return { featureState, featureReason, featureAttemptAt: stamp(r.feature_attempt_at), featureRetryAfter: stamp(r.feature_retry_after), fixture, featurePresent: r.feature_present, marketEligible: r.market_eligible,
     artifactId: r.artifact_id, artifactHash: r.artifact_hash, forecastAt: stamp(r.forecast_at),
     decisionAt: stamp(r.decided_at), decisionPolicy: r.decision_policy_version, marketState,
     marketReason: r.market_reason, attemptAt: stamp(r.attempt_at ?? r.legacy_attempt_at), retryAfter: stamp(r.retry_after),

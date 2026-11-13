@@ -149,8 +149,9 @@ def test_m1376_debt_then_far_runtime_defer_and_cross_run_recovery(database, monk
     assert first["phases"]["debt"]["next_row_index"] == 46
     assert first["phases"]["debt"]["stop_reason"] == "RUNTIME_BUDGET_CONTINUATION"
     assert first["deferred"]["far"] == "RUNTIME_BUDGET_CONTINUATION"
-    assert [row["phase"] for row in first["fairness"]["owed_after"]] == ["far"]
-    assert phases_entered == ["far"]
+    assert first["fairness"]["owed_after"][0]["phase"] == "far"
+    assert {row["phase"] for row in first["fairness"]["owed_after"]} == {"far", "near", "decision"}
+    assert phases_entered == ["far", "near"]
     assert blocked_transport.urls == []
     assert first["provider_calls"] == []
     assert first["application_bytes"] <= 750_000
@@ -247,6 +248,7 @@ def test_lifecycle_runtime_defer_is_not_service_and_recovers_next_run(database, 
 
     monkeypatch.setattr(scheduler, "refresh_results", lifecycle)
     monkeypatch.setattr(scheduler, "usage", lambda *a: 0)
+    monkeypatch.setattr(scheduler, "discover", lambda *a, **k: {"state": "FRESH", "pages": 0})
     with psycopg.connect(database, autocommit=True) as connection:
         origin = seed_continuation(connection, ["lifecycle"])
         seed_service_debt(connection, origin, "lifecycle")
