@@ -6,6 +6,10 @@ Combines scheduled Python data ingestion pipelines with a web frontend to surfac
 
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 
+## Preview
+
+![ElevenVector preview](./docs/screenshots/preview.png)
+
 ## Features
 
 - **Automated Data Pipelines** - Scheduled Python workflows collect and normalize football fixture data
