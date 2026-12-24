@@ -6,7 +6,7 @@ The code defect is fixed and locally qualified. Production freshness is not rest
 
 ## Authority
 
-Initial HEAD = origin/main = direct remote main = `bf4a5045e73631adec31696af995185468ab4a65`. Canonical checkout `/Users/nazov1907/Developer/elevenvector`, branch `main`, remote `https://github.com/Nazovuk/elevenvector.git`. Protected audit scripts remain untracked and untouched. Release SHA is recorded in the local closure receipt after qualification.
+Initial HEAD = origin/main = direct remote main = `bf4a5045e73631adec31696af995185468ab4a65`. Canonical checkout `./`, branch `main`, remote `https://github.com/Nazovuk/elevenvector.git`. Protected audit scripts remain untracked and untouched. Release SHA is recorded in the local closure receipt after qualification.
 
 ## Proven break
 

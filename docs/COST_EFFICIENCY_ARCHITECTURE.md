@@ -387,7 +387,7 @@ Current fixture-specific refreshes are demand-driven.
 
 AI is optional augmentation, not mandatory inference infrastructure.
 
-Never send routine deterministic calculations to ChatGPT/Gemini.
+Never send routine deterministic calculations to external language models.
 
 AI is eligible for:
 - extracting structured evidence from current unstructured news/official text;
@@ -405,7 +405,7 @@ AI is not used for:
 
 ## 21. AI subscription connectors
 
-Optional ChatGPT/Gemini subscription integration may reduce marginal API cost for personal use, but the core system must not assume a proprietary subscription session is always available.
+Optional external language models subscription integration may reduce marginal API cost for personal use, but the core system must not assume a proprietary subscription session is always available.
 
 AI adapters must expose:
 - provider/model;
