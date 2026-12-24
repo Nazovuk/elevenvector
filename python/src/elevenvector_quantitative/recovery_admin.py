@@ -22,9 +22,9 @@ import psycopg
 
 from . import statistics_recovery as recovery
 from .db_safety import LOCAL_HOSTS
+from .recovery_authority import resolve_release
 from .scheduler_budget import SchedulerBudgetExceeded, SchedulerYield
 
-PRODUCTION_SHA = "2131dbfc21d3fec80473690996ad676a1047ff3c"
 MANIFEST_SHA256 = "bb6da7c4648783034982638ad3e9f84f5c407bdf52e49b3f0d330f9a48113e2f"
 MIGRATION_SHA256 = "ae7ebcef901515327401ba99a545dd050c3fbdcc5a73c4a082cff8008137d4ac"
 EXECUTION_MANIFEST = recovery.MANIFEST.with_name("M14_6_RECOVERY_EXECUTION_MANIFEST.json")
@@ -52,6 +52,14 @@ class Authorization:
     signature: bytes
 
 
+@dataclass(frozen=True)
+class ReadOnlyInspection:
+    """Internal read-only scope; never accepted as execution authorization."""
+
+    production_sha: str | None = None
+    deployment_id: str | None = None
+
+
 def execution_manifest():
     raw = EXECUTION_MANIFEST.read_bytes()
     if hashlib.sha256(raw).hexdigest() != MANIFEST_SHA256:
@@ -72,10 +80,12 @@ def execution_manifest():
 
 def grant_scope():
     """Public unsigned scope only; this function grants no execution authority."""
+    release = resolve_release()
     return {
-        "schema": "m14.6-private-recovery-grant-v1",
+        "schema": "m14.6-private-recovery-grant-v2",
         "operation": recovery.EXECUTOR_VERSION,
-        "production_sha": PRODUCTION_SHA,
+        "production_sha": release.sha,
+        "production_deployment_id": release.deployment_id,
         "manifest_sha256": MANIFEST_SHA256,
         "database": dict(DATABASE),
         "fixtures": execution_manifest()["fixtures"],
@@ -190,7 +200,18 @@ def _unique_keys(pairs):
 
 def authorize_unit(connection, fixture_id, authorization):
     """Called inside each bounded transaction, including dry run; always reverify."""
-    grant = verify_authorization(authorization)
+    inspection = isinstance(authorization, ReadOnlyInspection)
+    if inspection:
+        if connection.execute("SHOW transaction_read_only").fetchone() != ("on",):
+            raise AuthorizationError("RECOVERY_READ_ONLY_REQUIRED")
+        grant = grant_scope()
+        if (authorization.production_sha, authorization.deployment_id) != (
+            grant["production_sha"],
+            grant["production_deployment_id"],
+        ):
+            raise AuthorizationError("RECOVERY_RELEASE_CHANGED")
+    else:
+        grant = verify_authorization(authorization)
     unit = next((f for f in grant["fixtures"] if f["fixture_id"] == fixture_id), None)
     if unit is None:
         raise AuthorizationError("RECOVERY_AUTHORIZATION_FIXTURE")
@@ -209,8 +230,8 @@ def authorize_unit(connection, fixture_id, authorization):
     ).fetchone()
     if identity[:3] != (DATABASE["database"], DATABASE["endpoint_id"], DATABASE["branch_id"]):
         raise AuthorizationError("RECOVERY_DATABASE_IDENTITY")
-    if (
-        not datetime.fromisoformat(grant["not_before"])
+    if not inspection and not (
+        datetime.fromisoformat(grant["not_before"])
         <= identity[3]
         < datetime.fromisoformat(grant["expires_at"])
     ):
@@ -226,14 +247,20 @@ def authorize_unit(connection, fixture_id, authorization):
         "AND started_at<=%s ORDER BY started_at DESC,id DESC LIMIT 1",
         (identity[3] - timedelta(hours=24), identity[3]),
     ).fetchone()
-    if latest != (PRODUCTION_SHA, "QSTASH_SCHEDULE_CLAIMED"):
+    if latest != (grant["production_sha"], "QSTASH_SCHEDULE_CLAIMED"):
         raise AuthorizationError("RECOVERY_PRODUCTION_SHA_UNVERIFIED")
     return unit
 
 
-def administer(connection, authorization, *, execute=False):
+def administer(connection, authorization=None, *, execute=False):
     """Preflight all seven before any writes. Receipts bound all restarts to540 rows."""
-    grant = verify_authorization(authorization)
+    if execute:
+        grant = verify_authorization(authorization)
+    else:
+        grant = grant_scope()
+        authorization = ReadOnlyInspection(
+            grant["production_sha"], grant["production_deployment_id"]
+        )
     planned = [
         recovery.recover_fixture(
             connection, f["fixture_id"], authorization=authorization, dry_run=True
@@ -265,13 +292,19 @@ def main(argv=None):
     parser.add_argument("--execute", action="store_true", help="requires signed exact-scope grant")
     args = parser.parse_args(argv)
     try:
-        if args.authorization is None or args.signature is None:
-            raise AuthorizationError("RECOVERY_SIGNED_AUTHORIZATION_REQUIRED")
-        authorization = Authorization(
-            _read_bounded(args.authorization, MAX_DOCUMENT_BYTES),
-            _read_bounded(args.signature, MAX_SIGNATURE_BYTES),
-        )
-        verify_authorization(authorization)  # Deny before opening even a read connection.
+        authorization = None
+        if args.execute:
+            if args.authorization is None or args.signature is None:
+                raise AuthorizationError("RECOVERY_SIGNED_AUTHORIZATION_REQUIRED")
+            authorization = Authorization(
+                _read_bounded(args.authorization, MAX_DOCUMENT_BYTES),
+                _read_bounded(args.signature, MAX_SIGNATURE_BYTES),
+            )
+            verify_authorization(authorization)  # Execute denial precedes connection.
+        else:
+            grant_scope()  # Validate pinned manifest before opening a read connection.
+            if args.authorization is not None or args.signature is not None:
+                raise AuthorizationError("RECOVERY_DRY_RUN_DOES_NOT_ACCEPT_GRANT")
         dsn = os.environ.get("ELEVENVECTOR_RECOVERY_DATABASE_URL")
         if not dsn:
             raise AuthorizationError("RECOVERY_DATABASE_NOT_CONFIGURED")

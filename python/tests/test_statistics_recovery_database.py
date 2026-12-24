@@ -1,4 +1,4 @@
-"""Exact genuine, ephemeral retained evidence on isolated disposable PG17 schemas."""
+"""Exact genuine, private durable retained evidence on isolated disposable PG17 schemas."""
 
 import json
 import os
@@ -24,14 +24,39 @@ ROOT = Path(__file__).resolve().parents[2]
 @pytest.fixture()
 def recovered_database():
     url = os.environ.get("ELEVENVECTOR_DATABASE_URL")
-    export = os.environ.get("ELEVENVECTOR_RECOVERY_REPLAY_PATH")
-    if not url or not export:
-        pytest.skip("disposable PG17 and authorized ephemeral retained export required")
+    export = Path(
+        os.environ.get(
+            "ELEVENVECTOR_RECOVERY_REPLAY_PATH",
+            ROOT / "data/test-evidence/m14-6/retained-replay.json",
+        )
+    )
+    if not url:
+        pytest.skip("disposable PG17 required")
+    if not export.is_file():
+        raise ValueError("M14_6_PRIVATE_REPLAY_CAPTURE_REQUIRED")
+    if export.is_symlink() or export.stat().st_mode & 0o077:
+        raise ValueError("M14_6_PRIVATE_REPLAY_CAPTURE_PERMISSIONS")
     assert "127.0.0.1" in url
     schema = "recovery_" + uuid4().hex
     rows = json.loads(Path(export).read_text())
-    rows = [r for r in rows if r["kind"] == "TERMINAL"]
-    assert len(rows) == 7
+    assert len(rows) == 7 and all(r["kind"] == "TERMINAL" for r in rows)
+    units = recovery.canonical_units()
+    assert len(rows) == 7 and {r["fixture_id"] for r in rows} == set(units)
+    for row in rows:
+        unit = units[row["fixture_id"]]
+        body = json.loads(row["payload"]) if isinstance(row["payload"], str) else row["payload"]
+        assert recovery.response_hash(body) == unit["response_hash"]
+        assert row["retained_hash"] == unit["response_hash"]
+        assert row["retained_request"] == unit["request_fingerprint"]
+        assert row["original_attempt_id"] == next(
+            f["original_attempt_id"]
+            for f in json.loads(
+                (ROOT / "docs/audits/M14_6_RECOVERY_EXECUTION_MANIFEST.json").read_text()
+            )["fixtures"]
+            if f["fixture_id"] == row["fixture_id"]
+        )
+        if "result_context" not in row:
+            raise ValueError("M14_6_GENUINE_RESULT_CONTEXT_REQUIRED")
     with psycopg.connect(url, autocommit=True) as c:
         c.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
         c.execute(sql.SQL("SET search_path TO {},public").format(sql.Identifier(schema)))

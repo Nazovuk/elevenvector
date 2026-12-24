@@ -12,7 +12,7 @@ jobs:
   tick:
     # Activation is separate from code deployment: verify the included Actions
     # allowance and zero-paid-usage policy before setting this variable.
-    if: vars.FOOTBALL_FREE_SCHEDULER_ENABLED == 'true'
+    if: github.repository == 'Nazovuk/elevenvector' && vars.FOOTBALL_FREE_SCHEDULER_ENABLED == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:

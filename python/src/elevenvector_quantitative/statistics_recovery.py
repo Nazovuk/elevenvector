@@ -75,6 +75,10 @@ def recover_fixture(connection, fixture_id, *, authorization=None, dry_run=False
 
 def _recover_fixture(connection, fixture_id, *, authorization=None, dry_run=False):
     """Recover one exact allowlisted terminal fixture; no network fallback exists."""
+    from .recovery_admin import ReadOnlyInspection
+
+    if isinstance(authorization, ReadOnlyInspection) and not dry_run:
+        raise DatabaseSafetyError("M14.6 read-only authorization cannot execute")
     if authorization is None and connection.info.host not in LOCAL_HOSTS:
         raise DatabaseSafetyError("M14.6 Production recovery is not authorized")
     if connection.info.transaction_status.value != 0:
