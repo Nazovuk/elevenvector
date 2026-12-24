@@ -18,6 +18,9 @@ function WeeklyFixtureCard({ item }: { item: WeeklyFixture }) {
       <p><time dateTime={f.kickoffAt}>{displayTime(f.kickoffAt)} London</time> · {f.competition}</p>
       <h3 id={`weekly-${f.id}`}><Link href={`/matches/${f.id}?mode=SHADOW`} prefetch={false}>{f.homeTeam} — {f.awayTeam}<span className="sr-only"> · Shadow match detail and Why</span></Link></h3>
       <p>{f.fixtureStatus} · {item.marketEligible ? "Market eligible by policy" : "Market ineligible by policy"}</p>
+      <p>Feature: {item.featureState} · {item.featureReason}</p>
+      {item.featureAttemptAt ? <p>Feature attempted: {displayTimestamp(item.featureAttemptAt)} UTC</p> : null}
+      {!item.featurePresent && item.featureRetryAfter ? <p>Feature retry not before: {displayTimestamp(item.featureRetryAfter)} UTC</p> : null}
       <div className="weekly-evidence" aria-label="Independent evidence stages">
         <Evidence label="Fixture" present={true} /><Evidence label="Feature" present={item.featurePresent} />
         <Evidence label="Shadow" present={!!f.predictionStage} /><Evidence label="Market" present={item.marketState === "AVAILABLE"} />

@@ -19,6 +19,7 @@ from elevenvector_quantitative.bootstrap import persist_highlightly_fixture
 from elevenvector_quantitative.ingestion import HistoricalIngestionService
 from elevenvector_quantitative.operational_features import operational_engine
 from elevenvector_quantitative.process_statistics import validate_statistics
+from elevenvector_quantitative.scheduler_budget import SchedulerCursor
 from elevenvector_quantitative.shadow import ShadowService
 from elevenvector_quantitative.statistics_contract import (
     MAX_STATISTICS_PER_TEAM,
@@ -205,29 +206,22 @@ def test_publication_failure_rolls_back_entire_fixture(market_connection, monkey
     body = statistics_body(40)
     for row, key in zip(body, ("homeTeam", "awayTeam"), strict=True):
         row["team"]["id"] = m[key]["id"]
-    original = HistoricalIngestionService._persist_historical_availability
-    calls = 0
+    original = SchedulerCursor.execute
 
-    def fail_late(self, **kwargs):
-        nonlocal calls
-        calls += 1
-        if calls == 70:
+    def fail_batch(self, query, params=None, **kwargs):
+        result = original(self, query, params, **kwargs)
+        if str(query).startswith("INSERT INTO historical_evidence_availability"):
             raise RuntimeError("qualification publication interruption")
-        return original(self, **kwargs)
+        return result
 
-    monkeypatch.setattr(HistoricalIngestionService, "_persist_historical_availability", fail_late)
+    monkeypatch.setattr(SchedulerCursor, "execute", fail_batch)
     wire = LocalTransport(body)
     with pytest.raises(RuntimeError, match="publication interruption"):
         service(c, wire)
     assert counts(c, fid) == (80, 0)
     assert operational_engine(c).evidence.statistic_values((fid,), datetime.now(UTC)) == {}
-    monkeypatch.setattr(HistoricalIngestionService, "_persist_historical_availability", original)
-    # Existing governed restart/cooldown; immutable intent is not a completion.
-    assert service(c, wire)[0]["state"] == "NO_WORK"
-    c.execute(
-        "UPDATE process_statistics_work SET retry_after=clock_timestamp() WHERE fixture_id=%s",
-        (fid,),
-    )
+    monkeypatch.setattr(SchedulerCursor, "execute", original)
+    # Committed observations resume publication without a new provider attempt.
     recovered, _ = service(c, wire)
     assert recovered["outcomes"][0]["state"] == "COMPLETE"
     assert counts(c, fid) == (80, 80)

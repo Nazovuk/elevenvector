@@ -135,12 +135,20 @@ def test_production_shaped_backlogs_get_bounded_market_opportunity(market_connec
         results.append(result)
         assert result["application_bytes"] <= 750000
         assert len(result["provider_calls"]) <= 4
-        assert result["phases"]["decision"]["fixtures_attempted"] == 16
-        assert result["phases"]["decision"]["snapshots_inserted"] == 48
-        if c.execute(
-            "SELECT EXISTS(SELECT 1 FROM football_market_attempts WHERE fixture_id=%s) LIMIT 1",
-            (target,),
-        ).fetchone()[0]:
+        decision = result["phases"].get("decision")
+        if decision:
+            assert decision["fixtures_attempted"] == 16
+            assert decision["snapshots_inserted"] == 48
+        else:
+            assert result["deferred"]["decision"] == "APPLICATION_BUDGET_CONTINUATION"
+            assert any(d["phase"] == "decision" for d in result["fairness"]["owed_after"])
+        if (
+            sum("decision" in r["phases"] for r in results) >= 2
+            and c.execute(
+                "SELECT EXISTS(SELECT 1 FROM football_market_attempts WHERE fixture_id=%s) LIMIT 1",
+                (target,),
+            ).fetchone()[0]
+        ):
             break
     print(
         {
@@ -155,7 +163,9 @@ def test_production_shaped_backlogs_get_bounded_market_opportunity(market_connec
             ]
         }
     )
-    assert len(results) <= 2 and "market" in results[-1]["phases"]
+    assert len(results) <= 3
+    assert any("market" in r["phases"] for r in results[:2])
+    assert sum(r["phases"].get("decision", {}).get("fixtures_attempted", 0) for r in results) >= 32
     assert all(x["feature_service"]["first_feature_services"] >= 4 for x in results)
     assert c.execute(
         "SELECT count(*) FROM market_snapshots WHERE fixture_id=%s", (target,)

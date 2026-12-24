@@ -14,9 +14,10 @@ from .acquisition import (
     AcquisitionService,
     AcquisitionStatus,
     CacheState,
+    response_hash,
 )
 from .adapters import HighlightlyAdapter
-from .ingestion import HistoricalIngestionService, normalize_highlightly_statistics
+from .ingestion import HistoricalIngestionService, _hash, normalize_highlightly_statistics
 from .persistence import PostgresAcquisitionStore
 from .scheduler_budget import SchedulerYield, preflight, runtime_preflight
 from .statistics_contract import MAX_STATISTICS_PER_TEAM
@@ -82,10 +83,100 @@ def validate_statistics(payload, teams):
     return ("COMPLETE" if complete else "PARTIAL"), coverage
 
 
+def resume_committed_publications(connection, now):
+    """Finish current forward work, never terminal recovery or a new acquisition.
+
+    The latest immutable response and its exact normalized observation identities
+    prove that canonicalization committed. Otherwise the original retry path owns
+    the interrupted attempt. Existing retry cooldowns remain authoritative.
+    """
+    candidates = connection.execute(
+        "SELECT w.fixture_id,w.attempts,a.id,a.detail,a.provider_match_id,a.request_identity "
+        "FROM process_statistics_work w JOIN process_statistics_attempts a "
+        "ON a.fixture_id=w.fixture_id AND a.attempt_number=w.attempts "
+        "WHERE (w.state='IN_FLIGHT' OR (w.state='RETRY' AND w.reason='INTERRUPTED' "
+        "AND w.retry_after<=%s)) AND a.http_status=200 "
+        "AND a.detail->>'response_hash' IS NOT NULL "
+        "ORDER BY w.eligible_at,w.fixture_id LIMIT 3",
+        (now,),
+    ).fetchall()
+    outcomes = []
+    for fixture_id, attempts, attempt_id, detail, provider_id, fingerprint in candidates:
+        preflight(connection, 80_000)
+        runtime_preflight(connection, 3)
+        ingestion = HistoricalIngestionService(connection)
+        cached = PostgresAcquisitionStore(connection).get_cache_version(
+            fingerprint, detail["response_hash"]
+        )
+        if cached is None:
+            continue
+        if response_hash(cached.payload) != detail["response_hash"]:
+            raise ValueError("STATISTICS_RETAINED_HASH_MISMATCH")
+        teams = ingestion._fixture_team_mappings(fixture_id, "highlightly")
+        state, coverage = validate_statistics(cached.payload, teams)
+        if state not in {"COMPLETE", "PARTIAL"}:
+            continue
+        expected = {
+            (
+                teams[stat.provider_team_id],
+                stat.provider_stat_name,
+                _hash(
+                    {
+                        "key": stat.canonical_stat_key,
+                        "name": stat.provider_stat_name,
+                        "value": stat.numeric_value,
+                        "raw": stat.raw_display_value,
+                    }
+                ),
+            )
+            for stat in normalize_highlightly_statistics(cached.payload)
+        }
+        committed = connection.execute(
+            "SELECT t.team_id,t.provider_stat_name,t.content_hash FROM team_match_statistics t "
+            "JOIN process_statistics_observations o ON o.statistic_id=t.id "
+            "WHERE t.fixture_id=%s AND t.provider='highlightly' "
+            "AND t.provider_fixture_id=%s ORDER BY t.id LIMIT %s",
+            (fixture_id, provider_id, 2 * MAX_STATISTICS_PER_TEAM + 1),
+        ).fetchall()
+        if not expected or not expected.issubset(set(committed)):
+            continue
+        published = ingestion.publish_completed_statistics(fixture_id)
+        finished = connection.execute("SELECT clock_timestamp() LIMIT 1").fetchone()[0]
+        retry = state == "PARTIAL" and attempts < MAX_ATTEMPTS
+        detail = {
+            **detail,
+            "canonical_rows": len(expected),
+            "field_availability": coverage,
+            "first_available_at": published.isoformat(),
+            "publication_resumed": True,
+            "retry_after": retry_at(finished).isoformat() if retry else None,
+        }
+        with connection.transaction():
+            connection.execute(
+                "UPDATE process_statistics_attempts SET state=%s,finished_at=%s,detail=%s "
+                "WHERE id=%s",
+                (state, finished, Jsonb(detail), attempt_id),
+            )
+            connection.execute(
+                "UPDATE process_statistics_work SET state=%s,reason=%s,retry_after=%s,"
+                "updated_at=%s WHERE fixture_id=%s",
+                (
+                    "COMPLETE" if state == "COMPLETE" else "RETRY" if retry else "TERMINAL",
+                    state,
+                    retry_at(finished) if retry else None,
+                    finished,
+                    fixture_id,
+                ),
+            )
+        outcomes.append({"fixture_id": str(fixture_id), "state": state, **detail})
+    return outcomes
+
+
 def acquire_process_statistics(connection, environment, *, transport):
     # The canonical scheduler owns the session advisory lock. Intent and result
     # are separate durable transactions; interruption never becomes completion.
     now = connection.execute("SELECT clock_timestamp() LIMIT 1").fetchone()[0]
+    resumed = resume_committed_publications(connection, now)
     with connection.transaction():
         interrupted = connection.execute(
             "UPDATE process_statistics_work SET state=CASE WHEN attempts>=3 THEN 'TERMINAL' "
@@ -117,12 +208,13 @@ def acquire_process_statistics(connection, environment, *, transport):
         "WHERE s.id=f.competition_season_id AND g.product_enabled AND g.registry_status='ACTIVE' "
         "AND g.registry_version=(SELECT registry_version FROM canonical_country_registry "
         "ORDER BY created_at DESC,registry_version DESC LIMIT 1)) "
-        "ORDER BY COALESCE(w.retry_after,w.eligible_at),w.fixture_id LIMIT 3",
-        (now,),
+        "ORDER BY COALESCE(w.retry_after,w.eligible_at),w.fixture_id LIMIT %s",
+        (now, WORK_LIMIT - len(resumed)),
     ).fetchall()
-    outcomes = []
+    outcomes = list(resumed)
     connection.football_statistics_receipt = {
-        "selected": len(rows),
+        "selected": len(rows) + len(resumed),
+        "publications_resumed": len(resumed),
         "attempts_started": 0,
         "provider_attempts": 0,
         "outcomes": outcomes,
@@ -346,5 +438,5 @@ def acquire_process_statistics(connection, environment, *, transport):
         "fixtures_considered": len(outcomes),
         "provider_attempts": connection.football_statistics_receipt["provider_attempts"],
         "outcomes": outcomes,
-        "continuation_required": len(rows) == WORK_LIMIT,
+        "continuation_required": len(rows) + len(resumed) == WORK_LIMIT,
     }

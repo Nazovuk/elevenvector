@@ -241,7 +241,7 @@ def test_debt_clears_only_after_admitted_phase_opportunity(database, monkeypatch
     monkeypatch.setattr(scheduler, "preflight", refuse_far)
     with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
         refused = run(connection)
-        assert calls == []
+        assert "far" not in calls
         assert refused["fairness"]["service_satisfied"] == []
         assert refused["fairness"]["owed_after"][0]["phase"] == "far"
         assert refused["fairness"]["owed_after"][0]["wait_cycles"] == 1
@@ -262,13 +262,16 @@ def test_runtime_admission_reserve_preserves_debt_before_phase_entry(database, m
     install_noop_phases(monkeypatch, calls, debt_remaining=False)
 
     def refuse_runtime(connection, required_seconds):
-        assert required_seconds == scheduler.NETWORK_PHASE_RUNTIME_HEADROOM_SECONDS
+        assert required_seconds in {
+            scheduler.NETWORK_PHASE_RUNTIME_HEADROOM_SECONDS,
+            scheduler.DECISION_PHASE_RUNTIME_SECONDS,
+        }
         raise SchedulerYield("RUNTIME_BUDGET_CONTINUATION")
 
     monkeypatch.setattr(scheduler, "runtime_preflight", refuse_runtime)
     with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
         refused = run(connection)
-        assert calls == []
+        assert "far" not in calls
         assert refused["fairness"]["admissions"] == []
         assert refused["fairness"]["service_satisfied"] == []
         assert refused["fairness"]["owed_after"][0]["phase"] == "far"
@@ -452,3 +455,67 @@ def test_multichunk_service_stabilizes_continuous_bounded_arrival(database, monk
             <= scheduler.MAX_ELIGIBLE_PHASE_WAIT_CYCLES
         )
     print({"backlog": backlog, "opportunities": opportunities})
+
+
+def test_oldest_decision_debt_is_not_blocked_by_impossible_statistics_reserve(
+    database, monkeypatch
+):
+    """Production Nov13: 300k + 420k cannot fit the 718k usable run budget."""
+    calls = []
+    install_noop_phases(monkeypatch, calls, debt_remaining=False)
+    monkeypatch.setattr(
+        scheduler,
+        "acquire_process_statistics",
+        lambda *a, **k: {"status": "NO_DUE_STATISTICS", "continuation_required": False},
+    )
+    with psycopg.connect(database, autocommit=True) as connection:
+        previous = previous_run(connection, ["decision", "statistics", "features"])
+        seed_service_debt(connection, previous, "decision", 0)
+        seed_service_debt(connection, previous, "statistics", 1)
+    with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
+        result = run(connection)
+    assert "decision" in calls
+    assert "decision" not in result.get("deferred", {})
+    assert result["application_bytes"] <= 750_000
+
+
+def test_expired_statistics_phase_records_unvisited_feature_obligation(database, monkeypatch):
+    """A top-level checkpoint yield must not leave later phases invisible to fairness."""
+    from types import SimpleNamespace
+
+    from test_scheduler_runtime_admission_database import Clock, Transport
+
+    clock = Clock()
+    calls = []
+    install_noop_phases(monkeypatch, calls, debt_remaining=False)
+
+    def statistics(connection, *args, **kwargs):
+        kwargs["transport"].send(SimpleNamespace(url="https://soccer.highlightly.net/matches"))
+        clock.value = 44
+        raise SchedulerYield("RUNTIME_BUDGET_CONTINUATION")
+
+    monkeypatch.setattr(scheduler, "acquire_process_statistics", statistics)
+    with psycopg.connect(database, autocommit=True) as connection:
+        previous_run(connection, ["statistics", "features", "decision"])
+    with psycopg.connect(database, autocommit=True, cursor_factory=SchedulerCursor) as connection:
+        result = scheduler.run_football_scheduler(
+            connection, {"ELEVENVECTOR_CODE_COMMIT": COMMIT}, clock=clock, transport=Transport()
+        )
+    owed = {row["phase"] for row in result["fairness"]["owed_after"]}
+    assert {"features", "decision"} <= owed
+    assert result["application_bytes"] <= 750_000
+
+    # Restart with the persisted debts: the expensive bounded statistics attempt
+    # moves behind unvisited work, so feature and decision service cannot vanish.
+    for _ in range(2):
+        clock.value = 0
+        with psycopg.connect(
+            database, autocommit=True, cursor_factory=SchedulerCursor
+        ) as connection:
+            resumed = scheduler.run_football_scheduler(
+                connection, {"ELEVENVECTOR_CODE_COMMIT": COMMIT}, clock=clock, transport=Transport()
+            )
+        assert resumed["state"] != "FAILED", resumed
+        assert resumed["application_bytes"] <= 750_000
+        assert len(resumed["provider_calls"]) <= 4
+    assert {"features", "decision"} <= set(calls)

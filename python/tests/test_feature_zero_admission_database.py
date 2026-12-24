@@ -235,8 +235,10 @@ def test_serviceable_zero_selection_is_explicit(market_connection, monkeypatch):
     from test_scheduler_runtime_admission_database import seed_continuation
 
     seed_continuation(c, ["features"])
+    # The live queue also reconsiders discovery; isolate this feature receipt test.
+    monkeypatch.setattr(scheduler, "discover", lambda *args, **kwargs: {"pages": 0})
     run = scheduler.run_football_scheduler(c, {"ELEVENVECTOR_CODE_COMMIT": "a" * 40})
-    assert run["state"] == "PARTIAL"
+    assert run["state"] == "PARTIAL", str(run)
     assert run["result"] == "FEATURE_SERVICE_NO_PROGRESS"
     persisted = c.execute(
         "SELECT detail->>'result' FROM football_scheduler_runs WHERE id=%s LIMIT 1",

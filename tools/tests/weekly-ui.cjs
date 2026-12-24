@@ -24,3 +24,15 @@ test('empty complete bulletin and read error remain different',()=>{assert.match
 test('all market states render their own exact label',()=>{for(const [outcome,label]of [['NO_QUOTE','NO QUOTE'],['MATCHING_FAILED','MATCHING FAILED'],['RETRYABLE_FAILURE','RETRYABLE FAILURE'],['TERMINAL_PROVIDER_FAILURE','TERMINAL FAILURE'],['SUCCESS','NOT YET ASSESSED']])assert.ok(render({...b,fixtures:[projectWeeklyFixture(f,{...r,market_outcome:outcome},b.now)]}).includes(label));});
 test('ACQUIRING and BLOCKED describe operations without rewriting persisted PARTIAL',()=>{for(const status of ['ACQUIRING','BLOCKED']){const h=render({...b,status,acquisitionReason:status==='BLOCKED'?'BLOCKED_WEEKLY_CANONICALIZATION_REVIEW':null});assert.ok(h.includes(status));assert.match(h,/Stored bulletin: PARTIAL/);assert.match(h,/provisional count/);assert.doesNotMatch(h,/estimated completion|\bETA\b/i);}});
 test('current and stale persisted prices retain source and timestamps',()=>{for(const freshness of ['FRESH','STALE']){const item=projectWeeklyFixture({...f,marketAvailable:true,marketFreshness:freshness,marketOdds:{HOME:2.1,DRAW:3.3,AWAY:3.8},marketObservedAt:'2026-11-03T11:00:00Z'},{...r,completion_state:'COMPLETE',source_provider:'ODDS_API_IO',provider_event_id:'test-event',retrieved_at:'2026-11-03T11:00:00Z'},b.now);const h=render({...b,fixtures:[item]});assert.match(h,/2.10/);assert.match(h,/ODDS_API_IO/);assert.match(h,/test-event/);assert.match(h,/Observed:/);assert.match(h,/Retrieved:/);assert.match(h,freshness==='FRESH'?/AVAILABLE/:/STALE/);}});
+
+test('feature attempt reasons and retry timestamps remain distinct from missing evidence',()=>{
+ for(const [extra,expected,reason] of [
+  [{feature_present:false},'WAITING','Awaiting scheduled feature processing'],
+  [{feature_present:false,feature_attempt_state:'EVIDENCE_COMPONENT_RESULT_BOUND',feature_attempt_at:'2026-11-03T10:00:00Z',feature_retry_after:'2026-11-03T16:00:00Z'},'FAILED','EVIDENCE_COMPONENT_RESULT_BOUND'],
+  [{feature_present:true},'COMPLETED','Snapshot persisted'],
+ ]) {const item=projectWeeklyFixture(f,{...r,...extra},b.now);assert.equal(item.featureState,expected);assert.equal(item.featureReason,reason);const html=render({...b,fixtures:[item]});assert.ok(html.includes(reason));if(extra.feature_retry_after)assert.match(html,/Feature retry not before/);}
+ const eligible={...f,forecastUnavailableReason:'FEATURE_SNAPSHOT_UNAVAILABLE'};
+ assert.equal(projectWeeklyFixture(eligible,{...r,feature_present:false},b.now).featureState,'WAITING');
+ assert.equal(projectWeeklyFixture({...eligible,kickoffAt:'2026-11-03T10:00:00Z'},{...r,feature_present:false},b.now).featureState,'UNAVAILABLE');
+ assert.equal(projectWeeklyFixture(eligible,{...r,feature_present:false,feature_attempt_state:'OTHER_RETAINED_REASON'},b.now).featureState,'ATTEMPTED');
+});
