@@ -197,7 +197,7 @@ Only after Gates 0–7 are approved:
 - milestone sequence;
 - acceptance criteria per milestone;
 - unit/integration/e2e/model tests;
-- Codex model allocation and prompt strategy;
+- Compute allocation and workflow strategy;
 - token/credit budget;
 - release gates;
 - rollback policy.
