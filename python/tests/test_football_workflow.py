@@ -34,6 +34,11 @@ def execute_http_error(monkeypatch, capsys, body: bytes):
     return capsys.readouterr().out
 
 
+def test_football_workflow_is_guarded_to_upstream_repo():
+    source = (Path(__file__).resolve().parents[2] / ".github/workflows/football.yml").read_text()
+    assert "github.repository == 'Nazovuk/elevenvector'" in source
+
+
 def test_http_error_prints_only_sanitized_scheduler_receipt(monkeypatch, capsys):
     output = execute_http_error(
         monkeypatch,

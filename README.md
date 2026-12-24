@@ -102,3 +102,11 @@ boundary, enforces the V1 feature allow-list, and produces immutable feature
 snapshots with explicit missingness, provenance and deterministic hashes. See
 [`docs/M4_FEATURE_ENGINE.md`](docs/M4_FEATURE_ENGINE.md) for its scope and
 deferred domains.
+
+## Self-Hosting / Bring Your Own Keys
+
+This repository includes no shared database, API quota, or hosted credentials. To run live ingestion or optional integrations, copy `.env.example` to `.env.local` and supply your own PostgreSQL `DB_URL`, provider API keys (`HIGHLIGHTLY_API_KEY`, `ODDS_API_IO_KEY`, `THE_ODDS_API_KEY`), and optional AI/OAuth credentials. The scheduled workflow in `.github/workflows/football.yml` is guarded to `Nazovuk/elevenvector` so forks do not trigger upstream cron calls.
+
+## License
+
+MIT — see [LICENSE](./LICENSE).
