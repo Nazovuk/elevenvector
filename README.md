@@ -4,6 +4,17 @@
 
 ElevenVector is a private, personal football decision-support system for analysing matches, team context, player availability, scheduling pressure, and probabilistic outcomes.
 
+## Architecture
+
+```mermaid
+flowchart LR
+  Cron["GitHub Actions Cron (guarded)"] --> Route["/api/cron/football"]
+  Route --> Acq["M2 AcquisitionService"]
+  Acq --> Ing["M3 HistoricalIngestionService"]
+  Ing --> PG["PostgreSQL (canonical evidence)"]
+  PG --> Feat["M4 Feature Engine (cutoff-safe)"]
+```
+
 ## Project status
 
 **M4 V1 FEATURE ENGINE.** The repository contains canonical M0–M3 evidence
